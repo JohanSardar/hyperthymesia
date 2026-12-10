@@ -34,6 +34,9 @@ fn merged(intervals: impl Iterator<Item = Interval>) -> Vec<Interval> {
 /// Repairs are deterministic and every removal/downgrade is audited.
 pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<CheckFailure> {
     let mut failures = Vec::new();
+    // Recorded in the audit trail but never sent back to the model: the server
+    // already has a fixed fallback, so asking again would buy nothing.
+    let mut notes: Vec<CheckFailure> = Vec::new();
     let mut fail = |item: &str, reason: &str| {
         failures.push(CheckFailure {
             item: item.into(),
@@ -284,10 +287,10 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
                         }
                     });
                 if dropped_prose {
-                    fail(
-                        &episode.id,
-                        "cleared merged episode prose not grounded in verified claims or evidence",
-                    );
+                    notes.push(CheckFailure {
+                        item: episode.id.clone(),
+                        reason: "dropped merged episode prose that is not an exact reuse of accepted text; the server joins the accepted texts instead".into(),
+                    });
                 }
             }
         } else if episode.continues_revision_id.is_some()
@@ -374,6 +377,7 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
         );
     }
     value.check_failures.extend(failures.clone());
+    value.check_failures.extend(notes);
     failures
 }
 

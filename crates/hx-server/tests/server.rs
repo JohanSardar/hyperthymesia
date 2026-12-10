@@ -4365,6 +4365,81 @@ async fn review_merged_prose_cannot_attach_another_invoices_payment_status() {
 }
 
 #[tokio::test]
+async fn review_continuation_description_fallback_needs_no_model_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    struct RecordedProvider {
+        response: Value,
+        calls: AtomicUsize,
+    }
+
+    impl hx_interpret::Provider for RecordedProvider {
+        fn name(&self) -> String {
+            "review/recorded".into()
+        }
+
+        async fn complete(&self, _: &str, _: &str) -> Result<String, hx_interpret::InterpretError> {
+            self.calls.fetch_add(1, Relaxed);
+            Ok(self.response.to_string())
+        }
+    }
+
+    let f = Fixture::new().await;
+    let prior = hx_store::window_at(event("review", 8).time.observed_at);
+    let current = hx_store::window_at(prior.end);
+    let prior_description = "Reviewed the Orchid ledger in Editor";
+    let current_description = "Checked the matching invoice entries.";
+    for (window, start, description) in [
+        (prior, prior.end - Duration::seconds(15), prior_description),
+        (current, current.start, current_description),
+    ] {
+        let span = ReviewWindow {
+            start,
+            end: start + Duration::seconds(15),
+        };
+        let ack = ingest(
+            &f.store,
+            vec![review_focus(&format!("ledger-{start}"), span, description)],
+        )
+        .await;
+        assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+        f.store.normalize_window(window).await.unwrap();
+        let evidence = f.store.observations(window, true).await.unwrap()[0].id;
+        let mut episode = json!({
+            "id":"reconciliation","intervals":[span],"title":"Reviewed the Orchid ledger",
+            "description":description,
+            "claims":[{"actor":"owner","action":"reviewed","object":"the Orchid ledger",
+                "outcome":"unknown","basis":"inferred","evidence":[evidence]}],
+            "evidence":[evidence],"confidence":0.9
+        });
+        if window == current {
+            episode["continues_episode_id"] = json!("reconciliation");
+            // The prompt permits the prior description followed by a space and the current one.
+            episode["merged_description"] = json!(format!("{prior_description} {description}"));
+        }
+        let provider = RecordedProvider {
+            response: json!({"episodes":[episode],"tasks":[],"summary":""}),
+            calls: AtomicUsize::new(0),
+        };
+        assert!(
+            hx_server::processing::interpret_window(&f.store, window, &provider)
+                .await
+                .unwrap()
+        );
+        if window == current {
+            let result = review_timeline(&f.store, current).await;
+            assert_eq!(result["episodes"][0]["merged"], true, "{result}");
+            assert_eq!(
+                provider.calls.load(Relaxed),
+                1,
+                "the server already has a deterministic fallback for this optional description"
+            );
+        }
+    }
+    f.close().await;
+}
+
+#[tokio::test]
 async fn review_merged_prose_cannot_reverse_a_verified_claim() {
     let f = Fixture::new().await;
     let unsupported = "The Orchid project was not reviewed";

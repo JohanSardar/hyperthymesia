@@ -30,8 +30,9 @@ episode's id. merged_title names the ENTIRE combined stretch: it is accepted onl
 exactly the prior episode's title or exactly this episode's title, so write this episode's
 title to fit the whole stretch when one title can. merged_description is accepted only when
 it is exactly the prior episode's description, exactly this episode's description, or the
-prior one followed by a space and this one. Anything else is dropped and the server joins
-the two titles and descriptions.
+prior one followed by this one (joined by one space when the prior one ends in . ! ? or ;,
+otherwise by "; "). Anything else is dropped and the server joins the two titles and
+descriptions.
 Keep the episode's intervals, claims, and evidence strictly within THIS window using ONLY
 evidence IDs from THIS run—the server merges prior intervals, claims, and citations.
 Split cleanly (omit continues_episode_id, merged_title, merged_description) whenever the user's
