@@ -226,34 +226,30 @@ pub fn boundary_has_gap(
     false
 }
 
-/// Find the offered prior episode a continuation points at. Before it is bound,
-/// `target` is the id the model was shown; once bound it is the episode's own id
-/// inside `revision`.
+/// Find the offered prior episode a continuation points at. `target` is always
+/// the id the model was shown in `prior_episodes`; nothing the model sends can
+/// select an episode by any other name.
 pub fn resolve_prior<'a>(
     prior_episodes: &'a [PriorEpisode],
     target: &str,
-    revision: Option<i64>,
 ) -> Option<&'a PriorEpisode> {
-    match revision {
-        Some(revision) => prior_episodes
-            .iter()
-            .find(|p| p.revision_id == revision && p.source_episode_id == target)
-            .or_else(|| {
-                prior_episodes
-                    .iter()
-                    .find(|p| p.revision_id == revision && p.id == target)
-            }),
-        None => prior_episodes.iter().find(|p| p.id == target),
-    }
+    prior_episodes.iter().find(|p| p.id == target)
 }
 
-/// Store a continuation against the exact prior revision and that revision's own
-/// episode id, so a later merged view can never point it at another episode.
+/// Record the exact prior revision and that revision's own episode id for an
+/// accepted continuation, so a later merged view can never point it elsewhere.
 pub fn bind_continuation(episode: &mut Episode, prior: &PriorEpisode) {
     episode.continues_revision_id = Some(prior.revision_id);
-    if !prior.source_episode_id.is_empty() {
-        episode.continues_episode_id = Some(prior.source_episode_id.clone());
-    }
+    episode.continues_source_episode_id = Some(prior.source_episode_id.clone());
+}
+
+/// Remove every trace of a continuation from an episode.
+pub fn clear_continuation(episode: &mut Episode) {
+    episode.continues_episode_id = None;
+    episode.continues_revision_id = None;
+    episode.continues_source_episode_id = None;
+    episode.merged_title = None;
+    episode.merged_description = None;
 }
 
 /// Enforce boundary gap rules on a newly produced interpretation using the real
@@ -269,18 +265,13 @@ pub fn enforce_boundary_continuity(
             continue;
         };
         let cur_start = episode.intervals.iter().map(|i| i.start).min();
-        let prior =
-            resolve_prior(prior_episodes, &target, episode.continues_revision_id).filter(|prior| {
-                cur_start
-                    .is_some_and(|start| !boundary_has_gap(boundary_timeline, prior.end, start))
-            });
+        let prior = resolve_prior(prior_episodes, &target).filter(|prior| {
+            cur_start.is_some_and(|start| !boundary_has_gap(boundary_timeline, prior.end, start))
+        });
         if let Some(prior) = prior {
             bind_continuation(episode, prior);
         } else {
-            episode.continues_episode_id = None;
-            episode.continues_revision_id = None;
-            episode.merged_title = None;
-            episode.merged_description = None;
+            clear_continuation(episode);
             let failure = CheckFailure {
                 item: episode.id.clone(),
                 reason: "split continuation across unknown or away boundary gap".into(),
@@ -321,30 +312,31 @@ pub fn merge_revisions(revisions: &[RevisionSlice], timeline: Option<&Timeline>)
             };
             // A continuation names one episode of the immediately preceding revision
             // by that revision's own ids; nothing else can be its target.
-            let target_idx = ep
-                .continues_episode_id
-                .as_deref()
-                .filter(|_| adjacent && !ep.claims.is_empty() && !ep.evidence.is_empty())
-                .filter(|_| {
-                    ep.continues_revision_id.is_some() && ep.continues_revision_id == prev_rev_id
-                })
-                .and_then(|target| prev_lookup.get(target).copied())
-                .filter(|idx| !continued_this_window.contains(idx))
-                .filter(|idx| {
-                    let prior = &episodes[*idx];
-                    if ep
-                        .continues_revision_id
-                        .is_some_and(|req| prior.sources.last().map(|s| s.revision_id) != Some(req))
-                    {
-                        return false;
-                    }
-                    if ep_start < prior.end
-                        || (ep_start - prior.end).num_seconds() > MAX_CONTINUATION_GAP_S
-                    {
-                        return false;
-                    }
-                    timeline.is_none_or(|tl| !boundary_has_gap(tl, prior.end, ep_start))
-                });
+            let target_idx =
+                ep.continues_source_episode_id
+                    .as_deref()
+                    .filter(|_| adjacent && !ep.claims.is_empty() && !ep.evidence.is_empty())
+                    .filter(|_| {
+                        ep.continues_episode_id.is_some()
+                            && ep.continues_revision_id.is_some()
+                            && ep.continues_revision_id == prev_rev_id
+                    })
+                    .and_then(|target| prev_lookup.get(target).copied())
+                    .filter(|idx| !continued_this_window.contains(idx))
+                    .filter(|idx| {
+                        let prior = &episodes[*idx];
+                        if ep.continues_revision_id.is_some_and(|req| {
+                            prior.sources.last().map(|s| s.revision_id) != Some(req)
+                        }) {
+                            return false;
+                        }
+                        if ep_start < prior.end
+                            || (ep_start - prior.end).num_seconds() > MAX_CONTINUATION_GAP_S
+                        {
+                            return false;
+                        }
+                        timeline.is_none_or(|tl| !boundary_has_gap(tl, prior.end, ep_start))
+                    });
 
             let ep_all_evidence = collect_episode_evidence(ep);
             if let Some(idx) = target_idx {
@@ -364,28 +356,21 @@ pub fn merge_revisions(revisions: &[RevisionSlice], timeline: Option<&Timeline>)
                     .map(|i| i.end)
                     .max()
                     .unwrap_or(ep_end);
-                let has_completed = target
-                    .claims
-                    .iter()
-                    .chain(&ep.claims)
-                    .any(|c| c.outcome == "completed");
-                let corpus = episode_grounding_corpus(
-                    &target.title,
-                    &target.description,
-                    &target.claims,
-                    &ep.title,
-                    &ep.description,
-                    &ep.claims,
-                );
+                let corpus = [
+                    target.title.clone(),
+                    target.description.clone(),
+                    ep.title.clone(),
+                    ep.description.clone(),
+                ];
                 let corpus_refs: Vec<&str> = corpus.iter().map(String::as_str).collect();
                 let verified_merged_title = ep
                     .merged_title
                     .as_deref()
-                    .filter(|t| merged_prose_grounded(t, &corpus_refs, has_completed));
+                    .filter(|t| merged_prose_grounded(t, &corpus_refs));
                 let verified_merged_desc = ep
                     .merged_description
                     .as_deref()
-                    .filter(|d| merged_prose_grounded(d, &corpus_refs, has_completed));
+                    .filter(|d| merged_prose_grounded(d, &corpus_refs));
                 target.title = choose_merged_title(&target.title, &ep.title, verified_merged_title);
                 target.description = choose_merged_description(
                     &target.description,
@@ -696,237 +681,42 @@ fn collect_episode_evidence(ep: &Episode) -> Vec<EvidenceId> {
     ids
 }
 
-fn episode_grounding_corpus(
-    prior_title: &str,
-    prior_desc: &str,
-    prior_claims: &[Claim],
-    cur_title: &str,
-    cur_desc: &str,
-    cur_claims: &[Claim],
-) -> Vec<String> {
-    let mut out = vec![
-        prior_title.to_owned(),
-        prior_desc.to_owned(),
-        cur_title.to_owned(),
-        cur_desc.to_owned(),
-    ];
-    for c in prior_claims.iter().chain(cur_claims) {
-        out.push(c.actor.clone());
-        out.push(c.action.clone());
-        out.push(c.object.clone());
-        if c.outcome != "unknown" {
-            out.push(c.outcome.clone());
+/// The statements in a piece of prose: sentences, compared without case,
+/// spacing or closing punctuation.
+fn statements(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let ends = matches!(c, '.' | '!' | '?' | ';' | '\n')
+            && chars.peek().is_none_or(|next| next.is_whitespace());
+        if ends {
+            out.push(std::mem::take(&mut current));
+        } else {
+            current.push(c);
         }
     }
-    out
-}
-
-fn stem_word(word: &str) -> &str {
-    for suffix in [
-        "ation", "tion", "ment", "ing", "ied", "ed", "es", "er", "or", "al", "s",
-    ] {
-        if let Some(base) = word.strip_suffix(suffix)
-            && base.len() >= 4
-        {
-            return base;
-        }
-    }
-    word
-}
-
-fn is_prose_stopword(word: &str) -> bool {
-    matches!(
-        word,
-        "the"
-            | "and"
-            | "for"
-            | "with"
-            | "from"
-            | "into"
-            | "onto"
-            | "over"
-            | "under"
-            | "across"
-            | "through"
-            | "between"
-            | "around"
-            | "within"
-            | "after"
-            | "before"
-            | "during"
-            | "while"
-            | "then"
-            | "since"
-            | "until"
-            | "about"
-            | "that"
-            | "this"
-            | "these"
-            | "those"
-            | "was"
-            | "were"
-            | "has"
-            | "have"
-            | "had"
-            | "been"
-            | "being"
-            | "are"
-            | "its"
-            | "their"
-            | "his"
-            | "her"
-            | "our"
-            | "your"
-            | "who"
-            | "what"
-            | "when"
-            | "where"
-            | "which"
-            | "still"
-            | "also"
-            | "both"
-            | "more"
-            | "most"
-            | "some"
-            | "each"
-            | "such"
-            | "same"
-            | "other"
-            | "brief"
-            | "briefly"
-            | "short"
-            | "continue"
-            | "continued"
-            | "continuing"
-            | "follow"
-            | "followed"
-            | "session"
-            | "stretch"
-            | "interval"
-            | "intervals"
-            | "window"
-            | "windows"
-            | "part"
-            | "parts"
-            | "work"
-            | "worked"
-            | "working"
-            | "minute"
-            | "minutes"
-            | "hour"
-            | "hours"
-    )
-}
-
-fn prose_tokens(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| w.len() >= 3)
-        .map(str::to_ascii_lowercase)
-        .collect()
-}
-
-/// Words that deny, exclude or contrast. They are never filler: one of them can
-/// turn a verified statement into its opposite while every other word stays grounded.
-fn polarity_words(text: &str) -> BTreeSet<String> {
-    text.to_lowercase()
-        .replace("n't", " not ")
-        .replace("n\u{2019}t", " not ")
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| {
-            matches!(
-                *w,
-                "no" | "not"
-                    | "never"
-                    | "none"
-                    | "nor"
-                    | "neither"
-                    | "nothing"
-                    | "nobody"
-                    | "nowhere"
-                    | "without"
-                    | "cannot"
-                    | "non"
-                    | "un"
-                    | "hardly"
-                    | "barely"
-                    | "scarcely"
-                    | "but"
-                    | "except"
-                    | "instead"
-                    | "unless"
-                    | "despite"
-                    | "although"
-                    | "though"
-                    | "however"
-                    | "yet"
-            )
+    out.push(current);
+    out.into_iter()
+        .map(|s| {
+            s.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
         })
-        .map(str::to_owned)
+        .filter(|s| !s.is_empty())
         .collect()
 }
 
-/// Verify that `prose` introduces no ungrounded factual content beyond the
-/// verified claims, episode titles/descriptions, and cited evidence in `corpus`.
-pub fn merged_prose_grounded(prose: &str, corpus: &[&str], has_completed_claim: bool) -> bool {
-    let trimmed = prose.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    // A denial or exception is allowed only where the verified text itself has it.
-    let verified_polarity: BTreeSet<String> = corpus
-        .iter()
-        .flat_map(|text| polarity_words(text))
-        .collect();
-    if !polarity_words(trimmed).is_subset(&verified_polarity) {
-        return false;
-    }
-    let mut verified_words: BTreeSet<String> = BTreeSet::new();
-    let mut verified_stems: BTreeSet<String> = BTreeSet::new();
-    for text in corpus {
-        for tok in prose_tokens(text) {
-            let stem = stem_word(&tok).to_owned();
-            verified_words.insert(tok);
-            verified_stems.insert(stem);
-        }
-    }
-    if verified_words.is_empty() {
-        return false;
-    }
-    let mut content_count = 0usize;
-    for tok in prose_tokens(trimmed) {
-        if is_prose_stopword(&tok) || tok.chars().all(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        content_count += 1;
-        let stem = stem_word(&tok);
-        let grounded = verified_words.contains(&tok)
-            || verified_stems.contains(stem)
-            || (stem.len() >= 5
-                && verified_stems.iter().any(|s| {
-                    s.len() >= 5 && (s.starts_with(stem) || stem.starts_with(s.as_str()))
-                }));
-        if !grounded {
-            return false;
-        }
-        if !has_completed_claim
-            && matches!(
-                tok.as_str(),
-                "bought"
-                    | "purchased"
-                    | "paid"
-                    | "sold"
-                    | "submitted"
-                    | "deployed"
-                    | "booked"
-                    | "ordered"
-                    | "completed"
-            )
-            && !verified_words.contains(&tok)
-        {
-            return false;
-        }
-    }
-    content_count > 0
+/// Merged prose is accepted only when every statement in it is, as a whole, a
+/// statement of the already accepted titles and descriptions in `corpus`. Words
+/// that each appear somewhere in verified text can still be rearranged into a
+/// claim nothing supports, so no word-level match is ever enough.
+pub fn merged_prose_grounded(prose: &str, corpus: &[&str]) -> bool {
+    let accepted: BTreeSet<String> = corpus.iter().flat_map(|text| statements(text)).collect();
+    let wanted = statements(prose);
+    !wanted.is_empty() && wanted.iter().all(|s| accepted.contains(s))
 }
 
 /// Coalesce intervals from `prior` and `next` ONLY where verified intervals

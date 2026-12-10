@@ -237,11 +237,7 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
         }
         if let Some(target_id) = episode.continues_episode_id.clone() {
             let cur_start = episode.intervals.iter().map(|i| i.start).min();
-            let prior = crate::merge::resolve_prior(
-                prior_episodes,
-                &target_id,
-                episode.continues_revision_id,
-            );
+            let prior = crate::merge::resolve_prior(prior_episodes, &target_id);
             let valid_continuation = prior.is_some_and(|p| {
                 !episode.claims.is_empty()
                     && cur_start.is_some_and(|start| {
@@ -251,49 +247,21 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
                     && continued_priors.insert(p.id.clone())
             });
             if !valid_continuation {
-                episode.continues_episode_id = None;
-                episode.continues_revision_id = None;
-                episode.merged_title = None;
-                episode.merged_description = None;
+                crate::merge::clear_continuation(episode);
                 fail(
                     &episode.id,
                     "cleared invalid or ungrounded episode continuation",
                 );
             } else if let Some(p) = prior {
                 crate::merge::bind_continuation(episode, p);
-                let mut corpus: Vec<String> = vec![
-                    p.title.clone(),
-                    p.description.clone(),
-                    episode.title.clone(),
-                    episode.description.clone(),
-                ];
-                corpus.extend(p.claim_summaries.iter().cloned());
-                for c in p.claims.iter().chain(&episode.claims) {
-                    corpus.push(c.actor.clone());
-                    corpus.push(c.action.clone());
-                    corpus.push(c.object.clone());
-                    if c.outcome != "unknown" {
-                        corpus.push(c.outcome.clone());
-                    }
-                }
-                for id in episode.evidence.iter().chain(
-                    episode
-                        .claims
-                        .iter()
-                        .flat_map(|c| c.evidence.iter().chain(&c.outcome_evidence)),
-                ) {
-                    if independent(id)
-                        && let Some(item) = evidence.get(id)
-                    {
-                        corpus.push(item.text.clone());
-                    }
-                }
+                let corpus = [
+                    p.title.as_str(),
+                    p.description.as_str(),
+                    episode.title.as_str(),
+                    episode.description.as_str(),
+                ]
+                .map(str::to_owned);
                 let corpus_refs: Vec<&str> = corpus.iter().map(String::as_str).collect();
-                let has_completed = p
-                    .claims
-                    .iter()
-                    .chain(&episode.claims)
-                    .any(|c| c.outcome == "completed");
                 let mut dropped_prose = false;
                 episode.merged_title = episode
                     .merged_title
@@ -301,7 +269,7 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .and_then(|s| {
-                        if crate::merged_prose_grounded(s, &corpus_refs, has_completed) {
+                        if crate::merged_prose_grounded(s, &corpus_refs) {
                             Some(bounded_title(s))
                         } else {
                             dropped_prose = true;
@@ -314,7 +282,7 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .and_then(|s| {
-                        if crate::merged_prose_grounded(s, &corpus_refs, has_completed) {
+                        if crate::merged_prose_grounded(s, &corpus_refs) {
                             Some(s.chars().take(1024).collect())
                         } else {
                             dropped_prose = true;
@@ -329,12 +297,11 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
                 }
             }
         } else if episode.continues_revision_id.is_some()
+            || episode.continues_source_episode_id.is_some()
             || episode.merged_title.is_some()
             || episode.merged_description.is_some()
         {
-            episode.continues_revision_id = None;
-            episode.merged_title = None;
-            episode.merged_description = None;
+            crate::merge::clear_continuation(episode);
             fail(
                 &episode.id,
                 "cleared merged prose on standalone episode without continues_episode_id",

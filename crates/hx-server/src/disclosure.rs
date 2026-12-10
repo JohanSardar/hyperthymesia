@@ -191,26 +191,27 @@ pub async fn revision_disclosable(
     let ids = crate::mcp::revision_evidence(value);
     Ok(ids.is_empty() || crate::mcp::owner_allowed_ids(store, policy, sensitive, &ids).await?)
 }
-/// Fail-closed check for MCP canonical episode reads: passes when the exact
-/// policy digest matches (`revision_disclosable`), or when the revision's
-/// complete input packet evidence list is present and every input, cited
-/// record, and source namespace is permitted under `policy` and `sensitive`.
-/// Prose can also carry what earlier revisions fed into the run, so every
-/// recorded prior revision must pass the same check, all the way back.
+/// Fail-closed check for MCP canonical episode reads. A revision passes when the
+/// exact policy digest matches and its cited records are visible
+/// (`revision_disclosable`), or when its complete input packet evidence list is
+/// present and every input, cited record, and source namespace is permitted
+/// under `policy` and `sensitive`. Prose can also carry what earlier revisions
+/// fed into the run, so every recorded prior revision must pass too, all the way back.
 pub(crate) async fn revision_disclosable_for_mcp(
     store: &hx_store::Store,
     value: &serde_json::Value,
     policy: &DisclosurePolicy,
     sensitive: crate::processing::SensitiveEgress,
 ) -> Result<bool> {
-    if revision_disclosable(store, value, policy, sensitive).await? {
-        return Ok(true);
-    }
     const MAX_PRIOR_REVISIONS: usize = 64;
     let mut seen = std::collections::BTreeSet::new();
     let mut pending = vec![value.clone()];
     while let Some(current) = pending.pop() {
-        if !revision_inputs_allowed(store, &current, policy, sensitive).await? {
+        // A matching policy does not vouch for earlier revisions this one read:
+        // their records may have been erased or reclassified since.
+        if !revision_disclosable(store, &current, policy, sensitive).await?
+            && !revision_inputs_allowed(store, &current, policy, sensitive).await?
+        {
             return Ok(false);
         }
         for id in current["input_manifest"]["prior_revision_ids"]

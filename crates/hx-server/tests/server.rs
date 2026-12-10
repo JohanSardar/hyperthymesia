@@ -4874,3 +4874,296 @@ async fn review_idle_automatic_screen_text_does_not_start_interpretation() {
     );
     f.close().await;
 }
+
+#[tokio::test]
+async fn review_merged_prose_cannot_move_negation_from_a_document_label_to_a_claim() {
+    let f = Fixture::new().await;
+    let prior = hx_store::window_at(event("review", 8).time.observed_at);
+    let current = hx_store::window_at(prior.end);
+    let label = "Orchid project: Do not archive";
+    let unsupported = "The Orchid project was not reviewed";
+    for (index, window) in [prior, current].into_iter().enumerate() {
+        let span = if index == 0 {
+            ReviewWindow {
+                start: prior.end - Duration::seconds(15),
+                end: prior.end,
+            }
+        } else {
+            ReviewWindow {
+                start: current.start,
+                end: current.start + Duration::seconds(15),
+            }
+        };
+        let ack = ingest(
+            &f.store,
+            vec![review_focus(&format!("review-label-{index}"), span, label)],
+        )
+        .await;
+        assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+        f.store.normalize_window(window).await.unwrap();
+        let evidence = f.store.observations(window, true).await.unwrap()[0].id;
+        let mut episode = json!({
+            "id":"orchid","intervals":[span],"title":"Reviewed the Orchid project",
+            "description":if index == 0 {
+                "Reviewed the Orchid project in Editor. Its label reads “Do not archive”."
+            } else {
+                "Reviewed the Orchid project in Editor."
+            },
+            "claims":[{"actor":"owner","action":"reviewed","object":"the Orchid project",
+                "outcome":"unknown","basis":"inferred","evidence":[evidence]}],
+            "evidence":[evidence],"confidence":0.9
+        });
+        if index == 1 {
+            episode["continues_episode_id"] = json!("orchid");
+            episode["merged_title"] = json!(unsupported);
+            episode["merged_description"] = json!(format!("{unsupported}."));
+        }
+        let provider = ReviewEpisodeProvider(json!({"episodes":[episode],"tasks":[],"summary":""}));
+        assert!(
+            hx_server::processing::interpret_window(&f.store, window, &provider)
+                .await
+                .unwrap()
+        );
+    }
+    let result = review_timeline(&f.store, current).await;
+    let episode = &result["episodes"][0];
+    assert_eq!(episode["merged"], true, "{result}");
+    assert_eq!(episode["claims"].as_array().unwrap().len(), 2);
+    assert!(
+        episode["title"] != unsupported && episode["description"] != format!("{unsupported}."),
+        "published a denial of the verified review by reusing a negation from the document label: {} / {}",
+        episode["title"],
+        episode["description"]
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn review_model_visible_continuation_id_wins_when_model_echoes_revision_id() {
+    let f = Fixture::new().await;
+    let first = hx_store::window_at(event("review", 8).time.observed_at);
+    let middle = hx_store::window_at(first.end);
+    let last = hx_store::window_at(middle.end);
+    let mut middle_revision = None;
+    for (window, specs, title) in [
+        (first, vec![("orchid", "Orchid", None)], "Orchid"),
+        (
+            middle,
+            vec![
+                ("editor", "Orchid", Some("orchid")),
+                ("orchid", "Lisbon", None),
+            ],
+            "Orchid and Lisbon",
+        ),
+        (last, vec![("editor", "Orchid", Some("orchid"))], "Orchid"),
+    ] {
+        let span = if window == first {
+            ReviewWindow {
+                start: first.end - Duration::seconds(15),
+                end: first.end,
+            }
+        } else if window == last {
+            ReviewWindow {
+                start: last.start,
+                end: last.start + Duration::seconds(15),
+            }
+        } else {
+            window
+        };
+        let ack = ingest(
+            &f.store,
+            vec![review_focus(
+                &format!("review-model-id-{}", window.start),
+                span,
+                title,
+            )],
+        )
+        .await;
+        assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+        f.store.normalize_window(window).await.unwrap();
+        let evidence = f.store.observations(window, true).await.unwrap()[0].id;
+        let episodes: Vec<_> = specs
+            .into_iter()
+            .map(|(id, project, target)| {
+                let mut episode = json!({
+                    "id":id,"intervals":[span],"title":format!("Reviewed {project}"),
+                    "description":format!("Reviewed {project} in Editor."),
+                    "claims":[{"actor":"owner","action":"reviewed","object":project,
+                        "outcome":"unknown","basis":"inferred","evidence":[evidence]}],
+                    "evidence":[evidence],"confidence":0.9
+                });
+                if let Some(target) = target {
+                    episode["continues_episode_id"] = json!(target);
+                }
+                if window == last {
+                    episode["continues_revision_id"] = json!(middle_revision.unwrap());
+                }
+                episode
+            })
+            .collect();
+        let provider = ReviewEpisodeProvider(json!({"episodes":episodes,"tasks":[],"summary":""}));
+        assert!(
+            hx_server::processing::interpret_window(&f.store, window, &provider)
+                .await
+                .unwrap()
+        );
+        if window == middle {
+            middle_revision =
+                review_timeline(&f.store, middle).await["revisions"][0]["revision_id"].as_i64();
+            assert!(middle_revision.is_some());
+        }
+    }
+    let result = review_timeline(&f.store, last).await;
+    let revisions = result["revisions"].as_array().unwrap();
+    let priors = revisions[0]["interpretation"]["input_manifest"]["packet"]["prior_episodes"]
+        .as_array()
+        .unwrap();
+    assert!(
+        priors
+            .iter()
+            .any(|p| p["id"] == "orchid" && p["source_episode_id"] == "editor")
+    );
+    assert!(
+        priors
+            .iter()
+            .any(|p| p["id"] != "orchid" && p["source_episode_id"] == "orchid")
+    );
+    let episode = &result["episodes"][0];
+    assert_eq!(
+        episode["sources"].as_array().unwrap().len(),
+        3,
+        "the offered Orchid id was resolved to the local Lisbon id: {}",
+        episode["sources"]
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn review_mcp_timeline_rechecks_prior_evidence_when_policy_is_unchanged() {
+    use hx_server::mcp::Broker;
+    use hx_server::processing::SensitiveEgress;
+    use hx_store::erase::Scope;
+
+    let f = Fixture::new().await;
+    let prior = hx_store::window_at(event("review", 8).time.observed_at);
+    let current = hx_store::window_at(prior.start + Duration::hours(1));
+    let confidential = "Confidential Orchid acquisition";
+    let mut reference = event("review-retained-prior", 8);
+    reference.payload = json!({"url":"https://example.invalid/private","title":confidential});
+    let mut prior_reference_id = None;
+    for (window, reference) in [(prior, Some(reference)), (current, None)] {
+        let span = ReviewWindow {
+            start: window.start,
+            end: window.start + Duration::seconds(20),
+        };
+        let claim_object = if window == prior {
+            confidential
+        } else {
+            "Orchid project notes"
+        };
+        let mut observations = vec![review_focus(
+            &format!("review-retention-{}", window.start),
+            span,
+            "Orchid project notes",
+        )];
+        observations.extend(reference);
+        let ack = ingest(&f.store, observations).await;
+        assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+        f.store.normalize_window(window).await.unwrap();
+        let records = f.store.observations(window, true).await.unwrap();
+        let focus = records
+            .iter()
+            .find(|r| r.envelope.kind.as_str() == "focus.span")
+            .unwrap()
+            .id;
+        if window == prior {
+            prior_reference_id = Some(
+                records
+                    .iter()
+                    .find(|r| r.envelope.kind.as_str() == "web.visit")
+                    .unwrap()
+                    .id,
+            );
+        }
+        let evidence: Vec<_> = records.iter().map(|r| r.id).collect();
+        let provider = ReviewEpisodeProvider(json!({
+            "episodes":[{
+                "id":"orchid","intervals":[span],"title":"Reviewed the Orchid project notes",
+                "description":"Reviewed the project in Editor.",
+                "claims":[{"actor":"owner","action":"reviewed","object":claim_object,
+                    "outcome":"unknown","basis":"inferred","evidence":evidence}],
+                "evidence":[focus],"confidence":0.9
+            }],
+            "tasks":[{
+                "id":"orchid-task","intervals":[span],"title":confidential,
+                "description":confidential,"episode_ids":["orchid"],"confidence":0.9,"open":true
+            }],
+            "summary":""
+        }));
+        assert!(
+            hx_server::processing::interpret_window(&f.store, window, &provider)
+                .await
+                .unwrap()
+        );
+    }
+    let rows = f
+        .store
+        .canonical_revisions(prior.start, current.end, &[String::new()])
+        .await
+        .unwrap();
+    let policy = DisclosurePolicy::from_env().unwrap();
+    assert_eq!(
+        rows[1].interpretation["input_manifest"]["disclosure_policy"]["digest"],
+        policy.digest()
+    );
+    assert_eq!(
+        rows[1].interpretation["input_manifest"]["prior_revision_ids"],
+        json!([rows[0].id])
+    );
+    assert_eq!(
+        rows[1].interpretation["input_manifest"]["packet"]["open_tasks"][0]["title"],
+        confidential
+    );
+    let broker = Broker::new(
+        f.store.clone(),
+        policy,
+        SensitiveEgress::from_env(),
+        current,
+    );
+    let query = json!({"level":"episodes","from":current.start,"to":current.end});
+    let before = broker.call("timeline", query.clone()).await.unwrap();
+    assert_eq!(before["tasks"][0]["title"], confidential);
+
+    let removed = f
+        .store
+        .erase(&Scope::Older {
+            before: current.start,
+            kinds: vec!["web.visit".into()],
+            connections: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(removed.records, 1);
+    assert!(
+        f.store
+            .source_envelope(prior_reference_id.unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let prior_result = broker
+        .call(
+            "timeline",
+            json!({"level":"episodes","from":prior.start,"to":prior.end}),
+        )
+        .await
+        .unwrap();
+    assert!(prior_result["tasks"].as_array().unwrap().is_empty());
+    let after = broker.call("timeline", query).await.unwrap();
+    assert!(
+        !after.to_string().contains(confidential),
+        "MCP disclosed prose after a recorded prior dependency lost its evidence under the same policy: {}",
+        after["tasks"]
+    );
+    f.close().await;
+}

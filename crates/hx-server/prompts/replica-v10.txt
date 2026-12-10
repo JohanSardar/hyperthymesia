@@ -26,8 +26,11 @@ optional continues_episode_id:string,optional merged_title:string,optional merge
 Cross-boundary continuation: when <prior_context> lists a continuable_episodes entry from the
 immediately preceding 30-minute window and activity at the start of THIS window continues the
 same goal with NO unknown or away gap between them, set continues_episode_id to that prior
-episode's id, and write merged_title and merged_description summarizing the ENTIRE combined
-stretch accurately from the combined evidence (without drifting beyond what is verified).
+episode's id. merged_title names the ENTIRE combined stretch: it is accepted only when it is
+exactly the prior episode's title or exactly this episode's title, so write this episode's
+title to fit the whole stretch when one title can. merged_description is accepted only when
+every sentence in it is a sentence of the prior episode's description or of this episode's
+description. Anything else is dropped and the server joins the two titles and descriptions.
 Keep the episode's intervals, claims, and evidence strictly within THIS window using ONLY
 evidence IDs from THIS run—the server merges prior intervals, claims, and citations.
 Split cleanly (omit continues_episode_id, merged_title, merged_description) whenever the user's
