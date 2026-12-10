@@ -1086,6 +1086,19 @@ pub(crate) async fn interpret_window_with_settle(
                     }
                     value = merged;
                 }
+                // The model joins and names a stretch through continue_episode;
+                // its final answer only has to carry the episode with that id.
+                let (made, refused) = {
+                    let audit = broker.audit.lock().await;
+                    (audit.continuations.clone(), audit.refused_continuations.clone())
+                };
+                for episode in &mut value.episodes {
+                    if let Some(made) = made.get(&episode.id) {
+                        episode.continues_episode_id = Some(made.prior_episode_id.clone());
+                        episode.merged_title = Some(made.title.clone());
+                        episode.merged_description = Some(made.description.clone());
+                    }
+                }
                 let mut failures = hx_interpret::check(&value, &packet);
                 let mut repaired = value.clone();
                 hx_interpret::check_and_repair(&mut repaired, &packet);
@@ -1095,6 +1108,20 @@ pub(crate) async fn interpret_window_with_settle(
                     &boundary_timeline,
                 );
                 failures.extend(boundary_failures);
+                repaired.continuations.extend(refused);
+                for (episode_id, made) in &made {
+                    if !value.episodes.iter().any(|e| e.id == *episode_id) {
+                        repaired.continuations.push(hx_interpret::ContinuationRecord {
+                            episode_id: episode_id.clone(),
+                            prior_episode_id: made.prior_episode_id.clone(),
+                            outcome: "refused".into(),
+                            reason: Some(
+                                "continue_episode accepted it, but the final answer has no episode with this id"
+                                    .into(),
+                            ),
+                        });
+                    }
+                }
                 if let Some(response) = responses.last_mut() {
                     response["check_failures"] = serde_json::to_value(&failures)?;
                 }

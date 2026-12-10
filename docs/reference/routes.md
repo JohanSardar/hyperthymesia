@@ -77,4 +77,4 @@ All public route registrations, including dashboard forms. See [API contracts](a
 | GET | `/v1/day` | [day_api.rs:28](../../crates/hx-server/src/day_api.rs#L28) |
 | GET | `/v1/cite/{id}` | [day_api.rs:29](../../crates/hx-server/src/day_api.rs#L29) |
 | GET | `/v1/find` | [day_api.rs:30](../../crates/hx-server/src/day_api.rs#L30) |
-| POST | `/mcp` | [mcp.rs:1336](../../crates/hx-server/src/mcp.rs#L1336) |
+| POST | `/mcp` | [mcp.rs:1580](../../crates/hx-server/src/mcp.rs#L1580) |

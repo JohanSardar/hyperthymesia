@@ -20,6 +20,11 @@ use std::collections::{BTreeMap, BTreeSet};
 /// occurs between them.
 pub const MAX_CONTINUATION_GAP_S: i64 = 300;
 
+/// A UTC time as the prompts and digests print it: `2026-01-01T09:00:00Z`.
+pub fn utc(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+}
+
 /// One immutable window revision entering the cross-window merger.
 #[derive(Debug, Clone)]
 pub struct RevisionSlice {
@@ -86,6 +91,22 @@ pub struct MergedTimeline {
     pub tasks: Vec<MergedTask>,
 }
 
+/// Why two stretches cannot be joined across a seam, in words a model or an
+/// owner can act on. `interval` is the part of the record that shows the break.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SeamGap {
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<Interval>,
+}
+
+fn seam_gap(reason: impl Into<String>, interval: Option<Interval>) -> Option<SeamGap> {
+    Some(SeamGap {
+        reason: reason.into(),
+        interval,
+    })
+}
+
 /// Returns `true` if merging across `[prior_end, cur_start)` would bridge an
 /// unknown, unverified, suppressed, idle, locked, asleep, or away gap.
 ///
@@ -96,18 +117,28 @@ pub fn boundary_has_gap(
     prior_end: DateTime<Utc>,
     cur_start: DateTime<Utc>,
 ) -> bool {
+    boundary_gap(timeline, prior_end, cur_start).is_some()
+}
+
+/// The same decision as [`boundary_has_gap`], with the reason for a refusal.
+pub fn boundary_gap(
+    timeline: &Timeline,
+    prior_end: DateTime<Utc>,
+    cur_start: DateTime<Utc>,
+) -> Option<SeamGap> {
+    let between = Interval {
+        start: prior_end.min(cur_start),
+        end: prior_end.max(cur_start),
+    };
     if cur_start < prior_end {
-        return true;
+        return seam_gap(
+            "this episode starts before the earlier one ends",
+            Some(between),
+        );
     }
     let gap_s = (cur_start - prior_end).num_seconds();
-    if gap_s > MAX_CONTINUATION_GAP_S {
-        return true;
-    }
     let probe = if cur_start > prior_end {
-        Interval {
-            start: prior_end,
-            end: cur_start,
-        }
+        between
     } else {
         Interval {
             start: prior_end - Duration::seconds(1),
@@ -127,7 +158,10 @@ pub fn boundary_has_gap(
             "unknown" | "probably_away" | "locked_or_asleep"
         ) && span.interval.intersect(&probe).is_some()
         {
-            return true;
+            return seam_gap(
+                format!("attention is {} at the seam", span.label),
+                Some(span.interval),
+            );
         }
     }
 
@@ -143,8 +177,22 @@ pub fn boundary_has_gap(
             "idle" | "locked" | "device_asleep" | "display_off"
         ) && span.interval.intersect(&probe).is_some()
         {
-            return true;
+            return seam_gap(
+                format!("presence is {} at the seam", span.label),
+                Some(span.interval),
+            );
         }
+    }
+
+    // Too far apart to bridge at all. Checked after the lanes above so that an
+    // away or locked stretch, when there is one, is the reason given.
+    if gap_s > MAX_CONTINUATION_GAP_S {
+        return seam_gap(
+            format!(
+                "{gap_s} seconds separate the two stretches; at most {MAX_CONTINUATION_GAP_S} can be bridged"
+            ),
+            Some(between),
+        );
     }
 
     // 3. Collector coverage: focus coverage (when present) must be observed across probe,
@@ -165,25 +213,29 @@ pub fn boundary_has_gap(
             .filter(|c| c.state == CoverageState::Observed)
             .filter_map(|c| c.interval.intersect(&probe))
             .collect();
-        let has_bad = cov_slice
+        let bad = cov_slice
             .iter()
-            .any(|c| c.state != CoverageState::Observed && c.interval.intersect(&probe).is_some());
-        if has_bad && hx_schema::union_len(&observed) < probe.len() {
-            return true;
+            .find(|c| c.state != CoverageState::Observed && c.interval.intersect(&probe).is_some());
+        if let Some(bad) = bad
+            && hx_schema::union_len(&observed) < probe.len()
+        {
+            return seam_gap(
+                "recording was off or unknown at the seam",
+                bad.interval.intersect(&probe),
+            );
         }
         // For any positive separation (> 0), require full observed coverage across the seam gap.
         if cur_start > prior_end {
-            let bridge = Interval {
-                start: prior_end,
-                end: cur_start,
-            };
             let observed_bridge: Vec<Interval> = cov_slice
                 .iter()
                 .filter(|c| c.state == CoverageState::Observed)
-                .filter_map(|c| c.interval.intersect(&bridge))
+                .filter_map(|c| c.interval.intersect(&between))
                 .collect();
-            if hx_schema::union_len(&observed_bridge) < bridge.len() {
-                return true;
+            if hx_schema::union_len(&observed_bridge) < between.len() {
+                return seam_gap(
+                    "part of the time between the two stretches was not recorded",
+                    Some(between),
+                );
             }
         }
     }
@@ -192,10 +244,7 @@ pub fn boundary_has_gap(
     //    across the entire intervening stretch (a brief observed interruption is allowed,
     //    any uncited gap—even sub-second—is never bridged).
     if cur_start > prior_end {
-        let bridge = Interval {
-            start: prior_end,
-            end: cur_start,
-        };
+        let bridge = between;
         let has_focus_lane = timeline.lanes.iter().any(|l| l.id.kind == "focus");
         let activity_spans: Vec<Interval> = if has_focus_lane {
             timeline
@@ -219,11 +268,14 @@ pub fn boundary_has_gap(
                 .collect()
         };
         if hx_schema::union_len(&activity_spans) < bridge.len() {
-            return true;
+            return seam_gap(
+                "no recorded activity covers all of the time between the two stretches",
+                Some(bridge),
+            );
         }
     }
 
-    false
+    None
 }
 
 /// Find the offered prior episode a continuation points at. `target` is always
@@ -278,6 +330,27 @@ pub fn enforce_boundary_continuity(
             };
             interpretation.check_failures.push(failure.clone());
             failures.push(failure);
+            let reason = match (resolve_prior(prior_episodes, &target), cur_start) {
+                (Some(prior), Some(start)) => boundary_gap(boundary_timeline, prior.end, start)
+                    .map(|gap| gap.reason)
+                    .unwrap_or_else(|| "the seam could not be verified".into()),
+                (None, _) => format!("no continuable earlier episode has the id {target}"),
+                (_, None) => "the episode has no time of its own".into(),
+            };
+            let record = crate::ContinuationRecord {
+                episode_id: episode.id.clone(),
+                prior_episode_id: target.clone(),
+                outcome: "refused".into(),
+                reason: Some(reason),
+            };
+            match interpretation
+                .continuations
+                .iter_mut()
+                .find(|c| c.episode_id == record.episode_id)
+            {
+                Some(existing) => *existing = record,
+                None => interpretation.continuations.push(record),
+            }
         }
     }
     failures
@@ -356,19 +429,18 @@ pub fn merge_revisions(revisions: &[RevisionSlice], timeline: Option<&Timeline>)
                     .map(|i| i.end)
                     .max()
                     .unwrap_or(ep_end);
-                let verified_merged_title = ep
-                    .merged_title
-                    .as_deref()
-                    .filter(|t| merged_title_grounded(t, &target.title, &ep.title));
-                let verified_merged_desc = ep.merged_description.as_deref().filter(|d| {
-                    merged_description_grounded(d, &target.description, &ep.description)
-                });
-                target.title = choose_merged_title(&target.title, &ep.title, verified_merged_title);
-                target.description = choose_merged_description(
-                    &target.description,
-                    &ep.description,
-                    verified_merged_desc,
-                );
+                // The name for the whole stretch comes from the model's
+                // continue_episode call. Without one, the earlier name stays.
+                if let Some(title) = ep.merged_title.as_deref().map(str::trim)
+                    && !title.is_empty()
+                {
+                    target.title = title.to_owned();
+                }
+                if let Some(description) = ep.merged_description.as_deref().map(str::trim)
+                    && !description.is_empty()
+                {
+                    target.description = description.to_owned();
+                }
                 for claim in &ep.claims {
                     if !target.claims.contains(claim) {
                         target.claims.push(claim.clone());
@@ -673,43 +745,6 @@ fn collect_episode_evidence(ep: &Episode) -> Vec<EvidenceId> {
     ids
 }
 
-fn flat(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// A merged title is accepted only when it is, word for word and mark for mark,
-/// the prior episode's title or this episode's title. Only spacing is ignored.
-/// Anything looser, including two accepted texts run together, can state
-/// something neither text did.
-pub fn merged_title_grounded(title: &str, prior: &str, current: &str) -> bool {
-    let wanted = flat(title);
-    !wanted.is_empty() && (wanted == flat(prior) || wanted == flat(current))
-}
-
-/// A merged description is accepted only when it is exactly the prior
-/// description, exactly this episode's description, or exactly the join the
-/// server itself would write for the two (`join_descriptions`).
-pub fn merged_description_grounded(description: &str, prior: &str, current: &str) -> bool {
-    let wanted = flat(description);
-    !wanted.is_empty()
-        && (wanted == flat(prior)
-            || wanted == flat(current)
-            || (!flat(prior).is_empty()
-                && !flat(current).is_empty()
-                && wanted == join_descriptions(prior, current)))
-}
-
-/// Two descriptions side by side, always with a visible break between them so
-/// the end of one cannot read as part of the other.
-pub fn join_descriptions(prior: &str, current: &str) -> String {
-    let (prior, current) = (flat(prior), flat(current));
-    if prior.ends_with(['.', '!', '?', '…', ';']) {
-        format!("{prior} {current}")
-    } else {
-        format!("{prior}; {current}")
-    }
-}
-
 /// Coalesce intervals from `prior` and `next` ONLY where verified intervals
 /// touch or overlap (`iv.start <= last.end`). Any positive gap stays disjoint.
 fn coalesce_intervals(prior: &[Interval], next: &[Interval]) -> Vec<Interval> {
@@ -737,45 +772,4 @@ fn union_touching(mut all: Vec<Interval>) -> Vec<Interval> {
         }
     }
     out
-}
-
-fn choose_merged_title(prior: &str, current: &str, model_merged: Option<&str>) -> String {
-    if let Some(title) = model_merged.map(str::trim).filter(|s| !s.is_empty()) {
-        return bound(title, 140);
-    }
-    if prior.eq_ignore_ascii_case(current) {
-        return bound(prior, 140);
-    }
-    if current.is_empty() {
-        return bound(prior, 140);
-    }
-    if prior.is_empty() {
-        return bound(current, 140);
-    }
-    bound(&format!("{prior}; {current}"), 140)
-}
-
-fn choose_merged_description(prior: &str, current: &str, model_merged: Option<&str>) -> String {
-    if let Some(desc) = model_merged.map(str::trim).filter(|s| !s.is_empty()) {
-        return bound(desc, 1024);
-    }
-    if prior.is_empty() {
-        return bound(current, 1024);
-    }
-    if current.is_empty() || prior == current {
-        return bound(prior, 1024);
-    }
-    bound(&join_descriptions(prior, current), 1024)
-}
-
-fn bound(text: &str, max_chars: usize) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() <= max_chars {
-        flat
-    } else {
-        flat.chars()
-            .take(max_chars.saturating_sub(1))
-            .chain(std::iter::once('…'))
-            .collect()
-    }
 }

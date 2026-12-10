@@ -11,7 +11,8 @@ use tokio::sync::{Mutex, watch};
 
 pub const MAX_RESULT_BYTES: usize = 48 * 1024;
 pub const MAX_CALLS: usize = 240;
-pub const WINDOW_TOOLS: [&str; 10] = [
+pub const WINDOW_TOOLS: [&str; 11] = [
+    "continue_episode",
     "window_overview",
     "timeline",
     "search",
@@ -113,6 +114,16 @@ pub struct ContinuablePriorContext {
     pub open_tasks: Vec<hx_interpret::Task>,
     pub prior_revision_ids: Vec<i64>,
     pub input_namespaces: Vec<String>,
+    /// Every earlier episode this run may know about, continuable or not, so a
+    /// refused join can say what separates that episode from this window.
+    pub earlier_episodes: Vec<EarlierEpisode>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EarlierEpisode {
+    pub id: String,
+    pub end: DateTime<Utc>,
+    pub last_window_end: Option<DateTime<Utc>>,
 }
 
 #[derive(Default, serde::Serialize)]
@@ -137,6 +148,22 @@ pub struct Audit {
     pub digest_evidence: BTreeMap<i64, EvidenceItem>,
     #[serde(skip)]
     pub digest_support: BTreeMap<i64, Vec<Interval>>,
+    /// Continuations the model made through `continue_episode`, by its own
+    /// episode id. The latest call for an episode replaces the earlier one.
+    #[serde(skip)]
+    pub continuations: BTreeMap<String, Continuation>,
+    /// Continuations `continue_episode` refused, with the reason it gave.
+    #[serde(skip)]
+    pub refused_continuations: Vec<hx_interpret::ContinuationRecord>,
+}
+
+/// One accepted `continue_episode` call: which earlier episode this window's
+/// episode carries on, and the model's name for the whole stretch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Continuation {
+    pub prior_episode_id: String,
+    pub title: String,
+    pub description: String,
 }
 pub fn bounded(text: &str, cap: usize) -> String {
     let mut end = text.len().min(cap);
@@ -629,15 +656,19 @@ impl Broker {
             prior_revision_ids.insert(rev_id);
         }
         // Track every contributing revision in the merged chain of any continuable episode.
-        if !continuable_episodes.is_empty() {
-            let merged = hx_interpret::merge_revisions(&slices, Some(&boundary));
-            let wanted: std::collections::BTreeSet<&str> =
-                continuable_episodes.iter().map(|p| p.id.as_str()).collect();
-            for ep in merged.episodes {
-                if wanted.contains(ep.id.as_str()) {
-                    prior_revision_ids.extend(ep.revision_ids);
-                }
+        let merged = hx_interpret::merge_revisions(&slices, Some(&boundary));
+        let wanted: std::collections::BTreeSet<&str> =
+            continuable_episodes.iter().map(|p| p.id.as_str()).collect();
+        let mut earlier_episodes = Vec::new();
+        for ep in merged.episodes {
+            if wanted.contains(ep.id.as_str()) {
+                prior_revision_ids.extend(ep.revision_ids.iter().copied());
             }
+            earlier_episodes.push(EarlierEpisode {
+                id: ep.id,
+                end: ep.end,
+                last_window_end: ep.sources.last().map(|s| s.window.end),
+            });
         }
         let mut input_namespaces = std::collections::BTreeSet::new();
         for rev_id in &prior_revision_ids {
@@ -651,7 +682,216 @@ impl Broker {
             open_tasks,
             prior_revision_ids: prior_revision_ids.into_iter().collect(),
             input_namespaces: input_namespaces.into_iter().collect(),
+            earlier_episodes,
         })
+    }
+
+    /// Join this window's episode to the earlier episode it carries on, under a
+    /// name for the whole stretch. Only hard facts are checked: the earlier
+    /// episode is one this run was offered, and the record shows no break at
+    /// the seam. A refusal is an ordinary result that says what to do instead.
+    async fn continue_episode(&self, args: &Value) -> Result<Value> {
+        let text = |key: &str| args[key].as_str().unwrap_or_default().trim().to_owned();
+        let (prior_id, episode_id, title, description) = (
+            text("prior_episode_id"),
+            text("episode_id"),
+            text("title"),
+            text("description"),
+        );
+        for (key, value) in [
+            ("prior_episode_id", &prior_id),
+            ("episode_id", &episode_id),
+            ("title", &title),
+            ("description", &description),
+        ] {
+            ensure!(!value.is_empty(), "{key} must not be empty");
+        }
+        let starts_at: DateTime<Utc> = serde_json::from_value(args["starts_at"].clone())
+            .map_err(|_| anyhow::anyhow!("starts_at must be an ISO 8601 UTC time"))?;
+        let ends_at: Option<DateTime<Utc>> = match args.get("ends_at") {
+            Some(value) => Some(
+                serde_json::from_value(value.clone())
+                    .map_err(|_| anyhow::anyhow!("ends_at must be an ISO 8601 UTC time"))?,
+            ),
+            None => None,
+        };
+        let prior = self.continuable_prior_context(self.window.start).await?;
+        let refuse = |reason: String, gap: Option<Interval>| {
+            let mut result = json!({
+                "continued": false,
+                "reason": reason,
+                "what_to_do": "Write this as a new episode: leave it out of continue_episode and do not set continues_episode_id.",
+            });
+            if let Some(gap) = gap {
+                result["gap"] = json!(gap);
+            }
+            result
+        };
+        let refusal: Result<&hx_interpret::PriorEpisode, Value> = match prior
+            .continuable_episodes
+            .iter()
+            .find(|p| p.id == prior_id)
+        {
+            None => {
+                let offered: Vec<Value> = prior
+                    .continuable_episodes
+                    .iter()
+                    .map(|p| json!({"id":p.id,"title":p.title,"end":p.end}))
+                    .collect();
+                // Say what stands between that episode and this window, when known.
+                let known = prior.earlier_episodes.iter().find(|e| e.id == prior_id);
+                let (reason, gap) = match known {
+                    Some(e) if e.last_window_end != Some(self.window.start) => (
+                        format!(
+                            "{prior_id} ended at {}, in a window that is not the one right before this. Only work that runs up to this window's start ({}) can be carried on.",
+                            hx_interpret::utc(e.end),
+                            hx_interpret::utc(self.window.start)
+                        ),
+                        None,
+                    ),
+                    Some(e) => {
+                        let boundary = self
+                            .boundary_timeline(Interval {
+                                start: self.window.start - Duration::minutes(10),
+                                end: self.window.end,
+                            })
+                            .await?;
+                        let to = starts_at.max(self.window.start);
+                        match hx_interpret::boundary_gap(&boundary, e.end, to) {
+                            Some(gap) => (
+                                format!(
+                                    "{prior_id} ended at {} and the record shows a break before your episode: {}{}. Work across a break is two episodes.",
+                                    hx_interpret::utc(e.end),
+                                    gap.reason,
+                                    gap.interval.map_or(String::new(), |i| format!(
+                                        " ({} to {})",
+                                        hx_interpret::utc(i.start),
+                                        hx_interpret::utc(i.end)
+                                    )),
+                                ),
+                                gap.interval,
+                            ),
+                            None => (
+                                format!(
+                                    "{prior_id} ended at {} and did not run unbroken up to this window's start ({}).",
+                                    hx_interpret::utc(e.end),
+                                    hx_interpret::utc(self.window.start)
+                                ),
+                                None,
+                            ),
+                        }
+                    }
+                    None if offered.is_empty() => (
+                        format!(
+                            "No earlier episode has the id {prior_id}, and none can be continued into this window."
+                        ),
+                        None,
+                    ),
+                    None => (
+                        format!(
+                            "No earlier episode has the id {prior_id}. The ones that can be continued are listed in can_continue."
+                        ),
+                        None,
+                    ),
+                };
+                let mut result = refuse(reason, gap);
+                result["can_continue"] = json!(offered);
+                Err(result)
+            }
+            Some(_) if !self.window.contains(starts_at) => Err(refuse(
+                format!(
+                    "starts_at {} is outside this window ({} to {}). Give the start of your episode's first interval.",
+                    hx_interpret::utc(starts_at),
+                    hx_interpret::utc(self.window.start),
+                    hx_interpret::utc(self.window.end)
+                ),
+                None,
+            )),
+            Some(p) => {
+                let boundary = self
+                    .boundary_timeline(Interval {
+                        start: self.window.start - Duration::minutes(10),
+                        end: self.window.end,
+                    })
+                    .await?;
+                match hx_interpret::boundary_gap(&boundary, p.end, starts_at) {
+                    Some(gap) => Err(refuse(
+                        format!(
+                            "The earlier episode ends at {} and yours starts at {}, and the record shows a break between them: {}{}. Work across a break is two episodes.",
+                            hx_interpret::utc(p.end),
+                            hx_interpret::utc(starts_at),
+                            gap.reason,
+                            gap.interval.map_or(String::new(), |i| format!(
+                                " ({} to {})",
+                                hx_interpret::utc(i.start),
+                                hx_interpret::utc(i.end)
+                            )),
+                        ),
+                        gap.interval,
+                    )),
+                    None => Ok(p),
+                }
+            }
+        };
+        let mut audit = self.audit.lock().await;
+        let prior = match refusal {
+            Ok(prior) => prior,
+            Err(result) => {
+                // A refused call leaves any earlier accepted call for this episode alone.
+                audit
+                    .refused_continuations
+                    .push(hx_interpret::ContinuationRecord {
+                        episode_id,
+                        prior_episode_id: prior_id,
+                        outcome: "refused".into(),
+                        reason: result["reason"].as_str().map(str::to_owned),
+                    });
+                return Ok(result);
+            }
+        };
+        // One earlier episode carries on into one episode, and the other way round.
+        let replaced: Vec<String> = audit
+            .continuations
+            .iter()
+            .filter(|(id, c)| **id == episode_id || c.prior_episode_id == prior_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &replaced {
+            audit.continuations.remove(id);
+        }
+        audit.continuations.insert(
+            episode_id.clone(),
+            Continuation {
+                prior_episode_id: prior_id.clone(),
+                title: title.clone(),
+                description: description.clone(),
+            },
+        );
+        let claims: Vec<Value> = prior
+            .claims
+            .iter()
+            .map(|c| json!({"actor":c.actor,"action":c.action,"object":c.object,"outcome":c.outcome,"basis":c.basis}))
+            .collect();
+        Ok(json!({
+            "continued": true,
+            "episode_id": episode_id,
+            "whole_stretch": {
+                "start": prior.start,
+                "end": ends_at.unwrap_or(starts_at).max(starts_at),
+                "title": title,
+                "description": description,
+            },
+            "earlier_part": {
+                "id": prior.id,
+                "start": prior.start,
+                "end": prior.end,
+                "title": prior.title,
+                "description": prior.description,
+                "claims": claims,
+            },
+            "replaced_earlier_call_for": replaced,
+            "next": format!("Write episode {episode_id} in your final answer with only this window's intervals, claims and evidence, starting at {}. If the title or description should change now that you see the earlier part, call continue_episode again for the same episode_id.", hx_interpret::utc(starts_at)),
+        }))
     }
 
     pub async fn prior_context(&self, before: DateTime<Utc>) -> Result<Value> {
@@ -786,6 +1026,9 @@ impl Broker {
                     audit.live_calls += 1;
                     None
                 }
+            } else if name == "continue_episode" && matches!(self.mode, RunMode::Window) {
+                // Joining an episode reads nothing new, so it is never a lookup.
+                None
             } else if self.mode.tool_names().contains(&name) {
                 if audit.lookups >= self.lookup_limit {
                     Some(tool_error(
@@ -959,7 +1202,7 @@ impl Broker {
         if !failed {
             // Historical snapshots are authorized context, never this run's
             // citable evidence, even if prior prose resembles an EvidenceItem.
-            if name != "prior_context" {
+            if !matches!(name, "prior_context" | "continue_episode") {
                 collect_evidence(&result, &mut audit.evidence);
             }
             audit.attention.extend(attention);
@@ -1018,6 +1261,7 @@ impl Broker {
             "source_info" | "recipe_test" | "recipe_save" | "addon_save" => {
                 self.setup_tool(name, args).await
             }
+            "continue_episode" => self.continue_episode(args).await,
             "prior_context" => {
                 self.prior_context(serde_json::from_value(
                     args.get("before")
@@ -1412,6 +1656,7 @@ fn step_words(name: &str) -> &'static str {
         "recipe_test" => "Tested a pull",
         "recipe_save" => "Saved a pull",
         "addon_save" => "Saved an add-on",
+        "continue_episode" => "Joined an episode to the one before it",
         "prior_context" => "Read earlier day-page entries",
         "read_evidence" => "Read stored records",
         "screen_at" => "Read screen text from one moment",

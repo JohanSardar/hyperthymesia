@@ -90,6 +90,7 @@ async fn broker_modes_enforce_tool_source_and_argument_boundaries() {
     assert_eq!(
         names(&response),
         [
+            "continue_episode",
             "window_overview",
             "timeline",
             "search",

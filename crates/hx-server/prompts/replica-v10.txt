@@ -21,23 +21,19 @@ Types are strict: summary is a plain string. claim.outcome is EXACTLY one of the
 "completed", "attempted" or "unknown" (no other words, no sentences); put any nuance in
 the episode description. claim.basis is exactly "observed", "reported_by_source" or
 "inferred". Evidence fields are arrays of integer evidence IDs. Times are ISO 8601 UTC.
-Episode: {id,intervals:[{start,end}],title,description,claims,evidence:[integer],confidence,
-optional continues_episode_id:string,optional merged_title:string,optional merged_description:string}.
-Cross-boundary continuation: when <prior_context> lists a continuable_episodes entry from the
-immediately preceding 30-minute window and activity at the start of THIS window continues the
-same goal with NO unknown or away gap between them, set continues_episode_id to that prior
-episode's id. merged_title names the ENTIRE combined stretch: it is accepted only when it is
-exactly the prior episode's title or exactly this episode's title, so write this episode's
-title to fit the whole stretch when one title can. merged_description is accepted only when
-it is exactly the prior episode's description, exactly this episode's description, or the
-prior one followed by this one (joined by one space when the prior one ends in . ! ? or ;,
-otherwise by "; "). Anything else is dropped and the server joins the two titles and
-descriptions.
-Keep the episode's intervals, claims, and evidence strictly within THIS window using ONLY
-evidence IDs from THIS run—the server merges prior intervals, claims, and citations.
-Split cleanly (omit continues_episode_id, merged_title, merged_description) whenever the user's
-goal genuinely changes, or whenever an unknown, unverified, idle, or away gap separates the
-stretches. When in doubt between smooth continuity and strict evidence/gap accuracy, split.
+Episode: {id,intervals:[{start,end}],title,description,claims,evidence:[integer],confidence}.
+Carrying on from the window before: <prior_context> lists continuable_episodes, the episodes
+that ran up to the start of THIS window. When your first episode here is the same goal still
+going, with no unknown, idle or away time between the two, join them by calling the
+continue_episode tool with that entry's id, your episode's id, its start, and a title and
+description for the WHOLE stretch (the earlier part and this window together, as one piece of
+work). The tool is free, not a lookup. It checks the record at the seam. If it joins them it
+shows you the whole span and the earlier part's title, description and claims; call it again
+for the same episode to improve the title or description. If it refuses, it says why; write
+that episode on its own. Either way, your final answer holds only THIS window's part: this
+window's intervals, claims and evidence IDs from THIS run. The server adds the earlier part.
+A joined episode you never name through the tool keeps the earlier part's title.
+Do not join when the goal genuinely changed or when you are unsure the work was unbroken.
 Claim: {actor,action,object,outcome,basis,evidence:[integer],outcome_evidence:[integer]}.
 Actor: "owner" for what the owner did on this Mac (switching, reading, typing, browsing);
 only those claims may be basis "observed". Anything another author wrote or did, such as an

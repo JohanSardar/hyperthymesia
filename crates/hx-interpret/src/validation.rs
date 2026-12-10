@@ -34,9 +34,6 @@ fn merged(intervals: impl Iterator<Item = Interval>) -> Vec<Interval> {
 /// Repairs are deterministic and every removal/downgrade is audited.
 pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<CheckFailure> {
     let mut failures = Vec::new();
-    // Recorded in the audit trail but never sent back to the model: the server
-    // already has a fixed fallback, so asking again would buy nothing.
-    let mut notes: Vec<CheckFailure> = Vec::new();
     let mut fail = |item: &str, reason: &str| {
         failures.push(CheckFailure {
             item: item.into(),
@@ -123,6 +120,8 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
     };
     let prior_episodes: &[PriorEpisode] = &packet.prior_episodes;
     let mut continued_priors = BTreeSet::new();
+    // What became of each continuation in this answer: named, defaulted or refused.
+    let mut continuations: Vec<ContinuationRecord> = Vec::new();
     let original_episode_count = value.episodes.len();
     let mut changed_episodes = BTreeSet::new();
     let mut episode_ids = BTreeSet::new();
@@ -143,8 +142,71 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
             || !supported(&episode.intervals)
             || !supported_by_citations(&episode.intervals, &episode.evidence)
         {
-            fail(&episode.id, "rejected invalid episode intervals");
-            return false;
+            // Keep exactly the written time that the cited records cover, and
+            // say which time that is so a repair can copy it.
+            let cited: Vec<Interval> = match &support_by_evidence {
+                Some(by_id) => merged(
+                    episode
+                        .evidence
+                        .iter()
+                        .filter_map(|id| by_id.get(id))
+                        .flatten()
+                        .filter_map(|span| span.intersect(&packet.window)),
+                ),
+                None => merged(support.iter().copied()),
+            };
+            let kept = merged(episode.intervals.iter().flat_map(|written| {
+                let sound = valid_intervals(&[*written], packet.window)
+                    && supported(&[*written])
+                    && supported_by_citations(&[*written], &episode.evidence);
+                if sound {
+                    return vec![*written];
+                }
+                cited
+                    .iter()
+                    .filter_map(|span| span.intersect(written))
+                    .filter(|piece| {
+                        hx_schema::union_len(
+                            &support
+                                .iter()
+                                .filter_map(|s| s.intersect(piece))
+                                .collect::<Vec<_>>(),
+                        ) == piece.end - piece.start
+                    })
+                    .collect()
+            }));
+            let show = |spans: &[Interval]| {
+                spans
+                    .iter()
+                    .map(|i| format!("{} to {}", crate::utc(i.start), crate::utc(i.end)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            if kept.is_empty() {
+                fail(
+                    &episode.id,
+                    &format!(
+                        "rejected invalid episode intervals: you wrote {}; the records you cited cover {}, which is none of that time, so the episode was removed. Use the cited spans exactly or cite the records that cover the time you wrote.",
+                        show(&episode.intervals),
+                        if cited.is_empty() {
+                            "no time in this window".to_owned()
+                        } else {
+                            show(&cited)
+                        },
+                    ),
+                );
+                return false;
+            }
+            fail(
+                &episode.id,
+                &format!(
+                    "rejected invalid episode intervals: you wrote {}; the records you cited cover {}. Only {} was kept. Use those exact spans, or cite the records that cover the rest.",
+                    show(&episode.intervals),
+                    show(&cited),
+                    show(&kept),
+                ),
+            );
+            episode.intervals = kept;
         }
         if !episode.confidence.is_finite() || !(0.0..=1.0).contains(&episode.confidence) {
             fail(&episode.id, "rejected invalid confidence");
@@ -241,55 +303,66 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
         if let Some(target_id) = episode.continues_episode_id.clone() {
             let cur_start = episode.intervals.iter().map(|i| i.start).min();
             let prior = crate::merge::resolve_prior(prior_episodes, &target_id);
-            let valid_continuation = prior.is_some_and(|p| {
-                !episode.claims.is_empty()
-                    && cur_start.is_some_and(|start| {
-                        start >= p.end
-                            && (start - p.end).num_seconds() <= crate::MAX_CONTINUATION_GAP_S
-                    })
-                    && continued_priors.insert(p.id.clone())
-            });
-            if !valid_continuation {
-                crate::merge::clear_continuation(episode);
-                fail(
-                    &episode.id,
-                    "cleared invalid or ungrounded episode continuation",
-                );
-            } else if let Some(p) = prior {
-                crate::merge::bind_continuation(episode, p);
-                let (own_title, own_description) =
-                    (episode.title.clone(), episode.description.clone());
-                let mut dropped_prose = false;
-                episode.merged_title = episode
-                    .merged_title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .and_then(|s| {
-                        if crate::merged_title_grounded(s, &p.title, &own_title) {
-                            Some(bounded_title(s))
+            let refusal = match (prior, cur_start) {
+                (None, _) => Some(format!(
+                    "no continuable earlier episode has the id {target_id}"
+                )),
+                (Some(_), None) => Some("the episode has no time of its own".to_owned()),
+                (Some(_), Some(_)) if episode.claims.is_empty() => {
+                    Some("the episode has no supported claims".to_owned())
+                }
+                (Some(p), Some(start)) if start < p.end => {
+                    Some("it starts before the earlier episode ends".to_owned())
+                }
+                (Some(p), Some(start))
+                    if (start - p.end).num_seconds() > crate::MAX_CONTINUATION_GAP_S =>
+                {
+                    Some(format!(
+                        "{} seconds separate it from the earlier episode; at most {} can be bridged",
+                        (start - p.end).num_seconds(),
+                        crate::MAX_CONTINUATION_GAP_S
+                    ))
+                }
+                (Some(p), Some(_)) if !continued_priors.insert(p.id.clone()) => Some(
+                    "another episode in this window already continues that earlier episode"
+                        .to_owned(),
+                ),
+                _ => None,
+            };
+            match (refusal, prior) {
+                (None, Some(p)) => {
+                    crate::merge::bind_continuation(episode, p);
+                    let filled = |text: &Option<String>| {
+                        text.as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    };
+                    episode.merged_title = filled(&episode.merged_title);
+                    episode.merged_description = filled(&episode.merged_description);
+                    continuations.push(ContinuationRecord {
+                        episode_id: episode.id.clone(),
+                        prior_episode_id: p.id.clone(),
+                        outcome: if episode.merged_title.is_some() {
+                            "named"
                         } else {
-                            dropped_prose = true;
-                            None
+                            "defaulted"
                         }
+                        .into(),
+                        reason: None,
                     });
-                episode.merged_description = episode
-                    .merged_description
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .and_then(|s| {
-                        if crate::merged_description_grounded(s, &p.description, &own_description) {
-                            Some(s.chars().take(1024).collect())
-                        } else {
-                            dropped_prose = true;
-                            None
-                        }
-                    });
-                if dropped_prose {
-                    notes.push(CheckFailure {
-                        item: episode.id.clone(),
-                        reason: "dropped merged episode prose that is not an exact reuse of accepted text; the server joins the accepted texts instead".into(),
+                }
+                (reason, _) => {
+                    crate::merge::clear_continuation(episode);
+                    fail(
+                        &episode.id,
+                        "cleared invalid or ungrounded episode continuation",
+                    );
+                    continuations.push(ContinuationRecord {
+                        episode_id: episode.id.clone(),
+                        prior_episode_id: target_id,
+                        outcome: "refused".into(),
+                        reason,
                     });
                 }
             }
@@ -377,7 +450,7 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
         );
     }
     value.check_failures.extend(failures.clone());
-    value.check_failures.extend(notes);
+    value.continuations = continuations;
     failures
 }
 
