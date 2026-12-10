@@ -89,7 +89,7 @@ function RunsPage() {
             fill
             icon={<History size={20} aria-hidden />}
             title="No runs yet"
-            description="The first runs once a 4-hour window of recording is in. You'll see it here live, then what it cost and what it wrote."
+            description="The first runs once a 30-minute window of recording is in. You'll see it here live, then what it cost and what it wrote."
           >
             <Button render={<Link to="/agent" />}>See the schedule</Button>
           </Empty>
@@ -153,7 +153,7 @@ function RunList({ runs, upcoming, loading, selected }: { runs: AgentRun[]; upco
               return (
                 <NavLink key={run.id} to={`/runs/${run.id}`} className="sidebar-row run-row" aria-current={run.id === selected ? "page" : undefined}>
                   <StatusDot tone={words.dot} />
-                  <span className="sidebar-row-label">{run.kind === "pass" && run.window_start ? windowHours(run.window_start) : runTitle(run)}</span>
+                  <span className="sidebar-row-label">{run.kind === "pass" && run.window_start ? windowHours(run.window_start, run.window_end) : runTitle(run)}</span>
                   <span className="sidebar-row-meta">
                     {run.state === "running"
                       ? duration(seconds(run.started_at, Date.now() * 1000))
@@ -259,7 +259,7 @@ function RunDetail({ id, onChanged, onOpen }: { id: number; onChanged: () => voi
   return (
     <Page width="detail" className="run-page">
       <div className="run-head">
-        <span className="run-kind">{run.kind === "pass" ? "4-hour pass" : run.kind === "setup" ? "Connection setup" : "Test"}</span>
+        <span className="run-kind">{run.kind === "pass" ? "30-minute pass" : run.kind === "setup" ? "Connection setup" : "Test"}</span>
         <div className="run-title-row">
           <h2 className="h1">{runTitle(run)}</h2>
           <Badge tone={words.tone}>
@@ -329,7 +329,7 @@ function RunDetail({ id, onChanged, onOpen }: { id: number; onChanged: () => voi
           }
           hint={
             wrote ? (
-              <Link to={`/today/${day}`} className="run-link">{run.window_start ? windowLabel(run.window_start) : ""} <ArrowUpRight size={11} aria-hidden /></Link>
+              <Link to={`/today/${day}`} className="run-link">{run.window_start ? windowLabel(run.window_start, run.window_end) : ""} <ArrowUpRight size={11} aria-hidden /></Link>
             ) : run.kind === "setup" && run.state === "done" ? (
               <Link to="/connections" className="run-link">{run.label ?? "Connections"} <ArrowUpRight size={11} aria-hidden /></Link>
             ) : undefined

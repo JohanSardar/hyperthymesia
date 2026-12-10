@@ -40,7 +40,7 @@ pub async fn claim(store: &hx_store::Store, lease_seconds: i64) -> Result<Option
             .fetch_all(&mut *tx)
             .await?;
     quarantine_exhausted(&mut tx, &exhausted, now).await?;
-    let r = sqlx::query("WITH candidate AS (SELECT j.id FROM jobs j WHERE j.attempts<j.max_attempts AND j.available_at<=$3 AND (j.state='ready' OR (j.state='running' AND j.lease_until<$3)) AND NOT EXISTS (SELECT 1 FROM jobs live WHERE live.id<>j.id AND live.state='running' AND live.lease_until>$3 AND live.window_start=j.window_start) ORDER BY CASE j.queue WHEN 'interactive' THEN 0 ELSE 1 END, CASE j.kind WHEN 'normalize' THEN 0 ELSE 1 END,j.available_at,j.id LIMIT 1) UPDATE jobs AS j SET state='running',lease_owner=$1,lease_until=$2,attempts=attempts+1,leased_version=request_version FROM candidate c WHERE j.id=c.id RETURNING id,kind,payload,attempts")
+    let r = sqlx::query("WITH candidate AS (SELECT j.id FROM jobs j WHERE j.attempts<j.max_attempts AND j.available_at<=$3 AND (j.state='ready' OR (j.state='running' AND j.lease_until<$3)) AND NOT EXISTS (SELECT 1 FROM jobs live WHERE live.id<>j.id AND live.state='running' AND live.lease_until>$3 AND live.window_start=j.window_start) ORDER BY CASE j.queue WHEN 'interactive' THEN 0 ELSE 1 END, CASE j.kind WHEN 'normalize' THEN 0 WHEN 'compile' THEN 1 ELSE 2 END,j.available_at,coalesce(j.window_start,0),j.id LIMIT 1) UPDATE jobs AS j SET state='running',lease_owner=$1,lease_until=$2,attempts=attempts+1,leased_version=request_version FROM candidate c WHERE j.id=c.id RETURNING id,kind,payload,attempts")
         .bind(&owner).bind(Ts(now.0+lease_seconds*1_000_000)).bind(now).fetch_optional(&mut *tx).await?;
     tx.commit().await?;
     Ok(r.map(|r| Job {

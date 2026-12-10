@@ -171,7 +171,7 @@ function RunLink({ run }: { run: AgentRun }) {
   return (
     <NavLink to={`/runs/${run.id}`} className="sidebar-row">
       <StatusDot tone={run.state === "running" ? "live" : run.state === "done" || run.state === "skipped" ? "ok" : run.state === "failed" ? "error" : "warning"} />
-      <span className="sidebar-row-label">{run.kind === "pass" && run.window_start ? windowHours(run.window_start) : runTitle(run)}</span>
+      <span className="sidebar-row-label">{run.kind === "pass" && run.window_start ? windowHours(run.window_start, run.window_end) : runTitle(run)}</span>
       <span className="sidebar-row-meta">{run.state === "running" ? "running" : dayWord(at(run.kind === "pass" && run.window_start ? run.window_start : run.started_at)).replace("Yesterday", "yest.")}</span>
     </NavLink>
   )
@@ -239,8 +239,8 @@ function Schedule({ upcoming, loaded }: { upcoming: { available_at: number; catc
       <Card>
         <Row
           leading={<CalendarClock size={16} strokeWidth={1.75} className="row-icon" aria-hidden />}
-          label="Every 4 hours"
-          description="When a 4-hour window ends and its last minutes are in, the AI reads what was recorded in it and writes that part of your day page."
+          label="Every 30 minutes"
+          description="When a 30-minute window ends and its last minutes are in, the AI reads what was recorded in it, continues ongoing work, and updates your day page. Idle windows are skipped."
           control={<span className="schedule-next">{!loaded ? <Skeleton width={90} /> : next ? `Next ${when(next.available_at)}` : "Waiting for recording"}</span>}
         />
         <Row

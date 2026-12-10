@@ -65,6 +65,13 @@ pub fn revision_dependency_ids(content: &Value, run: Option<&Value>) -> Option<V
                     .flatten()
                     .filter_map(|r| r["revision_id"].as_i64()),
             );
+            ids.extend(
+                call.pointer("/result/prior_revision_ids")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_i64),
+            );
         }
     }
     Some(ids.into_iter().collect())

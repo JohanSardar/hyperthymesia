@@ -12,19 +12,19 @@ function dayWord(date: Date) {
   return date.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })
 }
 
-/** "6:00–10:00 PM" (or "18:00–22:00"), the hours of a four-hour window. */
-function windowHours(startUs: number) {
+/** "6:00–6:30 PM" (or "18:00–18:30"), the time span of an interpretation window. */
+function windowHours(startUs: number, endUs?: number | null) {
   const start = at(startUs)
-  const end = new Date(start.getTime() + 4 * 3_600_000)
+  const end = endUs ? at(endUs) : new Date(start.getTime() + 30 * 60_000)
   const short = (d: Date) => d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })
   const [a, b] = [short(start), short(end)]
   const suffix = (t: string) => t.match(/\s?[^\d:\s]+$/)?.[0] ?? ""
   return suffix(a) && suffix(a) === suffix(b) ? `${a.slice(0, -suffix(a).length)}–${b}` : `${a}–${b}`
 }
 
-/** "Today, 6:00–10:00 PM" for a four-hour window. */
-function windowLabel(startUs: number) {
-  return `${dayWord(at(startUs))}, ${windowHours(startUs)}`
+/** "Today, 6:00–6:30 PM" for an interpretation window. */
+function windowLabel(startUs: number, endUs?: number | null) {
+  return `${dayWord(at(startUs))}, ${windowHours(startUs, endUs)}`
 }
 
 /** The local YYYY-MM-DD of a window, for its day page. */
@@ -36,7 +36,7 @@ function dayKey(startUs: number) {
 function runTitle(run: AgentRun) {
   if (run.kind === "setup") return `Set up ${run.label ?? "a connection"}`
   if (run.kind === "check") return "Test"
-  return run.window_start ? windowLabel(run.window_start) : "Pass"
+  return run.window_start ? windowLabel(run.window_start, run.window_end) : "Pass"
 }
 
 function seconds(fromUs: number, toUs: number) {

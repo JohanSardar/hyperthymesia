@@ -100,8 +100,67 @@ pub async fn compile_window(store: &Store, w: Interval) -> Result<(Timeline, i64
     }
     Ok((timeline, generation))
 }
+fn is_idle_input_bucket(e: &hx_schema::Envelope) -> bool {
+    e.kind.as_str() == "input.bucket"
+        && e.payload["keys"].as_u64().unwrap_or(0) == 0
+        && e.payload["clicks"].as_u64().unwrap_or(0) == 0
+        && e.payload["scroll_events"].as_u64().unwrap_or(0) == 0
+        && e.payload["mouse_px"].as_u64().unwrap_or(0) == 0
+}
+
+/// A leftover foreground `focus.span` on a device that was locked, asleep, idle,
+/// or away for the span's entire presence in `w` is not user activity.
+fn focus_fully_idle_or_away(timeline: &Timeline, o: &hx_compile::Observation, w: Interval) -> bool {
+    if o.envelope.kind.as_str() != "focus.span" {
+        return false;
+    }
+    let Some(device) = &o.envelope.device else {
+        return false;
+    };
+    let lane_key = format!("device:{device}");
+    let start = o
+        .envelope
+        .time
+        .source_start
+        .unwrap_or(o.envelope.time.observed_at);
+    let end = o.envelope.time.source_end.unwrap_or(start);
+    let Some(span) = (if end > start {
+        Interval { start, end }.intersect(&w)
+    } else {
+        w.contains(start).then_some(Interval { start, end: start })
+    }) else {
+        return true;
+    };
+    let covered_by = |lane_kind: &str, labels: &[&str]| {
+        let matching: Vec<Interval> = timeline
+            .lanes
+            .iter()
+            .filter(|l| l.id.key == lane_key && l.id.kind == lane_kind)
+            .flat_map(|l| &l.intervals)
+            .filter(|i| labels.contains(&i.label.as_str()))
+            .filter_map(|i| {
+                if span.is_empty() {
+                    i.interval.contains(span.start).then_some(span)
+                } else {
+                    i.interval.intersect(&span)
+                }
+            })
+            .collect();
+        if span.is_empty() {
+            !matching.is_empty()
+        } else {
+            hx_schema::union_len(&matching) == span.len()
+        }
+    };
+    covered_by(
+        "presence",
+        &["idle", "locked", "device_asleep", "display_off"],
+    ) || covered_by("attention", &["locked_or_asleep", "probably_away"])
+}
+
 /// Admission is based on the resolved in-window timeline and the same visible
-/// projection fx uses. Lead-in context and hidden/raw media cannot buy a run.
+/// projection fx uses. Lead-in context, housekeeping, idle/away-only windows,
+/// and hidden/raw media cannot buy a run.
 pub(crate) async fn admit_visible_window(store: &Store, w: Interval) -> Result<bool> {
     let (timeline, generation) = compile_window(store, w).await?;
     let ids: std::collections::HashSet<_> = timeline
@@ -129,6 +188,8 @@ pub(crate) async fn admit_visible_window(store: &Store, w: Interval) -> Result<b
                 o.envelope.kind.as_str(),
                 "collector.health" | "clock.calibration" | "presence.span"
             )
+            && !is_idle_input_bucket(&o.envelope)
+            && !focus_fully_idle_or_away(&timeline, &o, w)
             && !broker.project(o.id, &o.envelope).await?.is_empty()
         {
             return Ok(true);
@@ -190,18 +251,38 @@ async fn interpret_window_key<P: Provider>(
         if revision_exists(store, w, generation, &manifest_identity(&manifest)).await? {
             return Ok(false);
         }
-        let interpretation = hx_interpret::interpret(&packet, provider)
-            .await
-            .map_err(|error| {
-                let category = match &error {
-                    hx_interpret::InterpretError::Provider(_) => Failure::Provider,
-                    hx_interpret::InterpretError::Parse(_) => Failure::ModelOutput,
-                };
-                anyhow::Error::new(error).context(category)
-            })?;
+        let mut interpretation =
+            hx_interpret::interpret(&packet, provider)
+                .await
+                .map_err(|error| {
+                    let category = match &error {
+                        hx_interpret::InterpretError::Provider(_) => Failure::Provider,
+                        hx_interpret::InterpretError::Parse(_) => Failure::ModelOutput,
+                    };
+                    anyhow::Error::new(error).context(category)
+                })?;
         let failures = hx_interpret::check(&interpretation, &packet);
         if !failures.is_empty() {
             return Err(Failure::EvidenceChecks.into());
+        }
+        if !packet.prior_episodes.is_empty() {
+            let broker = crate::mcp::Broker::new(
+                store.clone(),
+                crate::disclosure::current(store).await?,
+                SensitiveEgress::from_env(),
+                w,
+            );
+            let boundary = broker
+                .boundary_timeline(Interval {
+                    start: w.start - Duration::minutes(10),
+                    end: w.end,
+                })
+                .await?;
+            hx_interpret::enforce_boundary_continuity(
+                &mut interpretation,
+                &packet.prior_episodes,
+                &boundary,
+            );
         }
         let mut value = serde_json::to_value(interpretation)?;
         value["input_manifest"] = manifest;
@@ -347,6 +428,7 @@ pub async fn prepare_input_with_policy(
     evidence.extend(crate::ocr::derived_evidence_for_sources(store, &stills).await?);
     let broker = crate::mcp::Broker::new(store.clone(), disclosure.clone(), sensitive, w);
     let prior = broker.prior_context(w.start).await?;
+    let prior_ctx = broker.continuable_prior_context(w.start).await?;
     let entities: Vec<String> = prior["entities"]
         .as_array()
         .into_iter()
@@ -393,6 +475,7 @@ pub async fn prepare_input_with_policy(
                 .map(str::to_owned),
         );
     }
+    namespaces.extend(prior_ctx.input_namespaces.iter().cloned());
     let namespaces: Vec<String> = namespaces.into_iter().collect();
     // Compile only the public evidence projection: captured strings never bypass egress policy.
     let safe_observations: Vec<_> = observations
@@ -401,13 +484,31 @@ pub async fn prepare_input_with_policy(
         .collect();
     let mut safe_timeline = hx_compile::compile(&safe_observations, expanded);
     safe_timeline.window = w;
-    let mut packet = hx_interpret::build_packet(&safe_timeline, &evidence, &entities, &open_tasks);
+    let mut packet = hx_interpret::build_packet_with_prior(
+        &safe_timeline,
+        &evidence,
+        &entities,
+        &open_tasks,
+        &prior_ctx.continuable_episodes,
+    );
     packet.window = w;
     let timeline_hash = store
         .compiled_timeline_hash(w, generation)
         .await?
         .ok_or(Deferred::InputChanged)?;
-    let mut manifest = json!({"window":w,"timeline_hash":timeline_hash,"overlap_window":expanded,"input_generation":generation,"compiler_version":hx_compile::COMPILER_VERSION,"normalizer_version":"normalize/v1","prompt_version":hx_interpret::PROMPT_VERSION,"provider":provider_name,"sensitive_egress":sensitive,"disclosure_policy":{"version":POLICY_VERSION,"digest":disclosure.digest(),"policy":disclosure},"packet":packet,"input_namespaces":namespaces,"prior_revision_ids":prior["revisions"].as_array().into_iter().flatten().take(1).filter(|_| !packet.open_tasks.is_empty()).filter_map(|r| r["revision_id"].as_i64()).collect::<Vec<_>>()});
+    let mut prior_revision_ids: std::collections::BTreeSet<i64> = prior["revisions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(1)
+        .filter(|_| !packet.open_tasks.is_empty())
+        .filter_map(|r| r["revision_id"].as_i64())
+        .collect();
+    if !packet.prior_episodes.is_empty() {
+        prior_revision_ids.extend(prior_ctx.prior_revision_ids);
+    }
+    let prior_revision_ids: Vec<i64> = prior_revision_ids.into_iter().collect();
+    let mut manifest = json!({"window":w,"timeline_hash":timeline_hash,"overlap_window":expanded,"input_generation":generation,"compiler_version":hx_compile::COMPILER_VERSION,"normalizer_version":"normalize/v1","prompt_version":hx_interpret::PROMPT_VERSION,"provider":provider_name,"sensitive_egress":sensitive,"disclosure_policy":{"version":POLICY_VERSION,"digest":disclosure.digest(),"policy":disclosure},"packet":packet,"input_namespaces":namespaces,"prior_revision_ids":prior_revision_ids});
     packet.input_digest = hx_store::hash(&serde_json::to_vec(&manifest)?);
     // Informational grants cannot change a packet or run identity.
     if !disclosure.source_grants.is_empty() {
@@ -557,7 +658,7 @@ pub async fn schedule(store: &Store) -> Result<()> {
     // compilation is already clean or whose previous canonical view is stale.
     hx_jobs::revive_window_jobs(store).await?;
     crate::setup::reconcile(store).await?;
-    let current = hx_store::window_at(Utc::now() - Duration::hours(4));
+    let current = hx_store::window_at(Utc::now() - hx_store::WINDOW_DURATION);
     store.generation(current).await?;
     store.schedule_compilations().await?;
     store.schedule_daily_sweep(Utc::now()).await?;
@@ -570,7 +671,7 @@ fn interpret_settle_s() -> i64 {
         .ok()
         .and_then(|s| s.parse::<i64>().ok())
         .filter(|s| *s >= 0)
-        .unwrap_or(600)
+        .unwrap_or(120)
 }
 
 // A file lock under the data dir serializes manual runs and lease recovery as well

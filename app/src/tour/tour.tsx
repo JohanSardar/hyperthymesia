@@ -15,7 +15,7 @@ const stops: Stop[] = [
     label: "Today",
     icon: CalendarDays,
     title: "Your day, as it happens",
-    body: "Every 4 hours your AI writes what you did here. Each line links to the exact record it came from. Past days are in the sidebar.",
+    body: "Every 30 minutes your AI writes what you did here and merges ongoing work across boundaries. Each line links to the exact record it came from. Past days are in the sidebar.",
   },
   {
     label: "Connections",

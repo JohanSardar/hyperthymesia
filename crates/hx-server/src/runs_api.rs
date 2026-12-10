@@ -58,7 +58,7 @@ pub(crate) async fn owner_write(store: &Store, headers: &HeaderMap) -> ApiResult
 
 macro_rules! run_fields {
     () => {
-        "json_object('id',r.id,'kind',r.kind,'job_id',r.job_id,'window_start',r.window_start,'label',r.label,'provider',r.provider,'model',r.model,'effort',r.effort,'started_at',r.started_at,'finished_at',r.finished_at,'state',r.state,'problem',r.problem,'cost_usd',r.cost_usd,'input_tokens',r.input_tokens,'output_tokens',r.output_tokens,'revision_id',r.revision_id,'steps',json_array_length(r.log))"
+        "json_object('id',r.id,'kind',r.kind,'job_id',r.job_id,'window_start',r.window_start,'window_end',CASE WHEN r.window_start IS NOT NULL THEN coalesce((SELECT w.end_at FROM windows w WHERE w.start_at=r.window_start),r.window_start+1800000000) ELSE NULL END,'label',r.label,'provider',r.provider,'model',r.model,'effort',r.effort,'started_at',r.started_at,'finished_at',r.finished_at,'state',r.state,'problem',r.problem,'cost_usd',r.cost_usd,'input_tokens',r.input_tokens,'output_tokens',r.output_tokens,'revision_id',r.revision_id,'steps',json_array_length(r.log))"
     };
 }
 
@@ -110,7 +110,7 @@ async fn detail(
     let run: Option<Value> = sqlx::query_scalar(concat!(
         "SELECT json_set(",
         run_fields!(),
-        ",'$.log',json(r.log),'$.job',(SELECT json_object('state',j.state,'attempts',j.attempts,'max_attempts',j.max_attempts,'available_at',j.available_at,'source_id',json_extract(j.payload,'$.source')) FROM jobs j WHERE j.id=r.job_id),'$.window_end',r.window_start+14400000000) FROM agent_runs r WHERE r.id=$1"
+        ",'$.log',json(r.log),'$.job',(SELECT json_object('state',j.state,'attempts',j.attempts,'max_attempts',j.max_attempts,'available_at',j.available_at,'source_id',json_extract(j.payload,'$.source')) FROM jobs j WHERE j.id=r.job_id)) FROM agent_runs r WHERE r.id=$1"
     ))
     .bind(id)
     .fetch_optional(&store.pool)

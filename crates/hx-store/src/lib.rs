@@ -59,12 +59,16 @@ fn random_secret() -> Result<String> {
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(hex::encode(bytes))
 }
+pub const WINDOW_SECONDS: i64 = 1800;
+pub const WINDOW_DURATION: Duration = Duration::seconds(WINDOW_SECONDS);
+
 pub fn window_at(t: DateTime<Utc>) -> Interval {
-    let start = DateTime::from_timestamp(t.timestamp().div_euclid(14400) * 14400, 0)
-        .expect("valid timestamp");
+    let start =
+        DateTime::from_timestamp(t.timestamp().div_euclid(WINDOW_SECONDS) * WINDOW_SECONDS, 0)
+            .expect("valid timestamp");
     Interval {
         start,
-        end: start + Duration::hours(4),
+        end: start + WINDOW_DURATION,
     }
 }
 impl Store {
@@ -604,27 +608,61 @@ impl Store {
             && current == revision.get::<i64, _>("input_generation")
             && w.start == DateTime::<Utc>::from(revision.get::<Ts, _>("start_at"));
         if publish {
-            let previous:Option<Value>=sqlx::query_scalar("SELECT coalesce(interpretation->'tasks','null') FROM revisions WHERE id=(SELECT canonical_revision FROM windows WHERE start_at=$1)")
+            let previous: Option<Value> = sqlx::query_scalar("SELECT interpretation FROM revisions WHERE id=(SELECT canonical_revision FROM windows WHERE start_at=$1)")
                 .bind(Ts::from(w.start)).fetch_optional(&mut *tx).await?;
             let stored: Value = revision.get("interpretation");
-            let open_tasks = |tasks: &Value| -> Vec<Value> {
-                tasks
-                    .as_array()
+            let open_tasks = |interp: &Value| -> Vec<Value> {
+                interp
+                    .get("tasks")
+                    .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
                     .filter(|task| task["open"].as_bool() == Some(true))
                     .cloned()
                     .collect()
             };
-            if open_tasks(previous.as_ref().unwrap_or(&Value::Null))
-                != open_tasks(stored.get("tasks").unwrap_or(&Value::Null))
-            {
-                // A consumer with no prior open tasks records no dependency ID.
-                // The same 16h lookback as prior_context must still become stale
-                // when new tasks appear. Recorded dependencies use the indexed table;
-                // legacy runs retain the lookback fallback. Mark only; payment stays cadence-gated.
-                sqlx::query("UPDATE windows SET generation=generation+1,dirty=true WHERE start_at >= $1 AND start_at < $1+57600000000 AND (canonical_revision IN (SELECT revision_id FROM revision_dependencies WHERE prior_revision_id IN (SELECT id FROM revisions WHERE start_at=$2)) OR $3 OR canonical_revision IS NULL OR canonical_revision IN (SELECT id FROM revisions WHERE NOT has_dependency_record))")
-                    .bind(Ts::from(w.end)).bind(Ts::from(w.start)).bind(!open_tasks(stored.get("tasks").unwrap_or(&Value::Null)).is_empty()).execute(&mut *tx).await?;
+            let continuable_episodes = |interp: &Value| -> Vec<Value> {
+                interp
+                    .get("episodes")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|ep| {
+                        ep["intervals"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|i| {
+                                i["end"]
+                                    .as_str()
+                                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                                    .map(|dt| dt.with_timezone(&Utc))
+                            })
+                            .max()
+                            .is_some_and(|end| end + Duration::minutes(5) >= w.end)
+                    })
+                    .cloned()
+                    .collect()
+            };
+            let prev_ref = previous.as_ref().unwrap_or(&Value::Null);
+            let tasks_changed = open_tasks(prev_ref) != open_tasks(&stored);
+            let episodes_changed = continuable_episodes(prev_ref) != continuable_episodes(&stored);
+            if tasks_changed || episodes_changed {
+                // A consumer with no prior open tasks or trailing episodes records no
+                // dependency ID. The same 16h lookback as prior_context must still
+                // become stale when new tasks or trailing episodes appear. Recorded
+                // dependencies use the indexed table; legacy runs retain the lookback
+                // fallback. Mark only; payment stays cadence-gated.
+                let has_new_tasks = !open_tasks(&stored).is_empty();
+                let has_new_trailing = !continuable_episodes(&stored).is_empty();
+                sqlx::query("UPDATE windows SET generation=generation+1,dirty=true WHERE start_at >= $1 AND start_at < $1+57600000000 AND empty_generation IS DISTINCT FROM generation AND (canonical_revision IN (SELECT revision_id FROM revision_dependencies WHERE prior_revision_id IN (SELECT id FROM revisions WHERE start_at=$2)) OR ($3 AND $4) OR ($5 AND start_at=$1) OR canonical_revision IS NULL OR canonical_revision IN (SELECT id FROM revisions WHERE NOT has_dependency_record))")
+                    .bind(Ts::from(w.end))
+                    .bind(Ts::from(w.start))
+                    .bind(tasks_changed)
+                    .bind(has_new_tasks)
+                    .bind(episodes_changed && has_new_trailing)
+                    .execute(&mut *tx)
+                    .await?;
             }
             sqlx::query("UPDATE windows SET canonical_revision=$2 WHERE start_at=$1")
                 .bind(Ts::from(w.start))

@@ -462,7 +462,7 @@ function Status() {
         <Progress label="Working out what to read" />
       </div>
       <div className="kit-stack-tight">
-        <Callout icon={<Info size={15} />} title="Passes run every 4 hours">
+        <Callout icon={<Info size={15} />} title="Passes run every 30 minutes">
           The next one starts at 14:00.
         </Callout>
         <Callout tone="primary" icon={<ShieldCheck size={15} />} title="Recording stays on this Mac" actions={<Button size="xs">Learn more</Button>}>
@@ -498,7 +498,7 @@ function Empties() {
         </Empty>
       </Card>
       <Card>
-        <Empty title="No runs yet" description="Passes run every 4 hours." />
+        <Empty title="No runs yet" description="Passes run every 30 minutes." />
       </Card>
       <Card>
         <p className="sidebar-empty">No saved searches yet</p>

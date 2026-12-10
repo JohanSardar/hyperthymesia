@@ -118,6 +118,12 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
                 ) == i.end - i.start
         })
     };
+    let prior_episodes: BTreeMap<&str, &PriorEpisode> = packet
+        .prior_episodes
+        .iter()
+        .map(|p| (p.id.as_str(), p))
+        .collect();
+    let mut continued_priors = BTreeSet::new();
     let original_episode_count = value.episodes.len();
     let mut changed_episodes = BTreeSet::new();
     let mut episode_ids = BTreeSet::new();
@@ -223,6 +229,55 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
             fail(
                 &episode.id,
                 "regenerated episode prose from retained claims",
+            );
+            if episode.merged_title.is_some() || episode.merged_description.is_some() {
+                episode.merged_title = None;
+                episode.merged_description = None;
+                fail(
+                    &episode.id,
+                    "cleared merged episode prose after claim repair",
+                );
+            }
+        }
+        if let Some(target_id) = episode.continues_episode_id.clone() {
+            let cur_start = episode.intervals.iter().map(|i| i.start).min();
+            let prior = prior_episodes.get(target_id.as_str()).copied();
+            let valid_continuation = prior.is_some_and(|p| {
+                !episode.claims.is_empty()
+                    && cur_start.is_some_and(|start| {
+                        start >= p.end
+                            && (start - p.end).num_seconds() <= crate::MAX_CONTINUATION_GAP_S
+                    })
+                    && continued_priors.insert(target_id.clone())
+            });
+            if !valid_continuation {
+                episode.continues_episode_id = None;
+                episode.merged_title = None;
+                episode.merged_description = None;
+                fail(
+                    &episode.id,
+                    "cleared invalid or ungrounded episode continuation",
+                );
+            } else {
+                episode.merged_title = episode
+                    .merged_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(bounded_title);
+                episode.merged_description = episode
+                    .merged_description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(1024).collect());
+            }
+        } else if episode.merged_title.is_some() || episode.merged_description.is_some() {
+            episode.merged_title = None;
+            episode.merged_description = None;
+            fail(
+                &episode.id,
+                "cleared merged prose on standalone episode without continues_episode_id",
             );
         }
         true

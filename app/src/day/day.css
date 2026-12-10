@@ -1070,6 +1070,15 @@ mark.hit {
   box-shadow: inset 0 0 0 var(--hairline) var(--border-2);
 }
 
+.lane-span[data-tone="episode"] {
+  background: var(--primary-soft);
+  box-shadow: inset 0 0 0 var(--hairline) color-mix(in oklch, var(--primary) 55%, transparent);
+}
+
+.lane-span[data-tone="episode"] .lane-span-text {
+  color: var(--primary-ink);
+}
+
 .lane-span[data-tone="on"] {
   background: var(--primary);
 }

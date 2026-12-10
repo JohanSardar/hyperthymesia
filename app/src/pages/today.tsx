@@ -18,6 +18,7 @@ import {
   todayKey,
   total,
   totals,
+  union,
   type Cite,
   type DayEpisode,
   type DayGoal,
@@ -90,9 +91,10 @@ function EpisodeRow({ episode, open }: { episode: DayEpisode; open: Open }) {
         {episode.description && episode.description !== episode.title && <span className="episode-description">{episode.description}</span>}
         <span className="line-meta">
           {when} · {duration(total(episode.spans))}
+          {episode.merged && episode.sourceCount > 1 ? ` · merged across ${episode.sourceCount} intervals` : ""}
         </span>
       </div>
-      <CiteButton cites={episode.evidence.map((id) => ({ id, revision: episode.revision }))} title={episode.title} when={when} open={open} />
+      <CiteButton cites={episode.cites} title={episode.title} when={when} open={open} />
     </li>
   )
 }
@@ -107,7 +109,7 @@ function TaskRow({ task, open }: { task: DayTask; open: Open }) {
         <button type="button" className="task-toggle" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
           <ChevronDown size={13} className="task-chevron" aria-hidden />
           <span className="task-title">{task.title}</span>
-          {task.open && task.end >= Date.now() - 4 * 3600_000 && <Badge>still going</Badge>}
+          {task.open && task.end >= Date.now() - 60 * 60_000 && <Badge>still going</Badge>}
         </button>
         <span className="task-duration" title={when}>
           {duration(total(task.spans))}
@@ -171,13 +173,16 @@ function BriefText({ text }: { text: string }) {
 }
 
 function Brief({ notes, open }: { notes: WindowNote[]; open: Open }) {
+  const [showAll, setShowAll] = useState(false)
   const written = notes.filter((n) => n.status === "written" && n.summary)
   if (!written.length) return null
+  const limit = 6
+  const visible = showAll || written.length <= limit ? written : written.slice(0, limit)
   return (
     <section className="day-section">
       <h3 className="day-section-title">In brief</h3>
       <ol className="brief">
-        {written.map((n) => (
+        {visible.map((n) => (
           <li key={n.start} className="brief-line" data-line="summary">
             <span className="line-time">{timeRange(n.start, n.end)}</span>
             <BriefText text={n.summary ?? ""} />
@@ -185,6 +190,11 @@ function Brief({ notes, open }: { notes: WindowNote[]; open: Open }) {
           </li>
         ))}
       </ol>
+      {written.length > limit && (
+        <button type="button" className="brief-more" onClick={() => setShowAll(!showAll)}>
+          {showAll ? "Show fewer stretches" : `Show all ${written.length} stretches`}
+        </button>
+      )}
     </section>
   )
 }
@@ -192,17 +202,18 @@ function Brief({ notes, open }: { notes: WindowNote[]; open: Open }) {
 function NotWritten({ notes, dayKey }: { notes: WindowNote[]; dayKey: string }) {
   const pending = notes.filter((n) => n.status === "not-written")
   if (!pending.length) return null
-  const list = pending.map((n) => timeRange(n.start, n.end)).join(", ")
+  const merged = union(pending.map((n) => ({ start: n.start, end: n.end })))
+  const list = merged.map((n) => timeRange(n.start, n.end)).join(", ")
   return (
     <Callout
-      title={pending.length === 1 ? "Part of this day isn't written up yet" : "Parts of this day aren't written up yet"}
+      title={merged.length === 1 ? "Part of this day isn't written up yet" : "Parts of this day aren't written up yet"}
       actions={
-        <Button size="sm" render={<Link to={`/timeline/${dayKey}?at=${encodeURIComponent(new Date(pending[0].start).toISOString())}`} />}>
+        <Button size="sm" render={<Link to={`/timeline/${dayKey}?at=${encodeURIComponent(new Date(merged[0].start).toISOString())}`} />}>
           See what was recorded
         </Button>
       }
     >
-      {list} {pending.length === 1 ? "was" : "were"} recorded, but the AI hasn't written an account of {pending.length === 1 ? "it" : "them"}. The timeline shows the raw record.
+      {list} {merged.length === 1 ? "was" : "were"} recorded, but the AI hasn't written an account of {merged.length === 1 ? "it" : "them"}. The timeline shows the raw record.
     </Callout>
   )
 }
@@ -210,9 +221,10 @@ function NotWritten({ notes, dayKey }: { notes: WindowNote[]; dayKey: string }) 
 function Withheld({ notes }: { notes: WindowNote[] }) {
   const hidden = notes.filter((n) => n.status === "hidden")
   if (!hidden.length) return null
+  const merged = union(hidden.map((n) => ({ start: n.start, end: n.end })))
   return (
-    <Callout title={hidden.length === 1 ? "One written-up stretch is withheld" : "Some written-up stretches are withheld"}>
-      The AI wrote an account of {hidden.map((n) => timeRange(n.start, n.end)).join(", ")}, but it drew on data from connections this app isn't allowed to read, so the server
+    <Callout title={merged.length === 1 ? "One written-up stretch is withheld" : "Some written-up stretches are withheld"}>
+      The AI wrote an account of {merged.map((n) => timeRange(n.start, n.end)).join(", ")}, but it drew on data from connections this app isn't allowed to read, so the server
       withholds the whole account rather than show part of it. The timeline still shows everything the Mac recorded.
     </Callout>
   )
@@ -221,7 +233,7 @@ function Withheld({ notes }: { notes: WindowNote[] }) {
 function HowMade({ day }: { day: DayResponse }) {
   if (!day.revisions.length) return null
   return (
-    <Disclosure title="How this account was made" description="Each 4-hour stretch is written separately. Open one to see its model and the raw account.">
+    <Disclosure title="How this account was made" description="Each 30-minute stretch is written separately and continuing work merges across boundaries. Open one to see its model and the raw account.">
       <div className="revisions">
         {day.revisions.map((r) => {
           const i = r.interpretation

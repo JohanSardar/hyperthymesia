@@ -194,7 +194,7 @@ function IntroStep({ index, next }: StepProps) {
       />
       <ul className="intro-list">
         <IntroItem icon={<ScanText size={16} strokeWidth={1.75} />}>It reads the text on your screen every few seconds and notes which app is in front.</IntroItem>
-        <IntroItem icon={<Sparkles size={16} strokeWidth={1.75} />}>Every 4 hours your AI turns that into a day page: what you worked on, and when.</IntroItem>
+        <IntroItem icon={<Sparkles size={16} strokeWidth={1.75} />}>Every 30 minutes your AI turns that into a day page: what you worked on, and when.</IntroItem>
         <IntroItem icon={<Search size={16} strokeWidth={1.75} />}>You can search anything you've seen, and every line links to the record it came from.</IntroItem>
       </ul>
       <Card className="promise">

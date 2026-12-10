@@ -172,6 +172,23 @@ pub fn build_packet(
     )
 }
 
+pub fn build_packet_with_prior(
+    timeline: &Timeline,
+    evidence: &[EvidenceItem],
+    entities: &[String],
+    open_tasks: &[Task],
+    prior_episodes: &[PriorEpisode],
+) -> Packet {
+    build_packet_with_budget_and_prior(
+        timeline,
+        evidence,
+        entities,
+        open_tasks,
+        prior_episodes,
+        PacketBudget::default(),
+    )
+}
+
 /// Explicit configuration avoids process-global environment changes during replay.
 pub fn build_packet_with_budget(
     timeline: &Timeline,
@@ -180,8 +197,23 @@ pub fn build_packet_with_budget(
     open_tasks: &[Task],
     budget: PacketBudget,
 ) -> Packet {
+    build_packet_with_budget_and_prior(timeline, evidence, entities, open_tasks, &[], budget)
+}
+
+pub fn build_packet_with_budget_and_prior(
+    timeline: &Timeline,
+    evidence: &[EvidenceItem],
+    entities: &[String],
+    open_tasks: &[Task],
+    prior_episodes: &[PriorEpisode],
+    budget: PacketBudget,
+) -> Packet {
     let limit = budget.max_chars.max(4096);
-    let canonical_inputs = serde_json::json!({"timeline": timeline, "evidence": evidence, "entities": entities, "open_tasks": open_tasks, "prompt_version": PROMPT_VERSION, "budget": budget});
+    let canonical_inputs = if prior_episodes.is_empty() {
+        serde_json::json!({"timeline": timeline, "evidence": evidence, "entities": entities, "open_tasks": open_tasks, "prompt_version": PROMPT_VERSION, "budget": budget})
+    } else {
+        serde_json::json!({"timeline": timeline, "evidence": evidence, "entities": entities, "open_tasks": open_tasks, "prior_episodes": prior_episodes, "prompt_version": PROMPT_VERSION, "budget": budget})
+    };
     let mut fallback = BTreeMap::new();
     for lane in &timeline.lanes {
         for span in &lane.intervals {
@@ -456,6 +488,26 @@ pub fn build_packet_with_budget(
                 task
             })
             .collect(),
+        prior_episodes: prior_episodes
+            .iter()
+            .take(8)
+            .cloned()
+            .map(|mut ep| {
+                ep.id = bounded(&ep.id, 128);
+                ep.title = bounded(&ep.title, 256);
+                ep.description = bounded(&ep.description, 1024);
+                ep.intervals.truncate(32);
+                ep.claim_summaries = ep
+                    .claim_summaries
+                    .into_iter()
+                    .take(8)
+                    .map(|s| bounded(&s, 256))
+                    .collect();
+                ep.task_id = ep.task_id.map(|id| bounded(&id, 128));
+                ep.goal = ep.goal.map(|g| bounded(&g, 256));
+                ep
+            })
+            .collect(),
         input_digest: String::new(),
     };
     // Keep complete lines, especially time_support JSON, within the serialized budget.
@@ -477,7 +529,10 @@ pub fn build_packet_with_budget(
         .len()
         > limit
     {
-        if packet.open_tasks.pop().is_some() || packet.entities.pop().is_some() {
+        if packet.open_tasks.pop().is_some()
+            || packet.entities.pop().is_some()
+            || packet.prior_episodes.pop().is_some()
+        {
             continue;
         }
         if let Some(end) = packet.timeline_text.trim_end().rfind('\n') {

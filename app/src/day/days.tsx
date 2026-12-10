@@ -27,7 +27,7 @@ function useDayIndex() {
       for (const w of days.data.windows) {
         if (Date.parse(w.start) < to.getTime() && Date.parse(w.end) > from.getTime()) {
           if (w.canonical_revision !== null) info.written = true
-          else if (Date.parse(w.end) < Date.now()) info.pending = true
+          else if (!w.idle && Date.parse(w.end) < Date.now()) info.pending = true
         }
       }
     }

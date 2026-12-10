@@ -6,7 +6,7 @@ import { request } from "./http"
 type Interval = { start: string; end: string }
 
 type DayCount = { day: string; records: number; screen_text: number; focus: number }
-type WindowState = { start: string; end: string; canonical_revision: number | null }
+type WindowState = { start: string; end: string; canonical_revision: number | null; idle?: boolean }
 type DaysResponse = { days: DayCount[]; windows: WindowState[] }
 type Bucket = { at: number; records: number; screen_text: number; focus: number }
 
@@ -66,7 +66,49 @@ type Point = {
 }
 
 type Claim = { actor: string; action: string; object: string; outcome: string; basis: string; evidence: number[]; outcome_evidence?: number[] }
-type Episode = { id: string; intervals: Interval[]; title: string; description: string; claims: Claim[]; evidence: number[]; confidence: number }
+type Episode = {
+  id: string
+  intervals: Interval[]
+  title: string
+  description: string
+  claims: Claim[]
+  evidence: number[]
+  confidence: number
+  continues_episode_id?: string | null
+  merged_title?: string | null
+  merged_description?: string | null
+}
+type EpisodeCitation = { id: number; revision_id: number }
+type MergedEpisodeSource = { revision_id: number; episode_id: string; window: Interval }
+type MergedEpisode = {
+  id: string
+  intervals: Interval[]
+  start: string
+  end: string
+  title: string
+  description: string
+  claims: Claim[]
+  evidence: number[]
+  citations: EpisodeCitation[]
+  confidence: number
+  revision_ids: number[]
+  sources: MergedEpisodeSource[]
+  merged: boolean
+}
+type MergedTask = {
+  id: string
+  title: string
+  description: string
+  intervals: Interval[]
+  start: string
+  end: string
+  episode_ids: string[]
+  goal?: string | null
+  aliases?: string[]
+  confidence: number
+  open: boolean
+  revision_ids: number[]
+}
 type Task = {
   id: string
   title: string
@@ -98,6 +140,8 @@ type DayResponse = {
   activity: [string, number, number, number][]
   aggregates: { day: string; label: string; seconds_estimated: number; evidence: number[] }[]
   revisions: Revision[]
+  episodes?: MergedEpisode[]
+  tasks?: MergedTask[]
   windows: WindowState[]
 }
 
@@ -192,10 +236,14 @@ export type {
   DaysResponse,
   EntryHit,
   Episode,
+  EpisodeCitation,
   FindResponse,
   Interpretation,
   Interval,
   Lane,
+  MergedEpisode,
+  MergedEpisodeSource,
+  MergedTask,
   Point,
   RecordHit,
   Revision,

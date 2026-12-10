@@ -106,7 +106,7 @@ impl Store {
         .map(|at| at.map(DateTime::<Utc>::from))
     }
     pub async fn prior_revisions(&self, before: DateTime<Utc>) -> Result<Vec<PriorRevision>> {
-        sqlx::query_as("SELECT r.id,r.interpretation FROM windows w JOIN revisions r ON r.id=w.canonical_revision WHERE w.end_at<=$1 AND w.end_at>$1-57600000000 ORDER BY w.end_at DESC LIMIT 4").bind(Ts::from(before)).fetch_all(&self.pool).await
+        sqlx::query_as("SELECT r.id,r.interpretation FROM windows w JOIN revisions r ON r.id=w.canonical_revision WHERE w.end_at<=$1 AND w.end_at>$1-57600000000 ORDER BY w.end_at DESC LIMIT 32").bind(Ts::from(before)).fetch_all(&self.pool).await
     }
     /// Owner/context-only historical lookup. Citable tool results use the run variant.
     pub async fn source_namespace(&self, id: i64) -> Result<Option<String>> {
@@ -226,6 +226,7 @@ pub struct WindowState {
     #[sqlx(try_from = "Ts")]
     pub end: DateTime<Utc>,
     pub canonical_revision: Option<i64>,
+    pub idle: bool,
 }
 /// Kind and app of a stored record, for labelling search hits.
 #[derive(Debug, sqlx::FromRow, Serialize)]
@@ -250,7 +251,7 @@ impl Store {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<Vec<WindowState>> {
-        sqlx::query_as("SELECT start_at AS start,end_at AS end,canonical_revision FROM windows WHERE start_at<$2 AND end_at>$1 ORDER BY start_at")
+        sqlx::query_as("SELECT start_at AS start,end_at AS end,canonical_revision,(canonical_revision IS NULL AND empty_generation IS NOT NULL AND empty_generation=generation) AS idle FROM windows WHERE start_at<$2 AND end_at>$1 ORDER BY start_at")
             .bind(Ts::from(start)).bind(Ts::from(end)).fetch_all(&self.pool).await
     }
     /// Screen text recorded on one device in `[start, end)`: Mac text records,

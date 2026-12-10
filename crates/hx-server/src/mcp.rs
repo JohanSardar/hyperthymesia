@@ -105,6 +105,16 @@ pub struct Broker {
     #[cfg(test)]
     test_execute: Option<TestExecute>,
 }
+/// Verified prior context from preceding windows, safe for prompt inclusion
+/// and dependency tracking without making prior records citable as new evidence.
+#[derive(Debug, Clone, Default)]
+pub struct ContinuablePriorContext {
+    pub continuable_episodes: Vec<hx_interpret::PriorEpisode>,
+    pub open_tasks: Vec<hx_interpret::Task>,
+    pub prior_revision_ids: Vec<i64>,
+    pub input_namespaces: Vec<String>,
+}
+
 #[derive(Default, serde::Serialize)]
 pub struct Audit {
     pub calls: Vec<Value>,
@@ -527,6 +537,123 @@ impl Broker {
         );
         Ok(Interval { start, end })
     }
+    /// Compile the server-side boundary timeline for gap/away verification across
+    /// `[range.start, range.end)`. Uses all normalized capture observations (including
+    /// `policy.gap` and `presence.span`) so hidden gaps or away periods can never be bridged.
+    pub async fn boundary_timeline(&self, range: Interval) -> Result<hx_compile::Timeline> {
+        let config = hx_compile::AttentionConfig::default();
+        let lookback = config
+            .reading_max_s
+            .max(config.input_gap_s)
+            .max(config.health_max_s)
+            .max(config.visual_change_s);
+        let scan = Interval {
+            start: range.start - Duration::seconds(i64::from(lookback)),
+            end: range.end,
+        };
+        let observations = self.store.observations(scan, true).await?;
+        Ok(hx_compile::compile_with_attention_config(
+            &observations,
+            range,
+            config,
+        ))
+    }
+
+    /// Compute verified continuable episodes and open tasks from preceding disclosable
+    /// revisions ending at or before `before`, checking the real boundary timeline for gaps.
+    pub async fn continuable_prior_context(
+        &self,
+        before: DateTime<Utc>,
+    ) -> Result<ContinuablePriorContext> {
+        let rows = self.store.prior_revisions(before).await?;
+        let mut slices = Vec::new();
+        let mut namespaces_by_rev: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+        let mut open_tasks: Vec<hx_interpret::Task> = Vec::new();
+        let mut open_task_rev: Option<i64> = None;
+
+        for row in rows {
+            let value = row.interpretation;
+            if !crate::disclosure::revision_disclosable(
+                &self.store,
+                &value,
+                &self.policy,
+                self.sensitive,
+            )
+            .await?
+            {
+                continue;
+            }
+            let rev_ns: Vec<String> = value["input_manifest"]["input_namespaces"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            namespaces_by_rev.insert(row.id, rev_ns);
+            if open_task_rev.is_none() {
+                let tasks: Vec<hx_interpret::Task> = value["tasks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| serde_json::from_value::<hx_interpret::Task>(v.clone()).ok())
+                    .filter(|t| t.open)
+                    .collect();
+                if !tasks.is_empty() {
+                    open_tasks = tasks;
+                    open_task_rev = Some(row.id);
+                }
+            }
+            if let Ok(interp) = serde_json::from_value::<hx_interpret::Interpretation>(value) {
+                slices.push(hx_interpret::RevisionSlice {
+                    revision_id: row.id,
+                    interpretation: interp,
+                });
+            }
+        }
+
+        if slices.is_empty() {
+            return Ok(ContinuablePriorContext::default());
+        }
+
+        let boundary_range = Interval {
+            start: before - Duration::minutes(10),
+            end: before + Duration::minutes(10),
+        };
+        let boundary = self.boundary_timeline(boundary_range).await?;
+        let continuable_episodes =
+            hx_interpret::continuable_prior_episodes(&slices, before, Some(&boundary));
+
+        let mut prior_revision_ids = std::collections::BTreeSet::new();
+        if let Some(rev_id) = open_task_rev {
+            prior_revision_ids.insert(rev_id);
+        }
+        // Track every contributing revision in the merged chain of any continuable episode.
+        if !continuable_episodes.is_empty() {
+            let merged = hx_interpret::merge_revisions(&slices, Some(&boundary));
+            let wanted: std::collections::BTreeSet<&str> =
+                continuable_episodes.iter().map(|p| p.id.as_str()).collect();
+            for ep in merged.episodes {
+                if wanted.contains(ep.id.as_str()) {
+                    prior_revision_ids.extend(ep.revision_ids);
+                }
+            }
+        }
+        let mut input_namespaces = std::collections::BTreeSet::new();
+        for rev_id in &prior_revision_ids {
+            if let Some(ns) = namespaces_by_rev.get(rev_id) {
+                input_namespaces.extend(ns.iter().cloned());
+            }
+        }
+
+        Ok(ContinuablePriorContext {
+            continuable_episodes,
+            open_tasks,
+            prior_revision_ids: prior_revision_ids.into_iter().collect(),
+            input_namespaces: input_namespaces.into_iter().collect(),
+        })
+    }
+
     pub async fn prior_context(&self, before: DateTime<Utc>) -> Result<Value> {
         let rows = self.store.recent_entity_assertions().await?;
         let mut entities = vec![];
@@ -544,6 +671,8 @@ impl Broker {
         }
         let rows = self.store.prior_revisions(before).await?;
         let mut revisions = vec![];
+        let mut slices = vec![];
+        let mut prior_revision_ids = std::collections::BTreeSet::new();
         for row in rows {
             let value: Value = row.interpretation;
             if crate::disclosure::revision_disclosable(
@@ -554,11 +683,45 @@ impl Broker {
             )
             .await?
             {
-                let ids = revision_evidence(&value);
-                revisions.push(json!({"revision_id":row.id,"episodes":value["episodes"],"tasks":value["tasks"],"summary":value["summary"],"evidence":ids,"input_namespaces":value["input_manifest"]["input_namespaces"],"self_generated":true}));
+                if let Ok(interp) =
+                    serde_json::from_value::<hx_interpret::Interpretation>(value.clone())
+                {
+                    slices.push(hx_interpret::RevisionSlice {
+                        revision_id: row.id,
+                        interpretation: interp,
+                    });
+                }
+                if revisions.len() < 6 {
+                    let ids = revision_evidence(&value);
+                    prior_revision_ids.insert(row.id);
+                    revisions.push(json!({"revision_id":row.id,"episodes":value["episodes"],"tasks":value["tasks"],"summary":value["summary"],"evidence":ids,"input_namespaces":value["input_manifest"]["input_namespaces"],"self_generated":true}));
+                }
             }
         }
-        Ok(json!({"entities":entities,"revisions":revisions}))
+        let boundary = self
+            .boundary_timeline(Interval {
+                start: before - Duration::minutes(10),
+                end: before + Duration::minutes(10),
+            })
+            .await?;
+        let continuable_episodes =
+            hx_interpret::continuable_prior_episodes(&slices, before, Some(&boundary));
+        if !continuable_episodes.is_empty() {
+            let merged = hx_interpret::merge_revisions(&slices, Some(&boundary));
+            let wanted: std::collections::BTreeSet<&str> =
+                continuable_episodes.iter().map(|p| p.id.as_str()).collect();
+            for ep in merged.episodes {
+                if wanted.contains(ep.id.as_str()) {
+                    prior_revision_ids.extend(ep.revision_ids);
+                }
+            }
+        }
+        Ok(json!({
+            "entities": entities,
+            "revisions": revisions,
+            "continuable_episodes": continuable_episodes,
+            "prior_revision_ids": prior_revision_ids.into_iter().collect::<Vec<_>>(),
+        }))
     }
     pub async fn call(&self, name: &str, args: Value) -> Result<Value> {
         ensure!(

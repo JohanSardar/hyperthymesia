@@ -90,6 +90,7 @@ type AgentRun = {
   kind: "pass" | "setup" | "check"
   job_id: number | null
   window_start: number | null
+  window_end?: number | null
   label: string | null
   provider: ProviderId | null
   model: string | null

@@ -137,9 +137,10 @@ async fn reordered_and_late_data_dirty_all_touched_windows() {
     e.time.source_end = Some(e.time.observed_at + Duration::hours(8));
     ingest(&f.store, vec![e]).await;
     let rows = f.store.ordered_window_flags().await.unwrap();
-    assert_eq!(rows.len(), 3);
+    // 02:00..10:00 + 30m overlap covers 17 thirty-minute windows; 09:00..09:30 is index 14.
+    assert_eq!(rows.len(), 17);
     assert!(rows.iter().all(|r| r.get::<bool, _>("dirty")));
-    assert_eq!(rows[2].get::<i64, _>("generation"), 2);
+    assert_eq!(rows[14].get::<i64, _>("generation"), 2);
     let watermark: chrono::DateTime<Utc> = f.store.observed_watermark().await.unwrap();
     assert_eq!(watermark.hour(), 9);
     f.close().await;
@@ -262,7 +263,9 @@ async fn stale_revision_never_replaces_canonical_view() {
         .await
         .unwrap();
     assert!(published);
-    ingest(&f.store, vec![event("late", 9)]).await;
+    let mut late = event("late", 8);
+    late.time = ObservationTime::point(w.start + Duration::minutes(10));
+    ingest(&f.store, vec![late]).await;
     let (_, published) = f
         .store
         .publish_revision(w, generation, json!({"summary":"stale"}))
@@ -533,7 +536,9 @@ async fn compile_waits_for_normalization_then_saves_current_generation() {
     );
     assert_eq!(row.get::<i64, _>("compiled_generation"), generation);
     assert!(!row.get::<bool, _>("dirty"));
-    ingest(&f.store, vec![event("late", 9)]).await;
+    let mut late = event("late", 8);
+    late.time = ObservationTime::point(w.start + Duration::minutes(10));
+    ingest(&f.store, vec![late]).await;
     assert!(!f.store.save_timeline(&timeline, generation).await.unwrap());
     f.close().await;
 }
@@ -1080,7 +1085,8 @@ async fn synthetic_burst(browser_points: bool, recent: bool) {
         store: f.store.clone(),
         provider: hx_server::processing::StubProvider,
     };
-    assert!(live <= 7);
+    // 24 hours of activity spans 48 thirty-minute windows plus the 30-minute overlap tail.
+    assert!(live <= 49);
     // Model elapsed settle time explicitly instead of waiting ten minutes.
     settle_for_test(&f.store).await;
     let mut normalized_compiled = None;
@@ -1098,13 +1104,13 @@ async fn synthetic_burst(browser_points: bool, recent: bool) {
     let canonical: i64 = f.store.current_revision_count().await.unwrap();
     assert_eq!(
         canonical,
-        if recent { 6 } else { 0 },
+        if recent { 48 } else { 0 },
         "each recent closed window gets a revision; historical data waits for the sweep"
     );
     hx_server::processing::schedule(&f.store).await.unwrap();
     while hx_jobs::run_one(&f.store, &runner).await.unwrap() {}
     let canonical: i64 = f.store.served_window_count().await.unwrap();
-    assert_eq!(canonical, if recent { 6 } else { 1 });
+    assert_eq!(canonical, if recent { 48 } else { 1 });
     assert_eq!(
         f.store.sweep_reservations().await.unwrap().len(),
         usize::from(!recent),
@@ -2061,7 +2067,8 @@ async fn digest_only_cites_current_non_deleted_store_revisions() {
         // Arrival order and lexical revision order must not beat producer sequence.
         rows.extend([latest, old]);
     }
-    let mut independent = event("edited", 2);
+    let mut independent = event("edited", 1);
+    independent.time = ObservationTime::point(Utc.with_ymd_and_hms(2026, 1, 1, 1, 15, 0).unwrap());
     independent.kind = Kind::new("source.email");
     independent.connector_instance = ConnectorInstance::new("test:other");
     independent.payload = json!({"title":"INDEPENDENT_CONNECTOR"});
@@ -2295,7 +2302,7 @@ assert work.name=='work' and not (home/'.codex').exists() and not (home/'.claude
 assert '--no-save' in sys.argv and '--no-fast' in sys.argv and '--no-ultrafast' in sys.argv
 assert sys.argv[sys.argv.index('--effort')+1]=='xhigh'
 assert sys.argv[sys.argv.index('--model')+1]=='gpt-6.1-sol'
-assert 'hx-replica/v9' in sys.argv[sys.argv.index('--system')+1]
+assert 'hx-replica/v10' in sys.argv[sys.argv.index('--system')+1]
 instr=sys.stdin.read()
 assert instr.strip() and ('<digest>' in instr or 'Repair only' in instr)
 if mode=='timeout': time.sleep(3)
@@ -2321,8 +2328,9 @@ if mode=='digest':
  for _ in range(12): rpc('tools/call',{'name':'list_sources','arguments':{}})
  print(json.dumps({'exit_code':0,'model':'gpt-6.1-sol','steps':2,'final_output':json.dumps(answer),'tool_calls':[{'name':'mcp_hyperthymesia_list_sources','status':'success'}]*12}))
  sys.exit(0)
-start='2026-01-01T03:58:00Z' if mode=='late' else '2026-01-01T00:00:00Z'
-result=rpc('tools/call',{'name':'window_overview','arguments':{'from':start,'to':'2026-01-01T04:00:00Z'}})
+start='2026-01-01T01:28:00Z' if mode=='late' else '2026-01-01T01:00:00Z'
+end='2026-01-01T01:30:00Z'
+result=rpc('tools/call',{'name':'window_overview','arguments':{'from':start,'to':end}})
 data=json.loads(result['content'][0]['text'])
 assert 'SYNTHETIC_RESTRICTED_CANARY' not in json.dumps(data)
 e=data['evidence'][0]; point={'start':e['at'],'end':e['at']}
@@ -2336,7 +2344,7 @@ if mode=='attention':
  ids=span['evidence']
  assert ids and set(ids)<=set(e['id'] for e in data['attention_evidence'])
  assert all('payload' not in e['text'] for e in data['attention_evidence'])
- second=rpc('tools/call',{'name':'timeline','arguments':{'from':start,'to':'2026-01-01T04:00:00Z'}})
+ second=rpc('tools/call',{'name':'timeline','arguments':{'from':start,'to':end}})
  assert json.loads(second['content'][0]['text'])['attention']==lanes
  episode=answer['episodes'][0]
  episode.update(intervals=[span['interval']],title='Probably away',description='Inferred absence from healthy capture',evidence=ids)
@@ -2463,7 +2471,10 @@ async fn fx_attention_intervals_are_citable_time_support() {
         2,
         "validation should need no repair turn"
     );
-    assert_eq!(value["input_manifest"]["prompt_version"], "hx-replica/v9");
+    assert_eq!(
+        value["input_manifest"]["prompt_version"],
+        hx_server::fx::PROMPT_VERSION
+    );
 
     // Gap payloads stay private, but the interrupted time must be unknown.
     let mut gap = capture(
@@ -2528,8 +2539,8 @@ async fn fx_validation_supports_citations_beyond_the_exploration_row_cap() {
             e
         })
         .collect();
-    let mut late = event("fx-late", 3);
-    late.time = ObservationTime::point(Utc.with_ymd_and_hms(2026, 1, 1, 3, 59, 0).unwrap());
+    let mut late = event("fx-late", 1);
+    late.time = ObservationTime::point(Utc.with_ymd_and_hms(2026, 1, 1, 1, 29, 0).unwrap());
     envelopes.push(late);
     ingest(&f.store, envelopes).await;
     let w = hx_store::window_at(Utc.with_ymd_and_hms(2026, 1, 1, 1, 0, 0).unwrap());
@@ -2791,7 +2802,7 @@ async fn mcp_ocr_only_dense_results_new_sources_and_prior_revision_filter() {
         w,
     );
     let result = broker
-        .call("screen_at", json!({"time":w.start+Duration::hours(1)}))
+        .call("screen_at", json!({"time":w.start}))
         .await
         .unwrap();
     let ocr = result["evidence"][0].clone();
@@ -2847,7 +2858,7 @@ async fn mcp_ocr_only_dense_results_new_sources_and_prior_revision_filter() {
     );
     let mut dense = vec![];
     for i in 0..40 {
-        let mut e = event(&format!("mcp-dense-{i}"), 2);
+        let mut e = event(&format!("mcp-dense-{i}"), 1);
         e.payload["title"] = json!(format!("synthetic dense {}", "🌸".repeat(4000)));
         dense.push(e);
     }
@@ -3441,7 +3452,12 @@ async fn device_ocr_matches_server_evidence_broker_dashboard_and_disclosure() {
     assert_eq!(dashboards[0], dashboards[1]);
     assert!(dashboards[0].contains("&lt;script&gt;"));
     // Late exact duplicates inherit their own source's restriction, never the sender's class.
-    let mut restricted = still("device-restricted", 60, Sensitivity::Restricted, &bytes);
+    let mut restricted = still(
+        "device-restricted",
+        2 * 3600 + 51 * 60,
+        Sensitivity::Restricted,
+        &bytes,
+    );
     restricted.payload["window_title"] = json!("Hyperthymesia synthetic");
     for f in [&server, &device] {
         ingest(&f.store, vec![restricted.clone()]).await;

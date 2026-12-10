@@ -1157,6 +1157,7 @@ mod tests {
                 ],
                 entities: vec![],
                 open_tasks: vec![],
+                prior_episodes: vec![],
                 input_digest: "synthetic".into(),
             };
             let value: crate::Interpretation = serde_json::from_value(serde_json::json!({

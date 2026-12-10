@@ -5,6 +5,7 @@ import { useCitations } from "../day/citations"
 import { CoverageBar } from "../day/coverage"
 import { DayPicker, DaysSidebar } from "../day/days"
 import {
+  account,
   appOf,
   appTone,
   clip,
@@ -20,6 +21,8 @@ import {
   timeRange,
   todayKey,
   toMs,
+  total,
+  type DayEpisode,
   type Ms,
 } from "../lib/day"
 import { dayApi, dayCache, useLoad, type DayResponse, type Point, type Span } from "../server/day"
@@ -108,6 +111,50 @@ function SpanLane({
             </button>
           )
         })}
+      </div>
+    </div>
+  )
+}
+
+function EpisodesLane({
+  episodes,
+  view,
+  onPick,
+}: {
+  episodes: DayEpisode[]
+  view: Ms
+  onPick: (ep: DayEpisode) => void
+}) {
+  if (!episodes.length) return null
+  return (
+    <div className="lane" data-lane="episodes">
+      <span className="lane-label">Episodes</span>
+      <div className="lane-track">
+        {episodes.flatMap((ep) =>
+          ep.spans.map((s, i) => {
+            const c = clip(s, view)
+            if (!c) return null
+            const left = pct(c.start, view)
+            const width = Math.max(0.25, pct(c.end, view) - left)
+            const title = `${ep.title} · ${timeRange(ep.start, ep.end)} (${duration(total(ep.spans))})${ep.merged && ep.sourceCount > 1 ? ` · merged across ${ep.sourceCount} intervals` : ""}`
+            return (
+              <button
+                key={`${ep.key}-${i}`}
+                type="button"
+                className="lane-span"
+                data-tone="episode"
+                data-episode={ep.key}
+                data-merged={ep.merged ? "" : undefined}
+                style={{ left: `${left}%`, width: `${width}%` }}
+                title={title}
+                aria-label={title}
+                onClick={() => onPick(ep)}
+              >
+                {width > 5 && <span className="lane-span-text">{ep.title}</span>}
+              </button>
+            )
+          }),
+        )}
       </div>
     </div>
   )
@@ -205,6 +252,15 @@ function TimelinePage() {
       others: (data?.lanes ?? []).filter((l) => !["focus", "presence", "attention"].includes(l.kind)),
     }
   }, [data])
+  const acc = useMemo(() => (data ? account(data, window, now) : null), [data, window, now])
+  const openEpisode = (ep: DayEpisode) => {
+    const when = `${timeRange(ep.start, ep.end)} · ${duration(total(ep.spans))}${ep.merged && ep.sourceCount > 1 ? ` · merged across ${ep.sourceCount} intervals` : ""}`
+    open({
+      title: ep.title,
+      description: [when, ep.cites.length === 1 ? "1 cited record" : `${ep.cites.length} cited records`].join(" · "),
+      sources: ep.cites,
+    })
+  }
   const texts = useMemo(() => (data?.points ?? []).filter((p) => p.kind === "text.snapshot" || p.kind === "media.still"), [data])
   const clicks = useMemo(() => (data?.points ?? []).filter((p) => p.kind === "ui.click"), [data])
   const otherPoints = useMemo(() => (data?.points ?? []).filter((p) => !["text.snapshot", "media.still", "ui.click", "focus.span", "presence.span", "media.chunk", "policy.gap"].includes(p.kind)), [data])
@@ -361,6 +417,7 @@ function TimelinePage() {
                   ))}
                 </div>
               </div>
+              <EpisodesLane episodes={acc?.episodes ?? []} view={view} onPick={openEpisode} />
               <SpanLane label="Apps" spans={lanes.focus} view={view} tone={(s) => String(appTone(appOf(s)))} text={appOf} describe={(s) => appOf(s)} onPick={(s) => openSpan(s, s.label)} selected={selected} />
               <SpanLane
                 label="Windows"

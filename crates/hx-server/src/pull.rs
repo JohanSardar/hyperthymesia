@@ -377,12 +377,19 @@ async fn run_inner(store: &Store, id: &str, now: DateTime<Utc>) -> Result<PullRe
     if !report.stopped {
         state.last_ok_at = Some(now);
         state.last_error = None;
-        state.next_run_at = hx_store::window_at(now.max(Utc::now())).end;
+        state.next_run_at = next_pull_boundary(now.max(Utc::now()));
         store
             .finish_recipe_pull(&source.id, &state, now, false)
             .await?;
     }
     Ok(report)
+}
+
+const PULL_CADENCE_SECS: i64 = 4 * 60 * 60;
+
+fn next_pull_boundary(t: DateTime<Utc>) -> DateTime<Utc> {
+    let start = t.timestamp().div_euclid(PULL_CADENCE_SECS) * PULL_CADENCE_SECS;
+    DateTime::<Utc>::from_timestamp(start + PULL_CADENCE_SECS, 0).expect("pull boundary")
 }
 
 async fn unchanged(store: &Store, id: &str, recipe: &Recipe) -> Result<bool> {
@@ -405,7 +412,7 @@ async fn failed(
     state.last_error = Some(error.to_owned());
     state.next_run_at = state
         .next_run_at
-        .max(hx_store::window_at(now.max(Utc::now())).end);
+        .max(next_pull_boundary(now.max(Utc::now())));
     store
         .finish_recipe_pull(source, state, now, reconnect)
         .await?;

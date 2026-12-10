@@ -376,6 +376,26 @@ impl Range {
         })
     }
 }
+/// Merge authorized immutable revisions into canonical merged episodes and tasks,
+/// verifying boundary continuity against `timeline` when provided.
+pub(crate) fn merge_revision_values(
+    revisions: &[(i64, Value)],
+    timeline: Option<&hx_compile::Timeline>,
+) -> hx_interpret::MergedTimeline {
+    let slices: Vec<hx_interpret::RevisionSlice> = revisions
+        .iter()
+        .filter_map(|(id, interp)| {
+            serde_json::from_value::<hx_interpret::Interpretation>(interp.clone())
+                .ok()
+                .map(|interpretation| hx_interpret::RevisionSlice {
+                    revision_id: *id,
+                    interpretation,
+                })
+        })
+        .collect();
+    hx_interpret::merge_revisions(&slices, timeline)
+}
+
 pub async fn timeline_value(
     store: &Store,
     token: &Token,
@@ -409,6 +429,11 @@ pub async fn timeline_value(
         .cloned()
         .collect();
     let compiled = hx_compile::compile(&visible, w);
+    let boundary_compiled = if token.has("read_raw") {
+        None
+    } else {
+        Some(hx_compile::compile(&observations, w))
+    };
     // Prose cannot be selectively redacted: require every namespace and cited
     // record to be visible. The owner's read_raw scope deliberately bypasses disclosure.
     let rows = store
@@ -417,6 +442,7 @@ pub async fn timeline_value(
     let mut policy = policy.clone();
     policy.source_grants = store.source_grants().await?;
     let mut revisions = vec![];
+    let mut merge_inputs = vec![];
     let mut interpreted = None;
     for row in rows {
         if row
@@ -439,9 +465,21 @@ pub async fn timeline_value(
             continue;
         }
         interpreted = interpreted.max(Some(row.end_at));
+        merge_inputs.push((row.id, interpretation.clone()));
         revisions.push(json!({"revision_id":row.id,"input_generation":row.input_generation,"interpretation":interpretation,"has_agent_run":row.has_agent_run}));
     }
-    let mut out = json!({"observed_through":observed,"interpreted_through":interpreted,"coverage":compiled.coverage,"revisions":revisions});
+    let merged = merge_revision_values(
+        &merge_inputs,
+        Some(boundary_compiled.as_ref().unwrap_or(&compiled)),
+    );
+    let mut out = json!({
+        "observed_through": observed,
+        "interpreted_through": interpreted,
+        "coverage": compiled.coverage,
+        "revisions": revisions,
+        "episodes": merged.episodes,
+        "tasks": merged.tasks,
+    });
     if level == "raw" {
         out["observations"] = serde_json::to_value(observations).map_err(|e| bad(e.to_string()))?;
     }

@@ -22,42 +22,79 @@ pub(crate) fn shell(title: &str, body: Markup) -> Html<String> {
     }}}.into_string())
 }
 /// One episode or task shown in the owner's local time.
-struct Entry<'a> {
+struct Entry {
     start: chrono::DateTime<chrono::FixedOffset>,
     end: chrono::DateTime<chrono::FixedOffset>,
-    title: &'a str,
-    description: &'a str,
+    title: String,
+    description: String,
     evidence: Vec<i64>,
 }
 
-fn entries<'a>(
-    revisions: &'a [serde_json::Value],
+fn entries(
+    revisions: &[serde_json::Value],
     level: &str,
     day: Interval,
     zone: chrono::FixedOffset,
-) -> Vec<Entry<'a>> {
-    let mut out: Vec<Entry> = revisions
+    timeline: &Timeline,
+) -> Vec<Entry> {
+    let inputs: Vec<(i64, serde_json::Value)> = revisions
         .iter()
-        .flat_map(|r| r["interpretation"][level].as_array().into_iter().flatten())
-        .filter_map(|item| {
-            let intervals: Vec<Interval> =
-                serde_json::from_value(item["intervals"].clone()).ok()?;
-            let start = intervals.iter().map(|i| i.start).min()?;
-            let end = intervals.iter().map(|i| i.end).max()?;
-            (start < day.end && end > day.start).then(|| Entry {
-                start: start.with_timezone(&zone),
-                end: end.with_timezone(&zone),
-                title: item["title"].as_str().unwrap_or(""),
-                description: item["description"].as_str().unwrap_or(""),
-                evidence: item["evidence"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(serde_json::Value::as_i64)
-                    .collect(),
-            })
+        .filter_map(|r| {
+            let id = r["revision_id"].as_i64().unwrap_or_default();
+            Some((id, r.get("interpretation")?.clone()))
         })
         .collect();
+    let merged = crate::merge_revision_values(&inputs, Some(timeline));
+    let mut out: Vec<Entry> = if level == "episodes" && !merged.episodes.is_empty() {
+        merged
+            .episodes
+            .into_iter()
+            .filter(|e| e.start < day.end && e.end > day.start)
+            .map(|e| Entry {
+                start: e.start.with_timezone(&zone),
+                end: e.end.with_timezone(&zone),
+                title: e.title,
+                description: e.description,
+                evidence: e.evidence,
+            })
+            .collect()
+    } else if level == "tasks" && !merged.tasks.is_empty() {
+        merged
+            .tasks
+            .into_iter()
+            .filter(|t| t.start < day.end && t.end > day.start)
+            .map(|t| Entry {
+                start: t.start.with_timezone(&zone),
+                end: t.end.with_timezone(&zone),
+                title: t.title,
+                description: t.description,
+                evidence: vec![],
+            })
+            .collect()
+    } else {
+        revisions
+            .iter()
+            .flat_map(|r| r["interpretation"][level].as_array().into_iter().flatten())
+            .filter_map(|item| {
+                let intervals: Vec<Interval> =
+                    serde_json::from_value(item["intervals"].clone()).ok()?;
+                let start = intervals.iter().map(|i| i.start).min()?;
+                let end = intervals.iter().map(|i| i.end).max()?;
+                (start < day.end && end > day.start).then(|| Entry {
+                    start: start.with_timezone(&zone),
+                    end: end.with_timezone(&zone),
+                    title: item["title"].as_str().unwrap_or("").to_owned(),
+                    description: item["description"].as_str().unwrap_or("").to_owned(),
+                    evidence: item["evidence"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(serde_json::Value::as_i64)
+                        .collect(),
+                })
+            })
+            .collect()
+    };
     out.sort_by_key(|e| e.start);
     out
 }
@@ -80,8 +117,8 @@ pub fn render_day(
 ) -> Html<String> {
     let width = timeline.window.len().num_milliseconds().max(1) as f64;
     let local_start = timeline.window.start.with_timezone(&zone);
-    let episodes = entries(revisions, "episodes", timeline.window, zone);
-    let tasks = entries(revisions, "tasks", timeline.window, zone);
+    let episodes = entries(revisions, "episodes", timeline.window, zone, timeline);
+    let tasks = entries(revisions, "tasks", timeline.window, zone, timeline);
     shell(
         "Hyperthymesia day",
         html! {

@@ -289,6 +289,7 @@ async fn day(
         .map(|(at, [keys, clicks, scrolls])| json!([ms(at), keys, clicks, scrolls]))
         .collect();
 
+    let mut merge_inputs = Vec::new();
     let revisions: Vec<Value> = store
         .canonical_revisions(w.start, w.end, &token.prefixes)
         .await?
@@ -300,9 +301,11 @@ async fn day(
             if let Some(object) = interpretation.as_object_mut() {
                 object.remove("input_manifest");
             }
+            merge_inputs.push((row.id, interpretation.clone()));
             json!({"revision_id":row.id,"has_agent_run":row.has_agent_run,"model":model,"interpretation":interpretation})
         })
         .collect();
+    let merged = crate::merge_revision_values(&merge_inputs, Some(&timeline));
     let windows = store.window_states(w.start, w.end).await?;
     Ok(Json(json!({
         "window": {"start": ms(w.start), "end": ms(w.end)},
@@ -313,6 +316,8 @@ async fn day(
         "activity": activity,
         "aggregates": timeline.aggregates,
         "revisions": revisions,
+        "episodes": merged.episodes,
+        "tasks": merged.tasks,
         "windows": windows,
     })))
 }
@@ -500,25 +505,40 @@ async fn find(
             &token.prefixes,
         )
         .await?;
-    for row in rows.iter().rev() {
-        if !row.input_namespaces.iter().all(|n| token.allows(n)) {
-            continue;
+    let allowed_rows: Vec<_> = rows
+        .into_iter()
+        .filter(|row| row.input_namespaces.iter().all(|n| token.allows(n)))
+        .collect();
+    let merge_inputs: Vec<(i64, Value)> = allowed_rows
+        .iter()
+        .map(|row| (row.id, row.interpretation.clone()))
+        .collect();
+    let merged = crate::merge_revision_values(&merge_inputs, None);
+    for task in merged.tasks.iter().rev() {
+        let rev_id = *task.revision_ids.last().unwrap_or(&0);
+        let item = serde_json::to_value(task).unwrap_or_default();
+        let fallback_window = json!({"start": task.start, "end": task.end});
+        if let Some(hit) = entry_hit(rev_id, &fallback_window, "task", &item, &terms) {
+            entries.push(hit);
         }
+    }
+    for ep in merged.episodes.iter().rev() {
+        let rev_id = *ep.revision_ids.last().unwrap_or(&0);
+        let item = serde_json::to_value(ep).unwrap_or_default();
+        let fallback_window = json!({"start": ep.start, "end": ep.end});
+        if let Some(hit) = entry_hit(rev_id, &fallback_window, "episode", &item, &terms) {
+            entries.push(hit);
+        }
+    }
+    for row in allowed_rows.iter().rev() {
         let i = &row.interpretation;
-        for (kind, key) in [("task", "tasks"), ("episode", "episodes")] {
-            for item in i[key].as_array().into_iter().flatten() {
-                if let Some(hit) = entry_hit(row.id, &i["window"], kind, item, &terms) {
-                    entries.push(hit);
-                }
-            }
-        }
         if let Some(summary) = i["summary"].as_str() {
             let lower = summary.to_lowercase();
             if terms.iter().all(|t| lower.contains(t.as_str())) {
                 entries.push(json!({"kind":"summary","revision_id":row.id,"title":summary,"start":i["window"]["start"],"end":i["window"]["end"]}));
             }
         }
-        if entries.len() >= 100 {
+        if entries.len() >= 200 {
             break;
         }
     }

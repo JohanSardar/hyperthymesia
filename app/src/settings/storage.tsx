@@ -495,7 +495,7 @@ function DeleteRange({ onDone }: { onDone: () => void }) {
                   {removedLines(p).map((line) => (
                     <li key={line}>{line}</li>
                   ))}
-                  {p.write_ups > 0 && <li>The write-ups of {count(p.windows, "four-hour window")} it touches, and any that used them as context. Parts of those windows outside this range are written up again on the agent's next runs</li>}
+                  {p.write_ups > 0 && <li>The write-ups of {count(p.windows, "30-minute window")} it touches, and any that used them as context. Parts of those windows outside this range are written up again on the agent's next runs</li>}
                 </ul>
                 {wider && (
                   <Callout tone="warning" icon={<TriangleAlert size={14} />} title="Some records reach past the range">

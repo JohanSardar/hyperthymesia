@@ -173,10 +173,20 @@ function totals(row: BarSegment[]) {
   return sums
 }
 
-/* The account: day → goals → tasks → episodes, merged across the day's 4-hour windows. */
+/* The account: day → goals → tasks → episodes, merged across the day's 30-minute windows. */
 
 type Cite = { id: number; revision: number }
-type DayEpisode = Episode & { key: string; revision: number; spans: Ms[]; start: number; end: number }
+type DayEpisode = Episode & {
+  key: string
+  revision: number
+  spans: Ms[]
+  start: number
+  end: number
+  cites: Cite[]
+  merged: boolean
+  sourceCount: number
+  revisionIds: number[]
+}
 type DayTask = {
   key: string
   title: string
@@ -196,11 +206,11 @@ function citesOf(episodes: DayEpisode[]): Cite[] {
   const seen = new Set<string>()
   const out: Cite[] = []
   for (const e of episodes) {
-    for (const id of e.evidence) {
-      const k = `${e.revision}:${id}`
+    for (const c of e.cites) {
+      const k = `${c.revision}:${c.id}`
       if (!seen.has(k)) {
         seen.add(k)
-        out.push({ id, revision: e.revision })
+        out.push(c)
       }
     }
   }
@@ -210,58 +220,114 @@ function citesOf(episodes: DayEpisode[]): Cite[] {
 function account(day: DayResponse, window: Ms, now: number) {
   const episodes = new Map<string, DayEpisode>()
   const taskMap = new Map<string, DayTask & { latest: number }>()
-  for (const r of day.revisions) {
-    const rev = r.revision_id
-    for (const e of r.interpretation.episodes ?? []) {
+  const claimed = new Set<string>()
+
+  if (Array.isArray(day.episodes)) {
+    for (const e of day.episodes) {
       const spans = (e.intervals ?? []).map(toMs).map((i) => clip(i, window)).filter((i): i is Ms => !!i)
       if (!spans.length) continue
-      const key = `${rev}:${e.id}`
-      episodes.set(key, { ...e, key, revision: rev, spans, start: Math.min(...spans.map((s) => s.start)), end: Math.max(...spans.map((s) => s.end)) })
+      const cites: Cite[] =
+        e.citations && e.citations.length > 0
+          ? dedupe(e.citations.map((c) => ({ id: c.id, revision: c.revision_id })))
+          : e.evidence.map((id) => ({ id, revision: e.revision_ids?.[e.revision_ids.length - 1] ?? 0 }))
+      episodes.set(e.id, {
+        ...e,
+        key: e.id,
+        revision: e.revision_ids?.[e.revision_ids.length - 1] ?? 0,
+        spans,
+        start: Math.min(...spans.map((s) => s.start)),
+        end: Math.max(...spans.map((s) => s.end)),
+        cites,
+        merged: Boolean(e.merged),
+        sourceCount: e.sources?.length ?? 1,
+        revisionIds: e.revision_ids ?? [],
+      })
     }
-  }
-  const claimed = new Set<string>()
-  for (const r of day.revisions) {
-    const rev = r.revision_id
-    for (const task of r.interpretation.tasks ?? []) {
-      const own = (task.episode_ids ?? []).map((id) => episodes.get(`${rev}:${id}`)).filter((e): e is DayEpisode => !!e)
+    for (const task of day.tasks ?? []) {
+      const own = (task.episode_ids ?? []).map((id) => episodes.get(id)).filter((e): e is DayEpisode => !!e)
       const spans = (task.intervals ?? []).map(toMs).map((i) => clip(i, window)).filter((i): i is Ms => !!i)
       if (!own.length && !spans.length) continue
       own.forEach((e) => claimed.add(e.key))
-      // Task ids are stable across windows, so one task can span several.
-      const existing = taskMap.get(task.id)
-      if (existing) {
-        existing.episodes.push(...own)
-        existing.spans.push(...spans)
-        if (rev >= existing.latest) {
-          existing.latest = rev
-          existing.title = task.title
-          existing.description = task.description
-          existing.open = task.open
-          if (task.goal) existing.goal = task.goal.trim()
-        }
-      } else {
-        taskMap.set(task.id, {
-          key: task.id,
-          latest: rev,
-          title: task.title,
-          description: task.description,
-          goal: task.goal?.trim() || null,
-          open: task.open,
+      const latest = task.revision_ids?.[task.revision_ids.length - 1] ?? 0
+      taskMap.set(task.id, {
+        key: task.id,
+        latest,
+        title: task.title,
+        description: task.description,
+        goal: task.goal?.trim() || null,
+        open: task.open,
+        spans,
+        start: 0,
+        end: 0,
+        episodes: own,
+        cites: [],
+      })
+    }
+  } else {
+    for (const r of day.revisions) {
+      const rev = r.revision_id
+      for (const e of r.interpretation.episodes ?? []) {
+        const spans = (e.intervals ?? []).map(toMs).map((i) => clip(i, window)).filter((i): i is Ms => !!i)
+        if (!spans.length) continue
+        const key = `${rev}:${e.id}`
+        episodes.set(key, {
+          ...e,
+          key,
+          revision: rev,
           spans,
-          start: 0,
-          end: 0,
-          episodes: own,
-          cites: [],
+          start: Math.min(...spans.map((s) => s.start)),
+          end: Math.max(...spans.map((s) => s.end)),
+          cites: e.evidence.map((id) => ({ id, revision: rev })),
+          merged: false,
+          sourceCount: 1,
+          revisionIds: [rev],
         })
       }
     }
+    for (const r of day.revisions) {
+      const rev = r.revision_id
+      for (const task of r.interpretation.tasks ?? []) {
+        const own = (task.episode_ids ?? []).map((id) => episodes.get(`${rev}:${id}`)).filter((e): e is DayEpisode => !!e)
+        const spans = (task.intervals ?? []).map(toMs).map((i) => clip(i, window)).filter((i): i is Ms => !!i)
+        if (!own.length && !spans.length) continue
+        own.forEach((e) => claimed.add(e.key))
+        const existing = taskMap.get(task.id)
+        if (existing) {
+          existing.episodes.push(...own)
+          existing.spans.push(...spans)
+          if (rev >= existing.latest) {
+            existing.latest = rev
+            existing.title = task.title
+            existing.description = task.description
+            existing.open = task.open
+            if (task.goal) existing.goal = task.goal.trim()
+          }
+        } else {
+          taskMap.set(task.id, {
+            key: task.id,
+            latest: rev,
+            title: task.title,
+            description: task.description,
+            goal: task.goal?.trim() || null,
+            open: task.open,
+            spans,
+            start: 0,
+            end: 0,
+            episodes: own,
+            cites: [],
+          })
+        }
+      }
+    }
   }
+
   const tasks: DayTask[] = [...taskMap.values()].map(({ latest: _latest, ...task }) => {
     const spans = union(task.spans.length ? task.spans : task.episodes.flatMap((e) => e.spans))
     const sorted = [...task.episodes].sort((a, b) => a.start - b.start)
     return { ...task, spans, episodes: sorted, start: spans[0]?.start ?? 0, end: spans[spans.length - 1]?.end ?? 0, cites: citesOf(sorted) }
   })
-  const loose = [...episodes.values()].filter((e) => !claimed.has(e.key)).sort((a, b) => a.start - b.start)
+  const allEpisodes = [...episodes.values()].sort((a, b) => a.start - b.start)
+  const loose = allEpisodes.filter((e) => !claimed.has(e.key))
 
   const goalMap = new Map<string, DayTask[]>()
   for (const task of tasks) {
@@ -282,25 +348,29 @@ function account(day: DayResponse, window: Ms, now: number) {
       const span = clip(toMs(w), window)
       if (!span) return null
       const revision = day.revisions.find((r) => r.revision_id === w.canonical_revision)
-      const inWindow = [...episodes.values()].filter((e) => e.revision === revision?.revision_id)
+      const revCites: Cite[] = revision
+        ? dedupe((revision.interpretation.episodes ?? []).flatMap((e) => (e.evidence ?? []).map((id) => ({ id, revision: revision.revision_id }))))
+        : []
       const recorded = recordedSpans.some((s) => s.start < span.end && s.end > span.start && s.state === "recorded")
       // A canonical account this login may not read: it used data from sources outside its namespaces.
       const status: WindowNote["status"] = revision
         ? "written"
         : w.canonical_revision !== null
           ? "hidden"
-          : span.start >= now
-          ? "future"
-          : recorded
-            ? "not-written"
-            : "nothing-recorded"
-      const note: WindowNote = { ...span, status, cites: citesOf(inWindow) }
+          : w.idle
+            ? "nothing-recorded"
+            : span.start >= now
+              ? "future"
+              : recorded
+                ? "not-written"
+                : "nothing-recorded"
+      const note: WindowNote = { ...span, status, cites: revCites }
       if (revision) note.revision = revision
       if (revision?.interpretation.summary) note.summary = revision.interpretation.summary
       return note
     })
     .filter((n): n is WindowNote => !!n)
-  return { goals, tasks, loose, notes, episodeCount: episodes.size }
+  return { goals, tasks, loose, episodes: allEpisodes, notes, episodeCount: episodes.size }
 }
 
 function dedupe(cites: Cite[]) {
