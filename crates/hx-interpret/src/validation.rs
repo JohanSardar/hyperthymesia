@@ -246,10 +246,15 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
                     .join(", ")
             };
             let mut cited: Vec<Interval> = cited_spans.clone();
-            cited.extend(cited_points.iter().map(|at| Interval {
-                start: *at,
-                end: *at,
-            }));
+            cited.extend(
+                cited_points
+                    .iter()
+                    .filter(|at| !cited_spans.iter().any(|s| s.start <= **at && **at <= s.end))
+                    .map(|at| Interval {
+                        start: *at,
+                        end: *at,
+                    }),
+            );
             cited.sort_by_key(|i| (i.start, i.end));
             if kept.is_empty() {
                 fail(
