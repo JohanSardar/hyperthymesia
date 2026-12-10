@@ -1175,7 +1175,10 @@ impl Broker {
                         .await?;
                     let mut in_range = Vec::new();
                     for row in rev_rows {
-                        if crate::disclosure::revision_disclosable_for_mcp(
+                        // The same rule `prior_context` applies to this prose: the
+                        // revision was written under this exact policy and every record
+                        // it cites is still visible.
+                        if crate::disclosure::revision_disclosable(
                             &self.store,
                             &row.interpretation,
                             &self.policy,
@@ -1198,7 +1201,7 @@ impl Broker {
                         &in_range,
                         range,
                         None,
-                        Some((&self.policy, self.sensitive, false)),
+                        Some((&self.policy, self.sensitive)),
                         None,
                     )
                     .await?;

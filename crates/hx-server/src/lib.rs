@@ -439,7 +439,7 @@ pub(crate) async fn merge_revisions_with_chain(
     in_range: &[(i64, Interval, Value)],
     range: Interval,
     token: Option<&Token>,
-    disclosure_check: Option<(&DisclosurePolicy, processing::SensitiveEgress, bool)>,
+    disclosure_check: Option<(&DisclosurePolicy, processing::SensitiveEgress)>,
     base_timeline: Option<&hx_compile::Timeline>,
 ) -> anyhow::Result<(hx_interpret::MergedTimeline, Vec<String>)> {
     if in_range.is_empty() {
@@ -482,22 +482,11 @@ pub(crate) async fn merge_revisions_with_chain(
         {
             break;
         }
-        if let Some((policy, sensitive, strict_digest)) = disclosure_check {
-            let allowed = if strict_digest {
-                disclosure::revision_disclosable(store, &row.interpretation, policy, sensitive)
-                    .await?
-            } else {
-                disclosure::revision_disclosable_for_mcp(
-                    store,
-                    &row.interpretation,
-                    policy,
-                    sensitive,
-                )
+        if let Some((policy, sensitive)) = disclosure_check
+            && !disclosure::revision_disclosable(store, &row.interpretation, policy, sensitive)
                 .await?
-            };
-            if !allowed {
-                break;
-            }
+        {
+            break;
         }
         if !continues_any_of(first_interp, row.id, &row.interpretation) {
             break;
@@ -533,22 +522,11 @@ pub(crate) async fn merge_revisions_with_chain(
         {
             break;
         }
-        if let Some((policy, sensitive, strict_digest)) = disclosure_check {
-            let allowed = if strict_digest {
-                disclosure::revision_disclosable(store, &row.interpretation, policy, sensitive)
-                    .await?
-            } else {
-                disclosure::revision_disclosable_for_mcp(
-                    store,
-                    &row.interpretation,
-                    policy,
-                    sensitive,
-                )
+        if let Some((policy, sensitive)) = disclosure_check
+            && !disclosure::revision_disclosable(store, &row.interpretation, policy, sensitive)
                 .await?
-            };
-            if !allowed {
-                break;
-            }
+        {
+            break;
         }
         if !continues_any_of(&row.interpretation, *last_id, last_interp) {
             break;
@@ -686,11 +664,8 @@ pub async fn timeline_value(
         ));
         revisions.push(json!({"revision_id":row.id,"input_generation":row.input_generation,"interpretation":interpretation,"has_agent_run":row.has_agent_run}));
     }
-    let disclosure_check = (!token.has("read_raw")).then_some((
-        &policy,
-        processing::SensitiveEgress::from_env(),
-        true,
-    ));
+    let disclosure_check =
+        (!token.has("read_raw")).then_some((&policy, processing::SensitiveEgress::from_env()));
     let (merged, _) = merge_revisions_with_chain(
         store,
         &merge_inputs,

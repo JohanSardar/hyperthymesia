@@ -681,42 +681,31 @@ fn collect_episode_evidence(ep: &Episode) -> Vec<EvidenceId> {
     ids
 }
 
-/// The statements in a piece of prose: sentences, compared without case,
-/// spacing or closing punctuation.
-fn statements(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        let ends = matches!(c, '.' | '!' | '?' | ';' | '\n')
-            && chars.peek().is_none_or(|next| next.is_whitespace());
-        if ends {
-            out.push(std::mem::take(&mut current));
-        } else {
-            current.push(c);
-        }
-    }
-    out.push(current);
-    out.into_iter()
-        .map(|s| {
-            s.split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        })
-        .filter(|s| !s.is_empty())
-        .collect()
+fn flat(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Merged prose is accepted only when every statement in it is, as a whole, a
-/// statement of the already accepted titles and descriptions in `corpus`. Words
-/// that each appear somewhere in verified text can still be rearranged into a
-/// claim nothing supports, so no word-level match is ever enough.
+/// Merged prose is accepted only when it is, word for word and mark for mark,
+/// one of the already accepted texts in `corpus` or two of them in order with a
+/// space between. Only spacing is ignored. Any looser match (shared words, a
+/// sentence lifted out of its context, changed punctuation) can state something
+/// the accepted text never did, so nothing looser is accepted.
 pub fn merged_prose_grounded(prose: &str, corpus: &[&str]) -> bool {
-    let accepted: BTreeSet<String> = corpus.iter().flat_map(|text| statements(text)).collect();
-    let wanted = statements(prose);
-    !wanted.is_empty() && wanted.iter().all(|s| accepted.contains(s))
+    let wanted = flat(prose);
+    if wanted.is_empty() {
+        return false;
+    }
+    let texts: Vec<String> = corpus
+        .iter()
+        .map(|text| flat(text))
+        .filter(|text| !text.is_empty())
+        .collect();
+    texts.iter().enumerate().any(|(i, first)| {
+        *first == wanted
+            || texts[i + 1..]
+                .iter()
+                .any(|second| format!("{first} {second}") == wanted)
+    })
 }
 
 /// Coalesce intervals from `prior` and `next` ONLY where verified intervals
