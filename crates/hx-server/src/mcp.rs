@@ -1206,6 +1206,22 @@ impl Broker {
                     let mut tasks_val = serde_json::to_value(&merged.tasks)?;
                     result["episodes"] = episodes_val.clone();
                     result["tasks"] = tasks_val.clone();
+                    if serde_json::to_vec(&result)?.len() > MAX_RESULT_BYTES - 1024
+                        && episodes_val.as_array().is_some_and(|a| !a.is_empty())
+                    {
+                        // Raw records and attention support can fill the budget on their own.
+                        // The canonical episodes are the answer to a range read, so keep them
+                        // whole and leave the raw records out; nothing is returned half-cited.
+                        result = json!({
+                            "range": range,
+                            "level": "episodes",
+                            "episodes": episodes_val.clone(),
+                            "tasks": tasks_val.clone(),
+                            "truncated": true,
+                            "records_omitted": true,
+                            "message": "Records for this range do not fit in one result, so only the day-page episodes and tasks are returned. Narrow the range to read the records.",
+                        });
+                    }
                     if serde_json::to_vec(&result)?.len() > MAX_RESULT_BYTES - 1024 {
                         // Trim episode/task lists only if needed to stay within the MCP result budget.
                         if let Some(arr) = episodes_val.as_array_mut() {
