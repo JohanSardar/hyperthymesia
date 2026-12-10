@@ -356,21 +356,13 @@ pub fn merge_revisions(revisions: &[RevisionSlice], timeline: Option<&Timeline>)
                     .map(|i| i.end)
                     .max()
                     .unwrap_or(ep_end);
-                let corpus = [
-                    target.title.clone(),
-                    target.description.clone(),
-                    ep.title.clone(),
-                    ep.description.clone(),
-                ];
-                let corpus_refs: Vec<&str> = corpus.iter().map(String::as_str).collect();
                 let verified_merged_title = ep
                     .merged_title
                     .as_deref()
-                    .filter(|t| merged_prose_grounded(t, &corpus_refs));
-                let verified_merged_desc = ep
-                    .merged_description
-                    .as_deref()
-                    .filter(|d| merged_prose_grounded(d, &corpus_refs));
+                    .filter(|t| merged_title_grounded(t, &target.title, &ep.title));
+                let verified_merged_desc = ep.merged_description.as_deref().filter(|d| {
+                    merged_description_grounded(d, &target.description, &ep.description)
+                });
                 target.title = choose_merged_title(&target.title, &ep.title, verified_merged_title);
                 target.description = choose_merged_description(
                     &target.description,
@@ -685,27 +677,37 @@ fn flat(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Merged prose is accepted only when it is, word for word and mark for mark,
-/// one of the already accepted texts in `corpus` or two of them in order with a
-/// space between. Only spacing is ignored. Any looser match (shared words, a
-/// sentence lifted out of its context, changed punctuation) can state something
-/// the accepted text never did, so nothing looser is accepted.
-pub fn merged_prose_grounded(prose: &str, corpus: &[&str]) -> bool {
-    let wanted = flat(prose);
-    if wanted.is_empty() {
-        return false;
+/// A merged title is accepted only when it is, word for word and mark for mark,
+/// the prior episode's title or this episode's title. Only spacing is ignored.
+/// Anything looser, including two accepted texts run together, can state
+/// something neither text did.
+pub fn merged_title_grounded(title: &str, prior: &str, current: &str) -> bool {
+    let wanted = flat(title);
+    !wanted.is_empty() && (wanted == flat(prior) || wanted == flat(current))
+}
+
+/// A merged description is accepted only when it is exactly the prior
+/// description, exactly this episode's description, or exactly the join the
+/// server itself would write for the two (`join_descriptions`).
+pub fn merged_description_grounded(description: &str, prior: &str, current: &str) -> bool {
+    let wanted = flat(description);
+    !wanted.is_empty()
+        && (wanted == flat(prior)
+            || wanted == flat(current)
+            || (!flat(prior).is_empty()
+                && !flat(current).is_empty()
+                && wanted == join_descriptions(prior, current)))
+}
+
+/// Two descriptions side by side, always with a visible break between them so
+/// the end of one cannot read as part of the other.
+pub fn join_descriptions(prior: &str, current: &str) -> String {
+    let (prior, current) = (flat(prior), flat(current));
+    if prior.ends_with(['.', '!', '?', '…', ';']) {
+        format!("{prior} {current}")
+    } else {
+        format!("{prior}; {current}")
     }
-    let texts: Vec<String> = corpus
-        .iter()
-        .map(|text| flat(text))
-        .filter(|text| !text.is_empty())
-        .collect();
-    texts.iter().enumerate().any(|(i, first)| {
-        *first == wanted
-            || texts[i + 1..]
-                .iter()
-                .any(|second| format!("{first} {second}") == wanted)
-    })
 }
 
 /// Coalesce intervals from `prior` and `next` ONLY where verified intervals
@@ -763,7 +765,7 @@ fn choose_merged_description(prior: &str, current: &str, model_merged: Option<&s
     if current.is_empty() || prior == current {
         return bound(prior, 1024);
     }
-    bound(&format!("{prior} {current}"), 1024)
+    bound(&join_descriptions(prior, current), 1024)
 }
 
 fn bound(text: &str, max_chars: usize) -> String {

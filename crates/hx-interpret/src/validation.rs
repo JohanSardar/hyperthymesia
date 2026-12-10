@@ -254,14 +254,8 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
                 );
             } else if let Some(p) = prior {
                 crate::merge::bind_continuation(episode, p);
-                let corpus = [
-                    p.title.as_str(),
-                    p.description.as_str(),
-                    episode.title.as_str(),
-                    episode.description.as_str(),
-                ]
-                .map(str::to_owned);
-                let corpus_refs: Vec<&str> = corpus.iter().map(String::as_str).collect();
+                let (own_title, own_description) =
+                    (episode.title.clone(), episode.description.clone());
                 let mut dropped_prose = false;
                 episode.merged_title = episode
                     .merged_title
@@ -269,7 +263,7 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .and_then(|s| {
-                        if crate::merged_prose_grounded(s, &corpus_refs) {
+                        if crate::merged_title_grounded(s, &p.title, &own_title) {
                             Some(bounded_title(s))
                         } else {
                             dropped_prose = true;
@@ -282,7 +276,7 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .and_then(|s| {
-                        if crate::merged_prose_grounded(s, &corpus_refs) {
+                        if crate::merged_description_grounded(s, &p.description, &own_description) {
                             Some(s.chars().take(1024).collect())
                         } else {
                             dropped_prose = true;

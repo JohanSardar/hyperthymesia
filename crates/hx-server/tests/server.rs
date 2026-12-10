@@ -4302,6 +4302,69 @@ async fn review_merged_prose_cannot_turn_an_open_question_into_a_payment_claim()
 }
 
 #[tokio::test]
+async fn review_merged_prose_cannot_attach_another_invoices_payment_status() {
+    let f = Fixture::new().await;
+    let prior = hx_store::window_at(event("review", 8).time.observed_at);
+    let current = hx_store::window_at(prior.end);
+    let unsupported = "Orchid invoice paid in full.";
+    for (window, start, title, description) in [
+        (
+            prior,
+            prior.end - Duration::seconds(15),
+            "Orchid invoice",
+            "Checked the Orchid invoice. Its payment status was unresolved.",
+        ),
+        (
+            current,
+            current.start,
+            "paid in full.",
+            "Checked the Cedar invoice, which was marked paid in full.",
+        ),
+    ] {
+        let span = ReviewWindow {
+            start,
+            end: start + Duration::seconds(15),
+        };
+        let ack = ingest(
+            &f.store,
+            vec![review_focus(
+                &format!("review-ledger-{}", window.start),
+                span,
+                description,
+            )],
+        )
+        .await;
+        assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+        f.store.normalize_window(window).await.unwrap();
+        let evidence = f.store.observations(window, true).await.unwrap()[0].id;
+        let mut episode = json!({
+            "id":"reconciliation","intervals":[span],"title":title,"description":description,
+            "claims":[{"actor":"owner","action":"reviewed","object":"the invoice ledger",
+                "outcome":"unknown","basis":"inferred","evidence":[evidence]}],
+            "evidence":[evidence],"confidence":0.9
+        });
+        if window == current {
+            episode["continues_episode_id"] = json!("reconciliation");
+            episode["merged_description"] = json!(unsupported);
+        }
+        let provider = ReviewEpisodeProvider(json!({"episodes":[episode],"tasks":[],"summary":""}));
+        assert!(
+            hx_server::processing::interpret_window(&f.store, window, &provider)
+                .await
+                .unwrap()
+        );
+    }
+    let result = review_timeline(&f.store, current).await;
+    let episode = &result["episodes"][0];
+    assert_eq!(episode["merged"], true, "{result}");
+    assert_ne!(
+        episode["description"], unsupported,
+        "joined two titles into a payment claim about the wrong invoice"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
 async fn review_merged_prose_cannot_reverse_a_verified_claim() {
     let f = Fixture::new().await;
     let unsupported = "The Orchid project was not reviewed";

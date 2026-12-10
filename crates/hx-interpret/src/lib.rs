@@ -198,7 +198,8 @@ pub use digest::{Digest, DigestConfig, ScreenText, Segment, build_digest};
 pub use merge::{
     EpisodeCitation, MAX_CONTINUATION_GAP_S, MergedEpisode, MergedEpisodeSource, MergedTask,
     MergedTimeline, RevisionSlice, boundary_has_gap, continuable_prior_episodes,
-    enforce_boundary_continuity, merge_revisions, merged_prose_grounded,
+    enforce_boundary_continuity, join_descriptions, merge_revisions, merged_description_grounded,
+    merged_title_grounded,
 };
 pub use packet::{
     PacketBudget, build_packet, build_packet_with_budget, build_packet_with_budget_and_prior,
