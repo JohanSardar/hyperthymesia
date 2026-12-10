@@ -295,8 +295,9 @@ pub async fn interpret<P: Provider>(
                     return Ok(result);
                 }
                 last_error = serde_json::to_string(&failures).expect("failures serialize");
-                audit.extend(failures);
-                result.check_failures = audit.clone();
+                // Everything this attempt recorded, including notes that do not
+                // go back to the model, stays in the audit trail.
+                audit = result.check_failures.clone();
                 best = Some(result);
             }
             Err(e) => {

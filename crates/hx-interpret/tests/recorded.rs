@@ -356,6 +356,65 @@ async fn fenced_output_parses_and_a_failed_last_retry_keeps_the_repaired_answer(
     assert!(result.check_failures.len() >= 3);
 }
 
+#[tokio::test]
+async fn review_failed_retry_preserves_merged_prose_audit_note() {
+    struct UnavailableOnRetry(String);
+
+    impl Provider for UnavailableOnRetry {
+        fn name(&self) -> String {
+            "unavailable-on-retry".into()
+        }
+
+        async fn complete(&self, _: &str, user: &str) -> Result<String, InterpretError> {
+            if user.contains("Validator errors (data):") {
+                assert!(user.contains("replaced task intervals"));
+                return Err(InterpretError::Provider("provider unavailable".into()));
+            }
+            Ok(self.0.clone())
+        }
+    }
+
+    let mut packet = packet("success");
+    let prior_end = packet.window.start;
+    let prior_start = prior_end - chrono::Duration::minutes(5);
+    packet.prior_episodes.push(PriorEpisode {
+        id: "prior".into(),
+        revision_id: 1,
+        source_episode_id: "prior".into(),
+        intervals: vec![Interval {
+            start: prior_start,
+            end: prior_end,
+        }],
+        start: prior_start,
+        end: prior_end,
+        title: "Compare stands".into(),
+        description: "Reviewed orchid stand listings.".into(),
+        claim_summaries: vec![],
+        claims: vec![],
+        task_id: None,
+        goal: None,
+    });
+    let mut output = response("overlap");
+    output["episodes"][0]["claims"][0]["basis"] = json!("inferred");
+    output["episodes"][0]["continues_episode_id"] = json!("prior");
+    output["episodes"][0]["merged_description"] = json!("Bought an orchid stand.");
+
+    let result = interpret(&packet, &UnavailableOnRetry(output.to_string()))
+        .await
+        .unwrap();
+    assert_eq!(result.tasks[0].intervals, vec![packet.window]);
+    assert_eq!(result.episodes[0].continues_revision_id, Some(1));
+    assert!(result.episodes[0].merged_description.is_none());
+    assert!(
+        result
+            .check_failures
+            .iter()
+            .any(|failure| failure.item == "e1" && failure.reason.contains("merged episode prose")),
+        "the returned answer lost its merged-prose repair audit: {:?}",
+        result.check_failures
+    );
+}
+
 fn repair_fixture() -> (Packet, Interpretation) {
     let mut packet = packet("success");
     packet.evidence.push(
