@@ -171,41 +171,51 @@ pub fn boundary_has_gap(
         if has_bad && hx_schema::union_len(&observed) < probe.len() {
             return true;
         }
-        // When there is a real separation (>1s), require observed coverage across it.
-        if cur_start > prior_end + Duration::seconds(1)
-            && hx_schema::union_len(&observed) + Duration::seconds(1) < probe.len()
-        {
-            return true;
+        // For any positive separation (> 0), require full observed coverage across the seam gap.
+        if cur_start > prior_end {
+            let bridge = Interval {
+                start: prior_end,
+                end: cur_start,
+            };
+            let observed_bridge: Vec<Interval> = cov_slice
+                .iter()
+                .filter(|c| c.state == CoverageState::Observed)
+                .filter_map(|c| c.interval.intersect(&bridge))
+                .collect();
+            if hx_schema::union_len(&observed_bridge) < bridge.len() {
+                return true;
+            }
         }
     }
 
-    // 4. For any separation > 1s, require verified foreground/activity coverage across
-    //    the intervening stretch (a brief observed interruption is allowed, an unrecorded
-    //    blank gap is never bridged).
-    if cur_start > prior_end + Duration::seconds(1) {
+    // 4. For any positive separation (> 0), require verified foreground/activity coverage
+    //    across the entire intervening stretch (a brief observed interruption is allowed,
+    //    any uncited gap—even sub-second—is never bridged).
+    if cur_start > prior_end {
         let bridge = Interval {
             start: prior_end,
             end: cur_start,
         };
-        let focus_spans: Vec<Interval> = timeline
-            .lanes
-            .iter()
-            .filter(|l| l.id.kind == "focus")
-            .flat_map(|l| &l.intervals)
-            .filter_map(|s| s.interval.intersect(&bridge))
-            .collect();
-        let activity_spans = if !focus_spans.is_empty() {
-            focus_spans
+        let has_focus_lane = timeline.lanes.iter().any(|l| l.id.kind == "focus");
+        let activity_spans: Vec<Interval> = if has_focus_lane {
+            timeline
+                .lanes
+                .iter()
+                .filter(|l| l.id.kind == "focus")
+                .flat_map(|l| &l.intervals)
+                .filter_map(|s| s.interval.intersect(&bridge))
+                .collect()
         } else {
             timeline
                 .lanes
                 .iter()
                 .filter(|l| !matches!(l.id.kind.as_str(), "presence" | "attention"))
                 .flat_map(|l| &l.intervals)
+                .filter(|s| !s.uncertain_edges)
                 .filter_map(|s| s.interval.intersect(&bridge))
                 .collect()
         };
-        if hx_schema::union_len(&activity_spans) + Duration::seconds(2) < bridge.len() {
+        if hx_schema::union_len(&activity_spans) < bridge.len() {
             return true;
         }
     }
@@ -233,6 +243,7 @@ pub fn enforce_boundary_continuity(
         });
         if !valid {
             episode.continues_episode_id = None;
+            episode.continues_revision_id = None;
             episode.merged_title = None;
             episode.merged_description = None;
             let failure = CheckFailure {
@@ -241,6 +252,8 @@ pub fn enforce_boundary_continuity(
             };
             interpretation.check_failures.push(failure.clone());
             failures.push(failure);
+        } else if let Some(prior) = by_id.get(target.as_str()) {
+            episode.continues_revision_id = Some(prior.revision_id);
         }
     }
     failures
@@ -259,6 +272,7 @@ pub fn merge_revisions(revisions: &[RevisionSlice], timeline: Option<&Timeline>)
     // Lookup from eligible prior window episode identifiers (canonical id + previous local id)
     // to the index in `episodes`.
     let mut prev_window_end: Option<DateTime<Utc>> = None;
+    let mut prev_rev_id: Option<i64> = None;
     let mut prev_lookup: BTreeMap<String, usize> = BTreeMap::new();
 
     for slice in &ordered {
@@ -272,27 +286,36 @@ pub fn merge_revisions(revisions: &[RevisionSlice], timeline: Option<&Timeline>)
             let Some((ep_start, ep_end)) = episode_bounds(ep) else {
                 continue;
             };
-            let target_idx = ep
-                .continues_episode_id
-                .as_deref()
-                .filter(|_| adjacent && !ep.claims.is_empty() && !ep.evidence.is_empty())
-                .and_then(|target| prev_lookup.get(target).copied())
-                .filter(|idx| !continued_this_window.contains(idx))
-                .filter(|idx| {
-                    let prior = &episodes[*idx];
-                    if ep_start < prior.end
-                        || (ep_start - prior.end).num_seconds() > MAX_CONTINUATION_GAP_S
-                    {
-                        return false;
-                    }
-                    timeline.is_none_or(|tl| !boundary_has_gap(tl, prior.end, ep_start))
-                });
+            let target_idx =
+                ep.continues_episode_id
+                    .as_deref()
+                    .filter(|_| adjacent && !ep.claims.is_empty() && !ep.evidence.is_empty())
+                    .filter(|_| {
+                        ep.continues_revision_id
+                            .is_none_or(|req| prev_rev_id == Some(req))
+                    })
+                    .and_then(|target| prev_lookup.get(target).copied())
+                    .filter(|idx| !continued_this_window.contains(idx))
+                    .filter(|idx| {
+                        let prior = &episodes[*idx];
+                        if ep.continues_revision_id.is_some_and(|req| {
+                            prior.sources.last().map(|s| s.revision_id) != Some(req)
+                        }) {
+                            return false;
+                        }
+                        if ep_start < prior.end
+                            || (ep_start - prior.end).num_seconds() > MAX_CONTINUATION_GAP_S
+                        {
+                            return false;
+                        }
+                        timeline.is_none_or(|tl| !boundary_has_gap(tl, prior.end, ep_start))
+                    });
 
+            let ep_all_evidence = collect_episode_evidence(ep);
             if let Some(idx) = target_idx {
                 continued_this_window.insert(idx);
                 let target = &mut episodes[idx];
-                let seam_coalesced =
-                    coalesce_intervals(&target.intervals, &ep.intervals, window.start);
+                let seam_coalesced = coalesce_intervals(&target.intervals, &ep.intervals);
                 target.intervals = seam_coalesced;
                 target.start = target
                     .intervals
@@ -306,19 +329,40 @@ pub fn merge_revisions(revisions: &[RevisionSlice], timeline: Option<&Timeline>)
                     .map(|i| i.end)
                     .max()
                     .unwrap_or(ep_end);
-                target.title =
-                    choose_merged_title(&target.title, &ep.title, ep.merged_title.as_deref());
+                let has_completed = target
+                    .claims
+                    .iter()
+                    .chain(&ep.claims)
+                    .any(|c| c.outcome == "completed");
+                let corpus = episode_grounding_corpus(
+                    &target.title,
+                    &target.description,
+                    &target.claims,
+                    &ep.title,
+                    &ep.description,
+                    &ep.claims,
+                );
+                let corpus_refs: Vec<&str> = corpus.iter().map(String::as_str).collect();
+                let verified_merged_title = ep
+                    .merged_title
+                    .as_deref()
+                    .filter(|t| merged_prose_grounded(t, &corpus_refs, has_completed));
+                let verified_merged_desc = ep
+                    .merged_description
+                    .as_deref()
+                    .filter(|d| merged_prose_grounded(d, &corpus_refs, has_completed));
+                target.title = choose_merged_title(&target.title, &ep.title, verified_merged_title);
                 target.description = choose_merged_description(
                     &target.description,
                     &ep.description,
-                    ep.merged_description.as_deref(),
+                    verified_merged_desc,
                 );
                 for claim in &ep.claims {
                     if !target.claims.contains(claim) {
                         target.claims.push(claim.clone());
                     }
                 }
-                for &id in &ep.evidence {
+                for id in ep_all_evidence {
                     if !target.evidence.contains(&id) {
                         target.evidence.push(id);
                     }
@@ -354,7 +398,7 @@ pub fn merge_revisions(revisions: &[RevisionSlice], timeline: Option<&Timeline>)
                 };
                 let mut evidence = Vec::new();
                 let mut citations = Vec::new();
-                for &id in &ep.evidence {
+                for id in ep_all_evidence {
                     if !evidence.contains(&id) {
                         evidence.push(id);
                     }
@@ -395,6 +439,7 @@ pub fn merge_revisions(revisions: &[RevisionSlice], timeline: Option<&Timeline>)
         }
 
         prev_window_end = Some(window.end);
+        prev_rev_id = Some(rev_id);
         prev_lookup = next_lookup;
     }
 
@@ -426,11 +471,7 @@ pub fn merge_revisions(revisions: &[RevisionSlice], timeline: Option<&Timeline>)
                         existing.aliases.push(alias.clone());
                     }
                 }
-                existing.intervals = coalesce_intervals(
-                    &existing.intervals,
-                    &task.intervals,
-                    slice.interpretation.window.start,
-                );
+                existing.intervals = coalesce_intervals(&existing.intervals, &task.intervals);
                 if !existing.revision_ids.contains(&rev_id) {
                     existing.revision_ids.push(rev_id);
                 }
@@ -585,6 +626,7 @@ pub fn continuable_prior_episodes(
                 title: ep.title,
                 description: ep.description,
                 claim_summaries,
+                claims: ep.claims,
                 task_id,
                 goal,
             }
@@ -598,21 +640,220 @@ fn episode_bounds(ep: &Episode) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
     Some((start, end))
 }
 
-/// Coalesce intervals from `prior` and `next` ONLY where they overlap or touch
-/// across the window boundary `seam` (within 1s quantization tolerance). Genuine
-/// brief-interruption gaps inside or across windows stay disjoint.
-fn coalesce_intervals(prior: &[Interval], next: &[Interval], seam: DateTime<Utc>) -> Vec<Interval> {
+fn collect_episode_evidence(ep: &Episode) -> Vec<EvidenceId> {
+    let mut ids = Vec::new();
+    for &id in &ep.evidence {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    for claim in &ep.claims {
+        for &id in claim.evidence.iter().chain(&claim.outcome_evidence) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+fn episode_grounding_corpus(
+    prior_title: &str,
+    prior_desc: &str,
+    prior_claims: &[Claim],
+    cur_title: &str,
+    cur_desc: &str,
+    cur_claims: &[Claim],
+) -> Vec<String> {
+    let mut out = vec![
+        prior_title.to_owned(),
+        prior_desc.to_owned(),
+        cur_title.to_owned(),
+        cur_desc.to_owned(),
+    ];
+    for c in prior_claims.iter().chain(cur_claims) {
+        out.push(c.actor.clone());
+        out.push(c.action.clone());
+        out.push(c.object.clone());
+        if c.outcome != "unknown" {
+            out.push(c.outcome.clone());
+        }
+    }
+    out
+}
+
+fn stem_word(word: &str) -> &str {
+    for suffix in [
+        "ation", "tion", "ment", "ing", "ied", "ed", "es", "er", "or", "al", "s",
+    ] {
+        if let Some(base) = word.strip_suffix(suffix)
+            && base.len() >= 4
+        {
+            return base;
+        }
+    }
+    word
+}
+
+fn is_prose_stopword(word: &str) -> bool {
+    matches!(
+        word,
+        "the"
+            | "and"
+            | "for"
+            | "with"
+            | "without"
+            | "from"
+            | "into"
+            | "onto"
+            | "over"
+            | "under"
+            | "across"
+            | "through"
+            | "between"
+            | "around"
+            | "within"
+            | "after"
+            | "before"
+            | "during"
+            | "while"
+            | "then"
+            | "since"
+            | "until"
+            | "about"
+            | "that"
+            | "this"
+            | "these"
+            | "those"
+            | "was"
+            | "were"
+            | "has"
+            | "have"
+            | "had"
+            | "been"
+            | "being"
+            | "are"
+            | "not"
+            | "but"
+            | "its"
+            | "their"
+            | "his"
+            | "her"
+            | "our"
+            | "your"
+            | "who"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "still"
+            | "also"
+            | "both"
+            | "more"
+            | "most"
+            | "some"
+            | "each"
+            | "such"
+            | "same"
+            | "other"
+            | "brief"
+            | "briefly"
+            | "short"
+            | "continue"
+            | "continued"
+            | "continuing"
+            | "follow"
+            | "followed"
+            | "session"
+            | "stretch"
+            | "interval"
+            | "intervals"
+            | "window"
+            | "windows"
+            | "part"
+            | "parts"
+            | "work"
+            | "worked"
+            | "working"
+            | "minute"
+            | "minutes"
+            | "hour"
+            | "hours"
+    )
+}
+
+fn prose_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// Verify that `prose` introduces no ungrounded factual content beyond the
+/// verified claims, episode titles/descriptions, and cited evidence in `corpus`.
+pub fn merged_prose_grounded(prose: &str, corpus: &[&str], has_completed_claim: bool) -> bool {
+    let trimmed = prose.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut verified_words: BTreeSet<String> = BTreeSet::new();
+    let mut verified_stems: BTreeSet<String> = BTreeSet::new();
+    for text in corpus {
+        for tok in prose_tokens(text) {
+            let stem = stem_word(&tok).to_owned();
+            verified_words.insert(tok);
+            verified_stems.insert(stem);
+        }
+    }
+    if verified_words.is_empty() {
+        return false;
+    }
+    let mut content_count = 0usize;
+    for tok in prose_tokens(trimmed) {
+        if is_prose_stopword(&tok) || tok.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        content_count += 1;
+        let stem = stem_word(&tok);
+        let grounded = verified_words.contains(&tok)
+            || verified_stems.contains(stem)
+            || (stem.len() >= 5
+                && verified_stems.iter().any(|s| {
+                    s.len() >= 5 && (s.starts_with(stem) || stem.starts_with(s.as_str()))
+                }));
+        if !grounded {
+            return false;
+        }
+        if !has_completed_claim
+            && matches!(
+                tok.as_str(),
+                "bought"
+                    | "purchased"
+                    | "paid"
+                    | "sold"
+                    | "submitted"
+                    | "deployed"
+                    | "booked"
+                    | "ordered"
+                    | "completed"
+            )
+            && !verified_words.contains(&tok)
+        {
+            return false;
+        }
+    }
+    content_count > 0
+}
+
+/// Coalesce intervals from `prior` and `next` ONLY where verified intervals
+/// touch or overlap (`iv.start <= last.end`). Any positive gap stays disjoint.
+fn coalesce_intervals(prior: &[Interval], next: &[Interval]) -> Vec<Interval> {
     let mut all: Vec<Interval> = prior.iter().chain(next.iter()).copied().collect();
     all.sort_by_key(|i| (i.start, i.end));
     let mut out: Vec<Interval> = Vec::new();
     for iv in all {
         match out.last_mut() {
-            Some(last)
-                if iv.start <= last.end
-                    || (iv.start - last.end <= Duration::seconds(1)
-                        && last.end <= seam
-                        && iv.start >= seam - Duration::seconds(1)) =>
-            {
+            Some(last) if iv.start <= last.end => {
                 last.end = last.end.max(iv.end);
             }
             _ => out.push(iv),

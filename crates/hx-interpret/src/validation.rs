@@ -252,27 +252,87 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
             });
             if !valid_continuation {
                 episode.continues_episode_id = None;
+                episode.continues_revision_id = None;
                 episode.merged_title = None;
                 episode.merged_description = None;
                 fail(
                     &episode.id,
                     "cleared invalid or ungrounded episode continuation",
                 );
-            } else {
+            } else if let Some(p) = prior {
+                episode.continues_revision_id = Some(p.revision_id);
+                let mut corpus: Vec<String> = vec![
+                    p.title.clone(),
+                    p.description.clone(),
+                    episode.title.clone(),
+                    episode.description.clone(),
+                ];
+                corpus.extend(p.claim_summaries.iter().cloned());
+                for c in p.claims.iter().chain(&episode.claims) {
+                    corpus.push(c.actor.clone());
+                    corpus.push(c.action.clone());
+                    corpus.push(c.object.clone());
+                    if c.outcome != "unknown" {
+                        corpus.push(c.outcome.clone());
+                    }
+                }
+                for id in episode.evidence.iter().chain(
+                    episode
+                        .claims
+                        .iter()
+                        .flat_map(|c| c.evidence.iter().chain(&c.outcome_evidence)),
+                ) {
+                    if independent(id)
+                        && let Some(item) = evidence.get(id)
+                    {
+                        corpus.push(item.text.clone());
+                    }
+                }
+                let corpus_refs: Vec<&str> = corpus.iter().map(String::as_str).collect();
+                let has_completed = p
+                    .claims
+                    .iter()
+                    .chain(&episode.claims)
+                    .any(|c| c.outcome == "completed");
+                let mut dropped_prose = false;
                 episode.merged_title = episode
                     .merged_title
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(bounded_title);
+                    .and_then(|s| {
+                        if crate::merged_prose_grounded(s, &corpus_refs, has_completed) {
+                            Some(bounded_title(s))
+                        } else {
+                            dropped_prose = true;
+                            None
+                        }
+                    });
                 episode.merged_description = episode
                     .merged_description
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(|s| s.chars().take(1024).collect());
+                    .and_then(|s| {
+                        if crate::merged_prose_grounded(s, &corpus_refs, has_completed) {
+                            Some(s.chars().take(1024).collect())
+                        } else {
+                            dropped_prose = true;
+                            None
+                        }
+                    });
+                if dropped_prose {
+                    fail(
+                        &episode.id,
+                        "cleared merged episode prose not grounded in verified claims or evidence",
+                    );
+                }
             }
-        } else if episode.merged_title.is_some() || episode.merged_description.is_some() {
+        } else if episode.continues_revision_id.is_some()
+            || episode.merged_title.is_some()
+            || episode.merged_description.is_some()
+        {
+            episode.continues_revision_id = None;
             episode.merged_title = None;
             episode.merged_description = None;
             fail(

@@ -41,6 +41,8 @@ pub struct PriorEpisode {
     pub description: String,
     #[serde(default)]
     pub claim_summaries: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claims: Vec<Claim>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -99,6 +101,10 @@ pub struct Episode {
     /// the same stretch across the preceding window boundary with no unknown/away gap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continues_episode_id: Option<String>,
+    /// Server-verified revision id of the immediately preceding window whose episode
+    /// this continuation binds to. Prevents retargeting if the prior revision changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues_revision_id: Option<i64>,
     /// Updated title covering the entire combined stretch (prior + this window).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merged_title: Option<String>,
@@ -184,7 +190,7 @@ pub use digest::{Digest, DigestConfig, ScreenText, Segment, build_digest};
 pub use merge::{
     EpisodeCitation, MAX_CONTINUATION_GAP_S, MergedEpisode, MergedEpisodeSource, MergedTask,
     MergedTimeline, RevisionSlice, boundary_has_gap, continuable_prior_episodes,
-    enforce_boundary_continuity, merge_revisions,
+    enforce_boundary_continuity, merge_revisions, merged_prose_grounded,
 };
 pub use packet::{
     PacketBudget, build_packet, build_packet_with_budget, build_packet_with_budget_and_prior,

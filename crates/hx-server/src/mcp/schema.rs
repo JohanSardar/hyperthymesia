@@ -54,7 +54,7 @@ fn tool_schema(name: &str) -> (Value, Vec<&str>) {
         ),
         "list_sources" => (json!({}), vec![]),
         _ => (
-            json!({"from":{"type":"string","format":"date-time"},"to":{"type":"string","format":"date-time"},"query":{"type":"string"},"sources":{"type":"array","items":{"type":"string"}},"level":{"type":"string","enum":["seconds","minutes","lanes"]}}),
+            json!({"from":{"type":"string","format":"date-time"},"to":{"type":"string","format":"date-time"},"query":{"type":"string"},"sources":{"type":"array","items":{"type":"string"}},"level":{"type":"string","enum":["seconds","minutes","lanes","episodes"]}}),
             if name == "search" {
                 vec!["query"]
             } else {

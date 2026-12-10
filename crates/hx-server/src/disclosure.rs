@@ -191,6 +191,47 @@ pub async fn revision_disclosable(
     let ids = crate::mcp::revision_evidence(value);
     Ok(ids.is_empty() || crate::mcp::owner_allowed_ids(store, policy, sensitive, &ids).await?)
 }
+/// Fail-closed check for MCP canonical episode reads: passes when the exact
+/// policy digest matches (`revision_disclosable`), or when the revision's
+/// complete input packet evidence list is present and every input, cited
+/// record, and source namespace is permitted under `policy` and `sensitive`.
+pub(crate) async fn revision_disclosable_for_mcp(
+    store: &hx_store::Store,
+    value: &serde_json::Value,
+    policy: &DisclosurePolicy,
+    sensitive: crate::processing::SensitiveEgress,
+) -> Result<bool> {
+    if revision_disclosable(store, value, policy, sensitive).await? {
+        return Ok(true);
+    }
+    let stored_sensitive = value["input_manifest"]["sensitive_egress"].as_str();
+    let sensitive_ok = match sensitive {
+        crate::processing::SensitiveEgress::Full => {
+            matches!(stored_sensitive, Some("full" | "redact"))
+        }
+        crate::processing::SensitiveEgress::Redact => stored_sensitive == Some("redact"),
+    };
+    if !sensitive_ok
+        || input_namespaces(value)
+            .any(|ns| ns.starts_with("source:") && !policy.source_grants.contains(ns))
+    {
+        return Ok(false);
+    }
+    let Some(packet_items) = value["input_manifest"]["packet"]["evidence"].as_array() else {
+        return Ok(false);
+    };
+    let mut ids: Vec<i64> = crate::mcp::revision_evidence(value);
+    for item in packet_items {
+        let Some(id) = item.get("id").and_then(serde_json::Value::as_i64) else {
+            return Ok(false);
+        };
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids.is_empty() || crate::mcp::owner_allowed_ids(store, policy, sensitive, &ids).await?)
+}
+
 pub(crate) fn input_namespaces(value: &serde_json::Value) -> impl Iterator<Item = &str> {
     value["input_manifest"]["input_namespaces"]
         .as_array()

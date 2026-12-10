@@ -301,11 +301,26 @@ async fn day(
             if let Some(object) = interpretation.as_object_mut() {
                 object.remove("input_manifest");
             }
-            merge_inputs.push((row.id, interpretation.clone()));
+            merge_inputs.push((
+                row.id,
+                Interval {
+                    start: row.start_at,
+                    end: row.end_at,
+                },
+                interpretation.clone(),
+            ));
             json!({"revision_id":row.id,"has_agent_run":row.has_agent_run,"model":model,"interpretation":interpretation})
         })
         .collect();
-    let merged = crate::merge_revision_values(&merge_inputs, Some(&timeline));
+    let (merged, _) = crate::merge_revisions_with_chain(
+        &store,
+        &merge_inputs,
+        w,
+        Some(&token),
+        None,
+        Some(&timeline),
+    )
+    .await?;
     let windows = store.window_states(w.start, w.end).await?;
     Ok(Json(json!({
         "window": {"start": ms(w.start), "end": ms(w.end)},

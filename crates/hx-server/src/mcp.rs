@@ -830,6 +830,9 @@ impl Broker {
         };
         let current_filter = self.secret_filter().await?;
         result = current_filter.scrub_json(&filter.scrub_json(&result));
+        let episode_namespaces = result
+            .as_object_mut()
+            .and_then(|o| o.remove("_episode_namespaces"));
         // A failed live result must never contribute evidence or provenance IDs.
         // Tool implementations return only a safe error, never partial payloads.
         let failed = result.get("error").is_some();
@@ -852,6 +855,18 @@ impl Broker {
                             namespaces.insert(format!("source:{source}"));
                         }
                     }
+                }
+                if name == "timeline"
+                    && let Some(extra) = episode_namespaces
+                {
+                    namespaces.extend(
+                        extra
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned),
+                    );
                 }
                 if name == "prior_context" {
                     for revision in result["revisions"].as_array().into_iter().flatten() {
@@ -1087,7 +1102,10 @@ impl Broker {
             "search" | "timeline" | "window_overview" => {
                 if let Some(level) = args.get("level") {
                     ensure!(
-                        matches!(level.as_str(), Some("seconds" | "minutes" | "lanes")),
+                        matches!(
+                            level.as_str(),
+                            Some("seconds" | "minutes" | "lanes" | "episodes")
+                        ),
                         "invalid level"
                     );
                 }
@@ -1151,6 +1169,66 @@ impl Broker {
                     result["coverage_note"] = json!(
                         "Coverage gaps and unknown attention mean unknown; never infer idle or away outside the attention lane."
                     );
+                    let rev_rows = self
+                        .store
+                        .canonical_revisions(range.start, range.end, &[String::new()])
+                        .await?;
+                    let mut in_range = Vec::new();
+                    for row in rev_rows {
+                        if crate::disclosure::revision_disclosable_for_mcp(
+                            &self.store,
+                            &row.interpretation,
+                            &self.policy,
+                            self.sensitive,
+                        )
+                        .await?
+                        {
+                            in_range.push((
+                                row.id,
+                                Interval {
+                                    start: row.start_at,
+                                    end: row.end_at,
+                                },
+                                row.interpretation,
+                            ));
+                        }
+                    }
+                    let (merged, episode_namespaces) = crate::merge_revisions_with_chain(
+                        &self.store,
+                        &in_range,
+                        range,
+                        None,
+                        Some((&self.policy, self.sensitive, false)),
+                        None,
+                    )
+                    .await?;
+                    let mut episodes_val = serde_json::to_value(&merged.episodes)?;
+                    let mut tasks_val = serde_json::to_value(&merged.tasks)?;
+                    result["episodes"] = episodes_val.clone();
+                    result["tasks"] = tasks_val.clone();
+                    if serde_json::to_vec(&result)?.len() > MAX_RESULT_BYTES - 1024 {
+                        // Trim episode/task lists only if needed to stay within the MCP result budget.
+                        if let Some(arr) = episodes_val.as_array_mut() {
+                            while !arr.is_empty()
+                                && serde_json::to_vec(&result)?.len() > MAX_RESULT_BYTES - 1024
+                            {
+                                arr.pop();
+                                result["episodes"] = Value::Array(arr.clone());
+                            }
+                        }
+                        if let Some(arr) = tasks_val.as_array_mut() {
+                            while !arr.is_empty()
+                                && serde_json::to_vec(&result)?.len() > MAX_RESULT_BYTES - 1024
+                            {
+                                arr.pop();
+                                result["tasks"] = Value::Array(arr.clone());
+                            }
+                        }
+                        result["truncated"] = json!(true);
+                    }
+                    if !episode_namespaces.is_empty() {
+                        result["_episode_namespaces"] = json!(episode_namespaces);
+                    }
                 }
                 Ok(result)
             }

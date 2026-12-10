@@ -4131,3 +4131,382 @@ async fn device_ocr_bounds_engine_identity_and_clamps_roundoff() {
     );
     f.close().await;
 }
+
+struct ReviewEpisodeProvider(Value);
+
+impl hx_interpret::Provider for ReviewEpisodeProvider {
+    fn name(&self) -> String {
+        "review/recorded".into()
+    }
+
+    async fn complete(&self, _: &str, _: &str) -> Result<String, hx_interpret::InterpretError> {
+        Ok(self.0.to_string())
+    }
+}
+
+type ReviewWindow = hx_schema::Interval;
+
+fn review_focus(key: &str, span: ReviewWindow, title: &str) -> Envelope {
+    let mut focus = event(key, 8);
+    focus.kind = Kind::new("focus.span");
+    focus.time = ObservationTime::point(span.start);
+    focus.time.source_end = Some(span.end);
+    focus.payload = json!({
+        "app_bundle_id":"example.editor","app_name":"Editor","window_title":title,"pid":1
+    });
+    focus
+}
+
+async fn review_continuation(
+    store: &Store,
+    gap: Duration,
+    merged_title: &str,
+) -> (ReviewWindow, ReviewWindow, i64) {
+    let prior = hx_store::window_at(event("review", 8).time.observed_at);
+    let current = hx_store::window_at(prior.end);
+    let mut claim_only_id = 0;
+    for (index, window) in [prior, current].into_iter().enumerate() {
+        let span = if index == 0 {
+            ReviewWindow {
+                start: prior.end - Duration::seconds(15),
+                end: prior.end - gap,
+            }
+        } else {
+            ReviewWindow {
+                start: current.start,
+                end: current.start + Duration::seconds(15),
+            }
+        };
+        let focus = review_focus(&format!("review-focus-{index}"), span, "Orchid project");
+        let mut reference = event(&format!("review-reference-{index}"), 8);
+        reference.time = ObservationTime::point(span.start);
+        reference.payload =
+            json!({"url":"https://example.invalid/orchid", "title":"Orchid project"});
+        let ack = ingest(store, vec![focus, reference]).await;
+        assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+        store.normalize_window(window).await.unwrap();
+        let records = store.observations(window, true).await.unwrap();
+        let id = |kind: &str| {
+            records
+                .iter()
+                .find(|r| r.envelope.kind.as_str() == kind)
+                .unwrap()
+                .id
+        };
+        let focus_id = id("focus.span");
+        let reference_id = id("web.visit");
+        if index == 0 {
+            claim_only_id = reference_id;
+        }
+        let mut episode = json!({
+            "id": "orchid",
+            "intervals": [span],
+            "title": "Reviewed the Orchid project",
+            "description": "Reviewed the Orchid project in Editor.",
+            "claims": [{
+                "actor":"owner", "action":"reviewed", "object":"the Orchid project",
+                "outcome":"unknown", "basis":"inferred", "evidence":[focus_id,reference_id]
+            }],
+            "evidence":[focus_id],
+            "confidence":0.9
+        });
+        if index == 1 {
+            episode["continues_episode_id"] = json!("orchid");
+            episode["merged_title"] = json!(merged_title);
+            episode["merged_description"] = json!(format!("{merged_title}."));
+        }
+        let provider = ReviewEpisodeProvider(json!({"episodes":[episode],"tasks":[],"summary":""}));
+        assert!(
+            hx_server::processing::interpret_window(store, window, &provider)
+                .await
+                .unwrap()
+        );
+    }
+    (prior, current, claim_only_id)
+}
+
+async fn review_timeline(store: &Store, range: ReviewWindow) -> Value {
+    let key = secret(store).await;
+    let path = format!(
+        "/v1/timeline?level=episodes&from={}&to={}",
+        range
+            .start
+            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        range
+            .end
+            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+    );
+    let (status, body) = request(store, "GET", &path, &key, vec![]).await;
+    assert_eq!(status, StatusCode::OK);
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn review_merged_prose_cannot_claim_an_unrecorded_purchase() {
+    let f = Fixture::new().await;
+    let unsupported = "Bought and paid for a car";
+    let (prior, current, _) = review_continuation(&f.store, Duration::zero(), unsupported).await;
+    let result = review_timeline(
+        &f.store,
+        ReviewWindow {
+            start: prior.start,
+            end: current.end,
+        },
+    )
+    .await;
+    assert_eq!(result["episodes"].as_array().unwrap().len(), 1);
+    let episode = &result["episodes"][0];
+    assert_eq!(episode["merged"], true);
+    assert!(
+        !episode["title"].to_string().contains(unsupported)
+            && !episode["description"].to_string().contains(unsupported),
+        "published unsupported prose: {} / {}",
+        episode["title"],
+        episode["description"]
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn review_unrecorded_subsecond_seam_splits_episode() {
+    let f = Fixture::new().await;
+    let (prior, current, _) = review_continuation(
+        &f.store,
+        Duration::milliseconds(750),
+        "Reviewed the Orchid project",
+    )
+    .await;
+    let result = review_timeline(
+        &f.store,
+        ReviewWindow {
+            start: prior.start,
+            end: current.end,
+        },
+    )
+    .await;
+    let episodes = result["episodes"].as_array().unwrap();
+    assert_eq!(
+        episodes.len(),
+        2,
+        "uncited 750 ms seam became {:?}",
+        episodes[0]["intervals"]
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn review_timeline_range_keeps_cross_boundary_episode() {
+    let f = Fixture::new().await;
+    let (prior, current, _) =
+        review_continuation(&f.store, Duration::zero(), "Reviewed the Orchid project").await;
+    let all = review_timeline(
+        &f.store,
+        ReviewWindow {
+            start: prior.start,
+            end: current.end,
+        },
+    )
+    .await;
+    assert_eq!(all["episodes"][0]["merged"], true);
+    let recent = review_timeline(&f.store, current).await;
+    assert_eq!(
+        recent["episodes"][0]["revision_ids"], all["episodes"][0]["revision_ids"],
+        "the exact same episode loses its earlier revision under a narrower query"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn review_continuation_does_not_retarget_after_prior_revision_changes() {
+    let f = Fixture::new().await;
+    let (prior, current, _) =
+        review_continuation(&f.store, Duration::zero(), "Reviewed the Orchid project").await;
+    let range = ReviewWindow {
+        start: prior.start,
+        end: current.end,
+    };
+    assert_eq!(
+        review_timeline(&f.store, range).await["episodes"][0]["merged"],
+        true
+    );
+
+    let span = ReviewWindow {
+        start: prior.end - Duration::seconds(15),
+        end: prior.end,
+    };
+    let mut corrected = review_focus("review-focus-0", span, "Lisbon itinerary");
+    corrected.revision = Revision::new("1");
+    corrected.operation = Operation::Upsert;
+    corrected.time.observed_at += Duration::seconds(1);
+    let ack = ingest(&f.store, vec![corrected]).await;
+    assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+    f.store.normalize_window(prior).await.unwrap();
+    let corrected_id = f
+        .store
+        .observations(prior, true)
+        .await
+        .unwrap()
+        .iter()
+        .find(|record| record.envelope.payload["window_title"] == "Lisbon itinerary")
+        .unwrap()
+        .id;
+    let provider = ReviewEpisodeProvider(json!({"episodes":[{
+        "id":"orchid","intervals":[span],"title":"Reviewed the Lisbon itinerary",
+        "description":"Reviewed the Lisbon itinerary in Editor.",
+        "claims":[{"actor":"owner","action":"reviewed","object":"the Lisbon itinerary",
+            "outcome":"unknown","basis":"inferred","evidence":[corrected_id]}],
+        "evidence":[corrected_id],"confidence":0.9
+    }],"tasks":[],"summary":""}));
+    assert!(
+        hx_server::processing::interpret_window(&f.store, prior, &provider)
+            .await
+            .unwrap()
+    );
+
+    let result = review_timeline(&f.store, range).await;
+    let episodes = result["episodes"].as_array().unwrap();
+    let titles: Vec<_> = episodes.iter().map(|episode| &episode["title"]).collect();
+    assert_eq!(
+        episodes.len(),
+        2,
+        "continuation was retargeted to an unrelated replacement: {titles:?}"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn review_timeline_keeps_claim_only_citation_provenance() {
+    let f = Fixture::new().await;
+    let (prior, current, evidence) =
+        review_continuation(&f.store, Duration::zero(), "Reviewed the Orchid project").await;
+    let result = review_timeline(
+        &f.store,
+        ReviewWindow {
+            start: prior.start,
+            end: current.end,
+        },
+    )
+    .await;
+    let episode = &result["episodes"][0];
+    assert_eq!(episode["merged"], true);
+    assert!(
+        episode["claims"][0]["evidence"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(evidence))
+    );
+    let revision = result["revisions"][0]["revision_id"].clone();
+    assert!(
+        episode["citations"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"id":evidence,"revision_id":revision})),
+        "claim cites evidence {evidence} from revision {revision}, but the episode exposes only {}",
+        episode["citations"]
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn review_mcp_timeline_returns_canonical_episode_and_citations() {
+    use hx_server::mcp::{Broker, HttpState};
+    use hx_server::processing::SensitiveEgress;
+
+    let f = Fixture::new().await;
+    let (prior, current, _) =
+        review_continuation(&f.store, Duration::zero(), "Reviewed the Orchid project").await;
+    let range = ReviewWindow {
+        start: prior.start,
+        end: current.end,
+    };
+    assert_eq!(
+        review_timeline(&f.store, range).await["episodes"][0]["merged"],
+        true
+    );
+    let response = hx_server::mcp::router(HttpState {
+        broker: Broker::new(
+            f.store.clone(),
+            DisclosurePolicy::default(),
+            SensitiveEgress::Full,
+            current,
+        ),
+        secret: "review-token".into(),
+    })
+    .oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("authorization", "Bearer review-token")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":"timeline","arguments":{"from":range.start,"to":range.end}}
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let rpc: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rpc["result"]["isError"], false, "{rpc}");
+    let result: Value =
+        serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        result["episodes"][0]["merged"],
+        true,
+        "MCP result keys: {:?}",
+        result.as_object().unwrap().keys()
+    );
+    assert_eq!(
+        result["episodes"][0]["revision_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(result["episodes"][0]["citations"].as_array().unwrap().len() >= 2);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn review_idle_automatic_screen_text_does_not_start_interpretation() {
+    use std::sync::atomic::Ordering;
+
+    let f = Fixture::new().await;
+    let w = hx_store::window_at(Utc::now() - Duration::hours(2));
+    let runner = hx_server::processing::Runner {
+        store: f.store.clone(),
+        provider: CountingProvider(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let mut idle = event("review-idle", 8);
+    idle.device = Some(hx_schema::DeviceId::new("review-mac"));
+    idle.kind = Kind::new("presence.span");
+    idle.time = ObservationTime::point(w.start);
+    idle.time.source_end = Some(w.end);
+    idle.payload = json!({"state":"idle","idle_threshold_s":300});
+    let mut snapshot = event("review-ax", 8);
+    snapshot.device = idle.device.clone();
+    snapshot.kind = Kind::new("text.snapshot");
+    snapshot.time = ObservationTime::point(w.start + Duration::minutes(12));
+    snapshot.payload = json!({
+        "surface":"example.mail","source":"accessibility",
+        "text":"An incoming mail notification",
+        "text_sha256":"a".repeat(64),"completeness":"partial"
+    });
+    let ack = ingest(&f.store, vec![idle, snapshot]).await;
+    assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+    compile_for_test(&runner, w).await;
+    settle_for_test(&f.store).await;
+    while hx_jobs::run_one(&f.store, &runner).await.unwrap() {}
+    assert_eq!(f.store.ready_interpretation_count().await.unwrap(), 0);
+    assert_eq!(
+        runner.provider.0.load(Ordering::SeqCst),
+        0,
+        "AX captured a notification while the user was idle"
+    );
+    f.close().await;
+}

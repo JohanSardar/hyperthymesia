@@ -108,10 +108,18 @@ fn is_idle_input_bucket(e: &hx_schema::Envelope) -> bool {
         && e.payload["mouse_px"].as_u64().unwrap_or(0) == 0
 }
 
-/// A leftover foreground `focus.span` on a device that was locked, asleep, idle,
-/// or away for the span's entire presence in `w` is not user activity.
-fn focus_fully_idle_or_away(timeline: &Timeline, o: &hx_compile::Observation, w: Interval) -> bool {
-    if o.envelope.kind.as_str() != "focus.span" {
+/// Passive device capture (`focus.span`, `text.snapshot`, `media.still`, `media.chunk`,
+/// `ocr.text`, `audio.state`) on a device that was locked, asleep, idle, or away for the
+/// record's entire presence in `w` is not user activity and must not start an LLM run.
+fn passive_capture_while_idle_or_away(
+    timeline: &Timeline,
+    o: &hx_compile::Observation,
+    w: Interval,
+) -> bool {
+    if !matches!(
+        o.envelope.kind.as_str(),
+        "focus.span" | "text.snapshot" | "media.still" | "media.chunk" | "ocr.text" | "audio.state"
+    ) {
         return false;
     }
     let Some(device) = &o.envelope.device else {
@@ -189,7 +197,7 @@ pub(crate) async fn admit_visible_window(store: &Store, w: Interval) -> Result<b
                 "collector.health" | "clock.calibration" | "presence.span"
             )
             && !is_idle_input_bucket(&o.envelope)
-            && !focus_fully_idle_or_away(&timeline, &o, w)
+            && !passive_capture_while_idle_or_away(&timeline, &o, w)
             && !broker.project(o.id, &o.envelope).await?.is_empty()
         {
             return Ok(true);
@@ -265,7 +273,12 @@ async fn interpret_window_key<P: Provider>(
         if !failures.is_empty() {
             return Err(Failure::EvidenceChecks.into());
         }
-        if !packet.prior_episodes.is_empty() {
+        if !packet.prior_episodes.is_empty()
+            || interpretation
+                .episodes
+                .iter()
+                .any(|e| e.continues_episode_id.is_some())
+        {
             let broker = crate::mcp::Broker::new(
                 store.clone(),
                 crate::disclosure::current(store).await?,
