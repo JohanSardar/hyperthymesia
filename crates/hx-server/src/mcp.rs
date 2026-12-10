@@ -1223,21 +1223,22 @@ impl Broker {
                         });
                     }
                     if serde_json::to_vec(&result)?.len() > MAX_RESULT_BYTES - 1024 {
-                        // Trim episode/task lists only if needed to stay within the MCP result budget.
-                        if let Some(arr) = episodes_val.as_array_mut() {
-                            while !arr.is_empty()
-                                && serde_json::to_vec(&result)?.len() > MAX_RESULT_BYTES - 1024
-                            {
-                                arr.pop();
-                                result["episodes"] = Value::Array(arr.clone());
-                            }
-                        }
+                        // Still too large: drop whole tasks first, then whole episodes
+                        // from the end, so every episode that is returned keeps its citations.
                         if let Some(arr) = tasks_val.as_array_mut() {
                             while !arr.is_empty()
                                 && serde_json::to_vec(&result)?.len() > MAX_RESULT_BYTES - 1024
                             {
                                 arr.pop();
                                 result["tasks"] = Value::Array(arr.clone());
+                            }
+                        }
+                        if let Some(arr) = episodes_val.as_array_mut() {
+                            while !arr.is_empty()
+                                && serde_json::to_vec(&result)?.len() > MAX_RESULT_BYTES - 1024
+                            {
+                                arr.pop();
+                                result["episodes"] = Value::Array(arr.clone());
                             }
                         }
                         result["truncated"] = json!(true);

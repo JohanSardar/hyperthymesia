@@ -203,6 +203,9 @@ pub fn boundary_has_gap(
                 .iter()
                 .filter(|l| l.id.kind == "focus")
                 .flat_map(|l| &l.intervals)
+                // An unclosed record's span is stretched to the next record: that
+                // stretch is inferred, not recorded, so it cannot verify the gap.
+                .filter(|s| !s.uncertain_edges)
                 .filter_map(|s| s.interval.intersect(&bridge))
                 .collect()
         } else {
@@ -223,6 +226,36 @@ pub fn boundary_has_gap(
     false
 }
 
+/// Find the offered prior episode a continuation points at. Before it is bound,
+/// `target` is the id the model was shown; once bound it is the episode's own id
+/// inside `revision`.
+pub fn resolve_prior<'a>(
+    prior_episodes: &'a [PriorEpisode],
+    target: &str,
+    revision: Option<i64>,
+) -> Option<&'a PriorEpisode> {
+    match revision {
+        Some(revision) => prior_episodes
+            .iter()
+            .find(|p| p.revision_id == revision && p.source_episode_id == target)
+            .or_else(|| {
+                prior_episodes
+                    .iter()
+                    .find(|p| p.revision_id == revision && p.id == target)
+            }),
+        None => prior_episodes.iter().find(|p| p.id == target),
+    }
+}
+
+/// Store a continuation against the exact prior revision and that revision's own
+/// episode id, so a later merged view can never point it at another episode.
+pub fn bind_continuation(episode: &mut Episode, prior: &PriorEpisode) {
+    episode.continues_revision_id = Some(prior.revision_id);
+    if !prior.source_episode_id.is_empty() {
+        episode.continues_episode_id = Some(prior.source_episode_id.clone());
+    }
+}
+
 /// Enforce boundary gap rules on a newly produced interpretation using the real
 /// compiled boundary timeline spanning the seam between the previous and current windows.
 pub fn enforce_boundary_continuity(
@@ -230,18 +263,20 @@ pub fn enforce_boundary_continuity(
     prior_episodes: &[PriorEpisode],
     boundary_timeline: &Timeline,
 ) -> Vec<CheckFailure> {
-    let by_id: BTreeMap<&str, &PriorEpisode> =
-        prior_episodes.iter().map(|p| (p.id.as_str(), p)).collect();
     let mut failures = Vec::new();
     for episode in &mut interpretation.episodes {
         let Some(target) = episode.continues_episode_id.clone() else {
             continue;
         };
         let cur_start = episode.intervals.iter().map(|i| i.start).min();
-        let valid = by_id.get(target.as_str()).is_some_and(|prior| {
-            cur_start.is_some_and(|start| !boundary_has_gap(boundary_timeline, prior.end, start))
-        });
-        if !valid {
+        let prior =
+            resolve_prior(prior_episodes, &target, episode.continues_revision_id).filter(|prior| {
+                cur_start
+                    .is_some_and(|start| !boundary_has_gap(boundary_timeline, prior.end, start))
+            });
+        if let Some(prior) = prior {
+            bind_continuation(episode, prior);
+        } else {
             episode.continues_episode_id = None;
             episode.continues_revision_id = None;
             episode.merged_title = None;
@@ -252,8 +287,6 @@ pub fn enforce_boundary_continuity(
             };
             interpretation.check_failures.push(failure.clone());
             failures.push(failure);
-        } else if let Some(prior) = by_id.get(target.as_str()) {
-            episode.continues_revision_id = Some(prior.revision_id);
         }
     }
     failures
@@ -286,30 +319,32 @@ pub fn merge_revisions(revisions: &[RevisionSlice], timeline: Option<&Timeline>)
             let Some((ep_start, ep_end)) = episode_bounds(ep) else {
                 continue;
             };
-            let target_idx =
-                ep.continues_episode_id
-                    .as_deref()
-                    .filter(|_| adjacent && !ep.claims.is_empty() && !ep.evidence.is_empty())
-                    .filter(|_| {
-                        ep.continues_revision_id
-                            .is_none_or(|req| prev_rev_id == Some(req))
-                    })
-                    .and_then(|target| prev_lookup.get(target).copied())
-                    .filter(|idx| !continued_this_window.contains(idx))
-                    .filter(|idx| {
-                        let prior = &episodes[*idx];
-                        if ep.continues_revision_id.is_some_and(|req| {
-                            prior.sources.last().map(|s| s.revision_id) != Some(req)
-                        }) {
-                            return false;
-                        }
-                        if ep_start < prior.end
-                            || (ep_start - prior.end).num_seconds() > MAX_CONTINUATION_GAP_S
-                        {
-                            return false;
-                        }
-                        timeline.is_none_or(|tl| !boundary_has_gap(tl, prior.end, ep_start))
-                    });
+            // A continuation names one episode of the immediately preceding revision
+            // by that revision's own ids; nothing else can be its target.
+            let target_idx = ep
+                .continues_episode_id
+                .as_deref()
+                .filter(|_| adjacent && !ep.claims.is_empty() && !ep.evidence.is_empty())
+                .filter(|_| {
+                    ep.continues_revision_id.is_some() && ep.continues_revision_id == prev_rev_id
+                })
+                .and_then(|target| prev_lookup.get(target).copied())
+                .filter(|idx| !continued_this_window.contains(idx))
+                .filter(|idx| {
+                    let prior = &episodes[*idx];
+                    if ep
+                        .continues_revision_id
+                        .is_some_and(|req| prior.sources.last().map(|s| s.revision_id) != Some(req))
+                    {
+                        return false;
+                    }
+                    if ep_start < prior.end
+                        || (ep_start - prior.end).num_seconds() > MAX_CONTINUATION_GAP_S
+                    {
+                        return false;
+                    }
+                    timeline.is_none_or(|tl| !boundary_has_gap(tl, prior.end, ep_start))
+                });
 
             let ep_all_evidence = collect_episode_evidence(ep);
             if let Some(idx) = target_idx {
@@ -385,8 +420,7 @@ pub fn merge_revisions(revisions: &[RevisionSlice], timeline: Option<&Timeline>)
                 });
                 target.merged = target.sources.len() > 1;
                 let canonical = target.id.clone();
-                ep_id_map.insert((rev_id, ep.id.clone()), canonical.clone());
-                next_lookup.insert(canonical, idx);
+                ep_id_map.insert((rev_id, ep.id.clone()), canonical);
                 next_lookup.insert(ep.id.clone(), idx);
             } else {
                 let canonical = if used_ids.insert(ep.id.clone()) {
@@ -432,8 +466,7 @@ pub fn merge_revisions(revisions: &[RevisionSlice], timeline: Option<&Timeline>)
                     }],
                     merged: false,
                 });
-                ep_id_map.insert((rev_id, ep.id.clone()), canonical.clone());
-                next_lookup.insert(canonical, idx);
+                ep_id_map.insert((rev_id, ep.id.clone()), canonical);
                 next_lookup.insert(ep.id.clone(), idx);
             }
         }
@@ -617,9 +650,15 @@ pub fn continuable_prior_episodes(
                 .map(|c| format!("{} {} {} ({})", c.actor, c.action, c.object, c.outcome))
                 .collect();
             let revision_id = ep.sources.last().map(|s| s.revision_id).unwrap_or_default();
+            let source_episode_id = ep
+                .sources
+                .last()
+                .map(|s| s.episode_id.clone())
+                .unwrap_or_default();
             PriorEpisode {
                 id: ep.id,
                 revision_id,
+                source_episode_id,
                 intervals: ep.intervals,
                 start: ep.start,
                 end: ep.end,
@@ -702,7 +741,6 @@ fn is_prose_stopword(word: &str) -> bool {
             | "and"
             | "for"
             | "with"
-            | "without"
             | "from"
             | "into"
             | "onto"
@@ -733,8 +771,6 @@ fn is_prose_stopword(word: &str) -> bool {
             | "been"
             | "being"
             | "are"
-            | "not"
-            | "but"
             | "its"
             | "their"
             | "his"
@@ -789,11 +825,59 @@ fn prose_tokens(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Words that deny, exclude or contrast. They are never filler: one of them can
+/// turn a verified statement into its opposite while every other word stays grounded.
+fn polarity_words(text: &str) -> BTreeSet<String> {
+    text.to_lowercase()
+        .replace("n't", " not ")
+        .replace("n\u{2019}t", " not ")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| {
+            matches!(
+                *w,
+                "no" | "not"
+                    | "never"
+                    | "none"
+                    | "nor"
+                    | "neither"
+                    | "nothing"
+                    | "nobody"
+                    | "nowhere"
+                    | "without"
+                    | "cannot"
+                    | "non"
+                    | "un"
+                    | "hardly"
+                    | "barely"
+                    | "scarcely"
+                    | "but"
+                    | "except"
+                    | "instead"
+                    | "unless"
+                    | "despite"
+                    | "although"
+                    | "though"
+                    | "however"
+                    | "yet"
+            )
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Verify that `prose` introduces no ungrounded factual content beyond the
 /// verified claims, episode titles/descriptions, and cited evidence in `corpus`.
 pub fn merged_prose_grounded(prose: &str, corpus: &[&str], has_completed_claim: bool) -> bool {
     let trimmed = prose.trim();
     if trimmed.is_empty() {
+        return false;
+    }
+    // A denial or exception is allowed only where the verified text itself has it.
+    let verified_polarity: BTreeSet<String> = corpus
+        .iter()
+        .flat_map(|text| polarity_words(text))
+        .collect();
+    if !polarity_words(trimmed).is_subset(&verified_polarity) {
         return false;
     }
     let mut verified_words: BTreeSet<String> = BTreeSet::new();

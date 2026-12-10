@@ -34,6 +34,10 @@ pub struct EvidenceItem {
 pub struct PriorEpisode {
     pub id: String,
     pub revision_id: i64,
+    /// The episode's own id inside `revision_id`. A continuation is stored against
+    /// this exact pair, because `id` is only unique within one merged view.
+    #[serde(default)]
+    pub source_episode_id: String,
     pub intervals: Vec<Interval>,
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,

@@ -195,6 +195,8 @@ pub async fn revision_disclosable(
 /// policy digest matches (`revision_disclosable`), or when the revision's
 /// complete input packet evidence list is present and every input, cited
 /// record, and source namespace is permitted under `policy` and `sensitive`.
+/// Prose can also carry what earlier revisions fed into the run, so every
+/// recorded prior revision must pass the same check, all the way back.
 pub(crate) async fn revision_disclosable_for_mcp(
     store: &hx_store::Store,
     value: &serde_json::Value,
@@ -204,6 +206,43 @@ pub(crate) async fn revision_disclosable_for_mcp(
     if revision_disclosable(store, value, policy, sensitive).await? {
         return Ok(true);
     }
+    const MAX_PRIOR_REVISIONS: usize = 64;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pending = vec![value.clone()];
+    while let Some(current) = pending.pop() {
+        if !revision_inputs_allowed(store, &current, policy, sensitive).await? {
+            return Ok(false);
+        }
+        for id in current["input_manifest"]["prior_revision_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let Some(id) = id.as_i64() else {
+                return Ok(false);
+            };
+            if !seen.insert(id) {
+                continue;
+            }
+            // An unreadable or endless dependency trail cannot be verified.
+            if seen.len() > MAX_PRIOR_REVISIONS {
+                return Ok(false);
+            }
+            let Some(prior) = store.revision_interpretation(id).await? else {
+                return Ok(false);
+            };
+            pending.push(prior);
+        }
+    }
+    Ok(true)
+}
+
+async fn revision_inputs_allowed(
+    store: &hx_store::Store,
+    value: &serde_json::Value,
+    policy: &DisclosurePolicy,
+    sensitive: crate::processing::SensitiveEgress,
+) -> Result<bool> {
     let stored_sensitive = value["input_manifest"]["sensitive_egress"].as_str();
     let sensitive_ok = match sensitive {
         crate::processing::SensitiveEgress::Full => {

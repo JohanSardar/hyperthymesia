@@ -425,11 +425,9 @@ fn continues_any_of(interpretation: &Value, prev_rev_id: i64, prev_interp: &Valu
             let Some(target) = ep.get("continues_episode_id").and_then(Value::as_str) else {
                 return false;
             };
-            let rev_ok = ep
-                .get("continues_revision_id")
-                .and_then(Value::as_i64)
-                .is_none_or(|r| r == prev_rev_id);
-            rev_ok && (prev_ids.contains(target) || has_continuation(prev_interp))
+            // Bound continuations name the previous revision and its own episode id.
+            ep.get("continues_revision_id").and_then(Value::as_i64) == Some(prev_rev_id)
+                && prev_ids.contains(target)
         })
 }
 

@@ -118,11 +118,7 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
                 ) == i.end - i.start
         })
     };
-    let prior_episodes: BTreeMap<&str, &PriorEpisode> = packet
-        .prior_episodes
-        .iter()
-        .map(|p| (p.id.as_str(), p))
-        .collect();
+    let prior_episodes: &[PriorEpisode] = &packet.prior_episodes;
     let mut continued_priors = BTreeSet::new();
     let original_episode_count = value.episodes.len();
     let mut changed_episodes = BTreeSet::new();
@@ -241,14 +237,18 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
         }
         if let Some(target_id) = episode.continues_episode_id.clone() {
             let cur_start = episode.intervals.iter().map(|i| i.start).min();
-            let prior = prior_episodes.get(target_id.as_str()).copied();
+            let prior = crate::merge::resolve_prior(
+                prior_episodes,
+                &target_id,
+                episode.continues_revision_id,
+            );
             let valid_continuation = prior.is_some_and(|p| {
                 !episode.claims.is_empty()
                     && cur_start.is_some_and(|start| {
                         start >= p.end
                             && (start - p.end).num_seconds() <= crate::MAX_CONTINUATION_GAP_S
                     })
-                    && continued_priors.insert(target_id.clone())
+                    && continued_priors.insert(p.id.clone())
             });
             if !valid_continuation {
                 episode.continues_episode_id = None;
@@ -260,7 +260,7 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
                     "cleared invalid or ungrounded episode continuation",
                 );
             } else if let Some(p) = prior {
-                episode.continues_revision_id = Some(p.revision_id);
+                crate::merge::bind_continuation(episode, p);
                 let mut corpus: Vec<String> = vec![
                     p.title.clone(),
                     p.description.clone(),

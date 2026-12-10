@@ -144,6 +144,13 @@ impl Store {
         "SELECT envelope->'time'->>'utc_offset_min' FROM events WHERE envelope->'time'->>'utc_offset_min' IS NOT NULL ORDER BY id DESC LIMIT 1",
     ).fetch_optional(&self.pool).await
     }
+    /// One stored revision's interpretation, canonical or not.
+    pub async fn revision_interpretation(&self, revision: i64) -> Result<Option<Value>> {
+        sqlx::query_scalar("SELECT interpretation FROM revisions WHERE id=$1")
+            .bind(revision)
+            .fetch_optional(&self.pool)
+            .await
+    }
     pub async fn revision_run(&self, revision: i64) -> Result<Option<RevisionRun>> {
         sqlx::query_as("SELECT agent_run,input_namespaces,interpretation FROM revisions WHERE id=$1 AND agent_run IS NOT NULL").bind(revision).fetch_optional(&self.pool).await
     }

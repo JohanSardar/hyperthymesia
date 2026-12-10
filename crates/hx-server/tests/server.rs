@@ -4242,6 +4242,23 @@ async fn review_timeline(store: &Store, range: ReviewWindow) -> Value {
 }
 
 #[tokio::test]
+async fn review_merged_prose_cannot_reverse_a_verified_claim() {
+    let f = Fixture::new().await;
+    let unsupported = "The Orchid project was not reviewed";
+    let (_, current, _) = review_continuation(&f.store, Duration::zero(), unsupported).await;
+    let result = review_timeline(&f.store, current).await;
+    let episode = &result["episodes"][0];
+    assert_eq!(episode["merged"], true);
+    assert!(
+        episode["title"] != unsupported && episode["description"] != format!("{unsupported}."),
+        "published a denial of both verified review claims: {} / {}",
+        episode["title"],
+        episode["description"]
+    );
+    f.close().await;
+}
+
+#[tokio::test]
 async fn review_merged_prose_cannot_claim_an_unrecorded_purchase() {
     let f = Fixture::new().await;
     let unsupported = "Bought and paid for a car";
@@ -4263,6 +4280,41 @@ async fn review_merged_prose_cannot_claim_an_unrecorded_purchase() {
         "published unsupported prose: {} / {}",
         episode["title"],
         episode["description"]
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn review_unclosed_focus_does_not_verify_a_seam_gap() {
+    let f = Fixture::new().await;
+    let prior = hx_store::window_at(event("review", 8).time.observed_at);
+    let gap = Duration::seconds(2);
+    let mut open_focus = review_focus(
+        "review-seam-open-focus",
+        ReviewWindow {
+            start: prior.end - gap,
+            end: prior.end,
+        },
+        "An unclosed brief distraction",
+    );
+    open_focus.time.source_end = None;
+    let ack = ingest(&f.store, vec![open_focus]).await;
+    assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+
+    let (_, current, _) = review_continuation(&f.store, gap, "Reviewed the Orchid project").await;
+    let result = review_timeline(
+        &f.store,
+        ReviewWindow {
+            start: prior.start,
+            end: current.end,
+        },
+    )
+    .await;
+    let episodes = result["episodes"].as_array().unwrap();
+    assert_eq!(
+        episodes.len(),
+        2,
+        "an open capture was treated as recorded duration across a seam"
     );
     f.close().await;
 }
@@ -4295,6 +4347,68 @@ async fn review_unrecorded_subsecond_seam_splits_episode() {
 }
 
 #[tokio::test]
+async fn review_dashboard_day_preserves_a_continuation_across_midnight() {
+    let f = Fixture::new().await;
+    let midnight = Utc.with_ymd_and_hms(2026, 1, 2, 0, 0, 0).unwrap();
+    let earlier = ReviewWindow {
+        start: midnight - Duration::seconds(15),
+        end: midnight,
+    };
+    let later = ReviewWindow {
+        start: midnight,
+        end: midnight + Duration::seconds(15),
+    };
+    let mut earlier_evidence = 0;
+    for (index, span) in [earlier, later].into_iter().enumerate() {
+        let window = hx_store::window_at(span.start);
+        let ack = ingest(
+            &f.store,
+            vec![review_focus(
+                &format!("review-midnight-{index}"),
+                span,
+                "Orchid",
+            )],
+        )
+        .await;
+        assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+        f.store.normalize_window(window).await.unwrap();
+        let focus_id = f.store.observations(window, true).await.unwrap()[0].id;
+        let mut episode = json!({
+            "id":"orchid","intervals":[span],"title":"Reviewed Orchid",
+            "description":"Reviewed Orchid in Editor.",
+            "claims":[{"actor":"owner","action":"reviewed","object":"Orchid",
+                "outcome":"unknown","basis":"inferred","evidence":[focus_id]}],
+            "evidence":[focus_id],"confidence":0.9
+        });
+        if index == 0 {
+            earlier_evidence = focus_id;
+        } else {
+            episode["continues_episode_id"] = json!("orchid");
+        }
+        let provider = ReviewEpisodeProvider(json!({"episodes":[episode],"tasks":[],"summary":""}));
+        assert!(
+            hx_server::processing::interpret_window(&f.store, window, &provider)
+                .await
+                .unwrap()
+        );
+    }
+    let timeline = review_timeline(&f.store, hx_store::window_at(midnight)).await;
+    assert_eq!(timeline["episodes"][0]["merged"], true, "{timeline}");
+    let key = secret(&f.store).await;
+    let (status, body) = request(&f.store, "GET", "/day/2026-01-02", &key, vec![]).await;
+    assert_eq!(status, StatusCode::OK);
+    let html = String::from_utf8(body).unwrap();
+    let episodes = html.split_once(r#"<section id="episodes">"#).unwrap().1;
+    let episodes = episodes.split_once("</section>").unwrap().0;
+    assert!(
+        episodes.contains("23:59–00:00")
+            && episodes.contains(&format!("/evidence/{earlier_evidence}")),
+        "dashboard dropped the earlier span and citation: {episodes}"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
 async fn review_timeline_range_keeps_cross_boundary_episode() {
     let f = Fixture::new().await;
     let (prior, current, _) =
@@ -4312,6 +4426,90 @@ async fn review_timeline_range_keeps_cross_boundary_episode() {
     assert_eq!(
         recent["episodes"][0]["revision_ids"], all["episodes"][0]["revision_ids"],
         "the exact same episode loses its earlier revision under a narrower query"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn review_continuation_targets_the_exact_episode_within_its_revision() {
+    let f = Fixture::new().await;
+    let first = hx_store::window_at(event("review", 8).time.observed_at);
+    let middle = hx_store::window_at(first.end);
+    let last = hx_store::window_at(middle.end);
+    for (window, specs) in [
+        (first, vec![("orchid", "Orchid", None)]),
+        (
+            middle,
+            vec![
+                ("editor", "Orchid", Some("orchid")),
+                ("orchid", "Lisbon", None),
+            ],
+        ),
+        (last, vec![("editor", "Orchid", Some("orchid"))]),
+    ] {
+        let span = if window == first {
+            ReviewWindow {
+                start: first.end - Duration::seconds(15),
+                end: first.end,
+            }
+        } else if window == last {
+            ReviewWindow {
+                start: last.start,
+                end: last.start + Duration::seconds(15),
+            }
+        } else {
+            window
+        };
+        let key = format!("review-focus-{}", window.start);
+        let ack = ingest(
+            &f.store,
+            vec![review_focus(&key, span, "Orchid and Lisbon")],
+        )
+        .await;
+        assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+        f.store.normalize_window(window).await.unwrap();
+        let evidence = f.store.observations(window, true).await.unwrap()[0].id;
+        let episodes: Vec<_> = specs
+            .into_iter()
+            .map(|(id, project, target)| {
+                let mut episode = json!({
+                    "id":id,"intervals":[span],"title":format!("Reviewed {project}"),
+                    "description":format!("Reviewed {project} in Editor."),
+                    "claims":[{"actor":"owner","action":"reviewed","object":project,
+                        "outcome":"unknown","basis":"inferred","evidence":[evidence]}],
+                    "evidence":[evidence],"confidence":0.9
+                });
+                if let Some(target) = target {
+                    episode["continues_episode_id"] = json!(target);
+                }
+                episode
+            })
+            .collect();
+        let provider = ReviewEpisodeProvider(json!({"episodes":episodes,"tasks":[],"summary":""}));
+        assert!(
+            hx_server::processing::interpret_window(&f.store, window, &provider)
+                .await
+                .unwrap()
+        );
+    }
+    let result = review_timeline(
+        &f.store,
+        ReviewWindow {
+            start: first.start,
+            end: last.end,
+        },
+    )
+    .await;
+    let episode = result["episodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|episode| episode["start"] == json!(first.end - Duration::seconds(15)))
+        .unwrap();
+    assert_eq!(
+        episode["revision_ids"].as_array().unwrap().len(),
+        3,
+        "Orchid's third window was assigned to the colliding local id"
     );
     f.close().await;
 }
@@ -4408,6 +4606,93 @@ async fn review_timeline_keeps_claim_only_citation_provenance() {
 }
 
 #[tokio::test]
+async fn review_mcp_timeline_withholds_prose_from_newly_restricted_prior_context() {
+    use hx_server::mcp::Broker;
+    use hx_server::processing::SensitiveEgress;
+
+    let f = Fixture::new().await;
+    let prior = hx_store::window_at(event("review", 8).time.observed_at);
+    let current = hx_store::window_at(prior.start + Duration::hours(1));
+    let confidential = "Confidential Orchid acquisition";
+    let mut private = event("review-private", 8);
+    private.payload = json!({"url":"https://example.invalid/private","title":confidential});
+    let private_span = ReviewWindow {
+        start: prior.start,
+        end: prior.start + Duration::seconds(20),
+    };
+    let public_span = ReviewWindow {
+        start: current.start,
+        end: current.start + Duration::seconds(20),
+    };
+    for (window, span, title, reference) in [
+        (prior, private_span, confidential, Some(private)),
+        (current, public_span, "Public Orchid project", None),
+    ] {
+        let mut observations = vec![review_focus(
+            &format!("review-policy-{}", window.start),
+            span,
+            title,
+        )];
+        observations.extend(reference);
+        let ack = ingest(&f.store, observations).await;
+        assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+        f.store.normalize_window(window).await.unwrap();
+        let records = f.store.observations(window, true).await.unwrap();
+        let focus_id = records
+            .iter()
+            .find(|o| o.envelope.kind.as_str() == "focus.span")
+            .unwrap()
+            .id;
+        let ids: Vec<_> = records.iter().map(|record| record.id).collect();
+        let provider = ReviewEpisodeProvider(json!({
+            "episodes":[{
+                "id":"orchid","intervals":[span],"title":format!("Reviewed {title}"),
+                "description":if window == prior { confidential } else { "Checked next steps." },
+                "claims":[{"actor":"owner","action":"reviewed","object":title,
+                    "outcome":"unknown","basis":"inferred","evidence":ids}],
+                "evidence":[focus_id],"confidence":0.9
+            }],
+            "tasks":[{
+                "id":"orchid-task","intervals":[span],"title":confidential,
+                "description":confidential,"episode_ids":["orchid"],"confidence":0.9,"open":true
+            }],
+            "summary":""
+        }));
+        assert!(
+            hx_server::processing::interpret_window(&f.store, window, &provider)
+                .await
+                .unwrap()
+        );
+    }
+    let rows = f
+        .store
+        .canonical_revisions(prior.start, current.end, &[String::new()])
+        .await
+        .unwrap();
+    assert_eq!(
+        rows[1].interpretation["input_manifest"]["prior_revision_ids"],
+        json!([rows[0].id])
+    );
+    let policy = DisclosurePolicy::from_json(
+        r#"{"rules":[{"connector_prefix":"test:","kind":"web.visit","class":"restricted"}]}"#,
+    )
+    .unwrap();
+    let result = Broker::new(f.store.clone(), policy, SensitiveEgress::Full, current)
+        .call(
+            "timeline",
+            json!({"level":"episodes","from":current.start,"to":current.end}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !result.to_string().contains(confidential),
+        "MCP returned a task based on prior input that the updated policy restricts: {}",
+        result["tasks"]
+    );
+    f.close().await;
+}
+
+#[tokio::test]
 async fn review_mcp_timeline_returns_canonical_episode_and_citations() {
     use hx_server::mcp::{Broker, HttpState};
     use hx_server::processing::SensitiveEgress;
@@ -4469,6 +4754,85 @@ async fn review_mcp_timeline_returns_canonical_episode_and_citations() {
         2
     );
     assert!(result["episodes"][0]["citations"].as_array().unwrap().len() >= 2);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn review_mcp_timeline_keeps_merged_episodes_when_tasks_fill_the_budget() {
+    use hx_server::mcp::{Broker, MAX_RESULT_BYTES};
+    use hx_server::processing::SensitiveEgress;
+
+    let f = Fixture::new().await;
+    let (prior, current, _) =
+        review_continuation(&f.store, Duration::zero(), "Reviewed the Orchid project").await;
+    let mut end = current.end;
+    let notes = "Reviewed the contractor's notes, checked the recorded decisions against the plans, and documented the next steps for the handoff. ".repeat(9);
+    for batch in 0..12 {
+        let window = hx_store::window_at(end);
+        end = window.end;
+        let mut observations = Vec::new();
+        let mut spans = Vec::new();
+        for task in 0..4 {
+            let start = window.start + Duration::minutes(task * 5);
+            let span = ReviewWindow {
+                start,
+                end: start + Duration::minutes(4),
+            };
+            let name = format!("Handoff {batch}-{task}");
+            observations.push(review_focus(&name, span, &name));
+            spans.push((span, name));
+        }
+        let ack = ingest(&f.store, observations).await;
+        assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+        f.store.normalize_window(window).await.unwrap();
+        let records = f.store.observations(window, true).await.unwrap();
+        let mut episodes = Vec::new();
+        let mut tasks = Vec::new();
+        for ((span, name), record) in spans.into_iter().zip(records) {
+            episodes.push(json!({
+                "id":name,"intervals":[span],"title":name,"description":"Reviewed handoff.",
+                "claims":[{"actor":"owner","action":"reviewed","object":name,
+                    "outcome":"unknown","basis":"inferred","evidence":[record.id]}],
+                "evidence":[record.id],"confidence":0.9
+            }));
+            tasks.push(json!({
+                "id":name,"intervals":[span],"title":name,"description":notes,
+                "episode_ids":[name],"confidence":0.9,"open":false
+            }));
+        }
+        let provider =
+            ReviewEpisodeProvider(json!({"episodes":episodes,"tasks":tasks,"summary":""}));
+        assert!(
+            hx_server::processing::interpret_window(&f.store, window, &provider)
+                .await
+                .unwrap()
+        );
+    }
+    let range = ReviewWindow {
+        start: prior.start,
+        end,
+    };
+    let canonical = review_timeline(&f.store, range).await;
+    let orchid = &canonical["episodes"][0];
+    assert_eq!(orchid["merged"], true);
+    assert!(serde_json::to_vec(&canonical["episodes"]).unwrap().len() < MAX_RESULT_BYTES - 1024);
+    assert!(serde_json::to_vec(&canonical["tasks"]).unwrap().len() > MAX_RESULT_BYTES);
+    let result = Broker::new(
+        f.store.clone(),
+        DisclosurePolicy::default(),
+        SensitiveEgress::Full,
+        current,
+    )
+    .call(
+        "timeline",
+        json!({"level":"episodes","from":range.start,"to":range.end}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result["episodes"][0]["citations"], orchid["citations"],
+        "the episode list was emptied even though all episodes fit on their own"
+    );
     f.close().await;
 }
 

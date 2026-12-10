@@ -36,15 +36,20 @@ fn entries(
     day: Interval,
     zone: chrono::FixedOffset,
     timeline: &Timeline,
+    canonical: Option<&hx_interpret::MergedTimeline>,
 ) -> Vec<Entry> {
-    let inputs: Vec<(i64, serde_json::Value)> = revisions
-        .iter()
-        .filter_map(|r| {
-            let id = r["revision_id"].as_i64().unwrap_or_default();
-            Some((id, r.get("interpretation")?.clone()))
-        })
-        .collect();
-    let merged = crate::merge_revision_values(&inputs, Some(timeline));
+    // The day handler passes the canonical view, which follows a continuation
+    // into the neighbouring day. Without it, merge what this day's revisions hold.
+    let merged = canonical.cloned().unwrap_or_else(|| {
+        let inputs: Vec<(i64, serde_json::Value)> = revisions
+            .iter()
+            .filter_map(|r| {
+                let id = r["revision_id"].as_i64().unwrap_or_default();
+                Some((id, r.get("interpretation")?.clone()))
+            })
+            .collect();
+        crate::merge_revision_values(&inputs, Some(timeline))
+    });
     let mut out: Vec<Entry> = if level == "episodes" && !merged.episodes.is_empty() {
         merged
             .episodes
@@ -115,10 +120,34 @@ pub fn render_day(
     results: &[serde_json::Value],
     zone: chrono::FixedOffset,
 ) -> Html<String> {
+    render_day_with(timeline, revisions, results, zone, None)
+}
+
+fn render_day_with(
+    timeline: &Timeline,
+    revisions: &[serde_json::Value],
+    results: &[serde_json::Value],
+    zone: chrono::FixedOffset,
+    canonical: Option<&hx_interpret::MergedTimeline>,
+) -> Html<String> {
     let width = timeline.window.len().num_milliseconds().max(1) as f64;
     let local_start = timeline.window.start.with_timezone(&zone);
-    let episodes = entries(revisions, "episodes", timeline.window, zone, timeline);
-    let tasks = entries(revisions, "tasks", timeline.window, zone, timeline);
+    let episodes = entries(
+        revisions,
+        "episodes",
+        timeline.window,
+        zone,
+        timeline,
+        canonical,
+    );
+    let tasks = entries(
+        revisions,
+        "tasks",
+        timeline.window,
+        zone,
+        timeline,
+        canonical,
+    );
     shell(
         "Hyperthymesia day",
         html! {
@@ -274,11 +303,16 @@ pub async fn day(
     } else {
         vec![]
     };
-    Ok(render_day(
+    let canonical = hx_interpret::MergedTimeline {
+        episodes: serde_json::from_value(l3["episodes"].clone()).map_err(crate::bad)?,
+        tasks: serde_json::from_value(l3["tasks"].clone()).map_err(crate::bad)?,
+    };
+    Ok(render_day_with(
         &timeline,
         l3["revisions"].as_array().map(Vec::as_slice).unwrap_or(&[]),
         &results,
         zone,
+        Some(&canonical),
     ))
 }
 pub async fn evidence_page(
