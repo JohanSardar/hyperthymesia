@@ -67,11 +67,7 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
         .and_then(|json| serde_json::from_str(json).ok());
     // Per-record spans for packets that carry no `time_support_by_evidence`.
     // Used only to cut an episode's times down to what its citations cover.
-    let trim_support: Option<BTreeMap<EvidenceId, Vec<Interval>>> = packet
-        .timeline_text
-        .lines()
-        .find_map(|line| line.strip_prefix("trim_support_by_evidence="))
-        .and_then(|json| serde_json::from_str(json).ok());
+    let trim_support = (!packet.trim_support.is_empty()).then_some(&packet.trim_support);
     let in_time = |id: &EvidenceId, interval: &Interval| {
         let contains_point =
             |at| interval.contains(at) || (interval.is_empty() && interval.start == at);
@@ -206,14 +202,6 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
             // say which time that is so a repair can copy it.
             let mut kept: Vec<Interval> = Vec::new();
             for written in &episode.intervals {
-                let as_written = !episode.times_trimmed
-                    && valid_intervals(&[*written], packet.window)
-                    && supported(&[*written])
-                    && supported_by_citations(&[*written], &episode.evidence);
-                if as_written {
-                    kept.push(*written);
-                    continue;
-                }
                 let pieces: Vec<Interval> = cited_spans
                     .iter()
                     .filter_map(|span| span.intersect(written))
@@ -222,7 +210,8 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
                     cited_points
                         .iter()
                         .filter(|at| written.start <= **at && **at <= written.end)
-                        .filter(|at| !pieces.iter().any(|p| p.start <= **at && **at <= p.end))
+                        // Spans are half-open: an instant at a span's end is its own time.
+                        .filter(|at| !pieces.iter().any(|p| p.start <= **at && **at < p.end))
                         .map(|at| Interval {
                             start: *at,
                             end: *at,

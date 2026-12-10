@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use hx_compile::{EvidenceId, Timeline};
 use hx_schema::Interval;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvidenceItem {
@@ -67,6 +68,11 @@ pub struct Packet {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prior_episodes: Vec<PriorEpisode>,
     pub input_digest: String,
+    /// What time each record covers, kept beside the prompt text rather than in
+    /// it so the text budget cannot drop it. Used only to cut an episode's
+    /// times down to what its citations cover; never sent to the model.
+    #[serde(skip)]
+    pub trim_support: BTreeMap<EvidenceId, Vec<Interval>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

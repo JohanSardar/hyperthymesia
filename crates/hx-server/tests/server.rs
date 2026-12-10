@@ -2375,6 +2375,13 @@ if mode=='review-continuation-replaced':
   assert join(good['id'])['continued'] is True
   second['evidence']=[999999999]
   answer['episodes'].append(second)
+if mode=='round-two-absent-tool-target':
+ result=rpc('tools/call',{'name':'continue_episode','arguments':{'prior_episode_id':'earlier','episode_id':'missing-episode','starts_at':start,'ends_at':start,'title':'Read and revisited synthetic nebula','description':'Read the synthetic nebula page and then visited it again.'}})
+ assert json.loads(result['content'][0]['text'])['continued'] is True
+ current=next(item for item in data['evidence'] if item['at']==start)
+ good=answer['episodes'][0]
+ good.update(intervals=[{'start':start,'end':start}],evidence=[current['id']],continues_episode_id='earlier')
+ good['claims'][0].update(basis='inferred',evidence=[current['id']])
 if mode=='invalid': answer='this is not JSON'
 if mode=='empty-repair':
  counter=pathlib.Path('COUNTER')
@@ -5592,5 +5599,203 @@ async fn review_non_tool_interval_trim_publishes_supported_interior_edge() {
     );
     let timeline = review_timeline(&f.store, window).await;
     assert_eq!(timeline["episodes"][0]["intervals"], json!([expected]));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn round_two_mixed_near_miss_intervals_publish_only_cited_time() {
+    let f = Fixture::new().await;
+    let window = hx_store::window_at(event("mixed-cited", 1).time.observed_at);
+    let at = |seconds| window.start + Duration::seconds(seconds);
+    let span = |start, end| ReviewWindow {
+        start: at(start),
+        end: at(end),
+    };
+    ingest(
+        &f.store,
+        vec![
+            review_focus("mixed-cited", span(10, 30), "Orchid project"),
+            review_focus("mixed-uncited", span(40, 50), "Unrelated project"),
+        ],
+    )
+    .await;
+    f.store.normalize_window(window).await.unwrap();
+    let id = f
+        .store
+        .observations(window, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|record| record.envelope.time.observed_at == at(10))
+        .unwrap()
+        .id;
+    let provider = ReviewEpisodeProvider(json!({
+        "episodes":[{
+            "id":"orchid","intervals":[span(5, 20), span(40, 50)],
+            "title":"Reviewed Orchid project","description":"Reviewed Orchid project.",
+            "claims":[{"actor":"owner","action":"reviewed","object":"Orchid project",
+                "outcome":"unknown","basis":"inferred","evidence":[id]}],
+            "evidence":[id],"confidence":0.9
+        }],
+        "tasks":[],"summary":""
+    }));
+    let published = hx_server::processing::interpret_window(&f.store, window, &provider).await;
+    assert!(
+        matches!(published, Ok(true)),
+        "the episode still has supported time (10s to 20s), but publishing failed: {published:?}"
+    );
+    let timeline = review_timeline(&f.store, window).await;
+    assert_eq!(timeline["episodes"][0]["intervals"], json!([span(10, 20)]));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn round_two_trim_keeps_cited_point_at_support_span_end() {
+    let f = Fixture::new().await;
+    let mut visit = event("trim-at-span-end-visit", 1);
+    let window = hx_store::window_at(visit.time.observed_at);
+    let at = |seconds| window.start + Duration::seconds(seconds);
+    let span = |start, end| ReviewWindow {
+        start: at(start),
+        end: at(end),
+    };
+    visit.time = ObservationTime::point(at(20));
+    ingest(
+        &f.store,
+        vec![
+            review_focus("trim-at-span-end-focus", span(10, 20), "Orchid project"),
+            visit,
+        ],
+    )
+    .await;
+    f.store.normalize_window(window).await.unwrap();
+    let records = f.store.observations(window, true).await.unwrap();
+    let id = |kind| {
+        records
+            .iter()
+            .find(|r| r.envelope.kind.as_str() == kind)
+            .unwrap()
+            .id
+    };
+    let visit_id = id("web.visit");
+    let provider = ReviewEpisodeProvider(json!({
+        "episodes":[{
+            "id":"orchid","intervals":[span(5, 25)],
+            "title":"Reviewed Orchid project and visited synthetic nebula",
+            "description":"Reviewed Orchid project and visited synthetic nebula.",
+            "claims":[{"actor":"subject","action":"visited","object":"synthetic nebula",
+                "outcome":"unknown","basis":"observed","evidence":[visit_id]}],
+            "evidence":[id("focus.span"),visit_id],"confidence":0.9
+        }],
+        "tasks":[],"summary":""
+    }));
+    assert!(
+        hx_server::processing::interpret_window(&f.store, window, &provider)
+            .await
+            .unwrap()
+    );
+    let timeline = review_timeline(&f.store, window).await;
+    assert_eq!(
+        timeline["episodes"][0]["intervals"],
+        json!([span(10, 20), span(20, 20)]),
+        "the independent point is in the written interval and outside the half-open focus span; claims: {}",
+        timeline["episodes"][0]["claims"]
+    );
+    assert_eq!(timeline["episodes"][0]["claims"][0]["basis"], "observed");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn round_two_trim_preserves_cited_span_in_a_dense_window() {
+    let f = Fixture::new().await;
+    let window = hx_store::window_at(event("dense-trim-focus", 1).time.observed_at);
+    let at = |seconds| window.start + Duration::seconds(seconds);
+    let span = |start, end| ReviewWindow {
+        start: at(start),
+        end: at(end),
+    };
+    let mut events = vec![review_focus(
+        "dense-trim-focus",
+        span(10, 30),
+        "Orchid project",
+    )];
+    events.extend((0..1200).map(|n| {
+        let mut visit = event(&format!("dense-trim-point-{n}"), 1);
+        visit.time = ObservationTime::point(at(100 + n));
+        visit
+    }));
+    let ack = ingest(&f.store, events).await;
+    assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+    f.store.normalize_window(window).await.unwrap();
+    let prepared = hx_server::processing::prepare_input(&f.store, window, "review/recorded")
+        .await
+        .unwrap();
+    let id = prepared
+        .packet
+        .evidence
+        .iter()
+        .find(|e| e.at == at(10))
+        .unwrap()
+        .id;
+    let provider = ReviewEpisodeProvider(json!({
+        "episodes":[{
+            "id":"orchid","intervals":[span(5, 20)],
+            "title":"Reviewed Orchid project","description":"Reviewed Orchid project.",
+            "claims":[{"actor":"owner","action":"reviewed","object":"Orchid project",
+                "outcome":"unknown","basis":"inferred","evidence":[id]}],
+            "evidence":[id],"confidence":0.9
+        }],
+        "tasks":[],"summary":""
+    }));
+    assert!(
+        hx_server::processing::interpret_window(&f.store, window, &provider)
+            .await
+            .unwrap()
+    );
+    let timeline = review_timeline(&f.store, window).await;
+    assert_eq!(
+        timeline["episodes"][0]["intervals"],
+        json!([span(10, 20)]),
+        "the cited focus record survived packet selection, so its recorded duration should survive trimming"
+    );
+    f.close().await;
+}
+#[tokio::test]
+#[cfg(unix)]
+async fn round_two_missing_tool_episode_does_not_displace_verified_default() {
+    let f = Fixture::new().await;
+    let window = review_seed_fx_continuation(&f.store).await;
+    let scratch = tempfile::tempdir().unwrap();
+    select_test_model(&f.store).await;
+    let config = fake_fx(scratch.path(), "round-two-absent-tool-target");
+    assert!(
+        hx_server::fx::interpret_window(&f.store, window, "round-two-absent-tool-target", &config)
+            .await
+            .unwrap()
+    );
+    let id = f
+        .store
+        .required_canonical_revision_at(window.start)
+        .await
+        .unwrap();
+    let row = f.store.revision_contents(id).await.unwrap();
+    let revision: Value = row.get("interpretation");
+    let audit = revision["continuations"].as_array().unwrap();
+    assert!(
+        audit.iter().any(|record| {
+            record["episode_id"] == "missing-episode" && record["outcome"] == "refused"
+        }),
+        "{audit:?}"
+    );
+    assert_eq!(
+        revision["episodes"][0]["continues_episode_id"], "earlier",
+        "a tool call referring to an absent episode displaced a verified continuation: {audit:?}"
+    );
+    assert!(
+        audit.iter().any(|record| {
+            record["episode_id"] == "synthetic-episode" && record["outcome"] == "defaulted"
+        }),
+        "{audit:?}"
+    );
     f.close().await;
 }

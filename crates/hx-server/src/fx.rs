@@ -1095,65 +1095,104 @@ pub(crate) async fn interpret_window_with_settle(
                 // Kept as the model wrote it: a repair pass starts from this, and
                 // the calls in force by then are applied afresh.
                 let written = value.clone();
-                let mut superseded = Vec::new();
-                for episode in &mut value.episodes {
-                    if let Some(made) = made.get(&episode.id) {
-                        episode.continues_episode_id = Some(made.prior_episode_id.clone());
-                        episode.merged_title = Some(made.title.clone());
-                        episode.merged_description = Some(made.description.clone());
-                    } else if let Some(prior_id) = episode.continues_episode_id.clone()
-                        && let Some((other, _)) =
-                            made.iter().find(|(_, c)| c.prior_episode_id == prior_id)
-                    {
-                        // A join made through the tool wins over one written
-                        // only in the final answer for the same earlier episode.
-                        episode.continues_episode_id = None;
-                        superseded.push(hx_interpret::ContinuationRecord {
-                            episode_id: episode.id.clone(),
-                            prior_episode_id: prior_id,
-                            outcome: "refused".into(),
-                            reason: Some(format!(
-                                "continue_episode joined that earlier episode to {other}"
-                            )),
-                        });
+                // A call counts only while its own join stands. One whose episode
+                // is missing or removed, or whose join is refused, steps aside so
+                // it cannot displace a join the final answer can prove.
+                let mut active = made;
+                let mut lost = Vec::new();
+                let (failures, mut repaired) = loop {
+                    value = written.clone();
+                    let mut superseded = Vec::new();
+                    for episode in &mut value.episodes {
+                        if let Some(made) = active.get(&episode.id) {
+                            episode.continues_episode_id = Some(made.prior_episode_id.clone());
+                            episode.merged_title = Some(made.title.clone());
+                            episode.merged_description = Some(made.description.clone());
+                        } else if let Some(prior_id) = episode.continues_episode_id.clone()
+                            && let Some((other, _)) =
+                                active.iter().find(|(_, c)| c.prior_episode_id == prior_id)
+                        {
+                            // A join made through the tool wins over one written
+                            // only in the final answer for the same earlier episode.
+                            episode.continues_episode_id = None;
+                            superseded.push(hx_interpret::ContinuationRecord {
+                                episode_id: episode.id.clone(),
+                                prior_episode_id: prior_id,
+                                outcome: "refused".into(),
+                                reason: Some(format!(
+                                    "continue_episode joined that earlier episode to {other}"
+                                )),
+                            });
+                        }
                     }
-                }
-                let mut failures = hx_interpret::check(&value, &packet);
-                let mut repaired = value.clone();
-                hx_interpret::check_and_repair(&mut repaired, &packet);
-                let boundary_failures = hx_interpret::enforce_boundary_continuity(
-                    &mut repaired,
-                    &prior.continuable_episodes,
-                    &boundary_timeline,
-                );
-                failures.extend(boundary_failures);
+                    let mut failures = hx_interpret::check(&value, &packet);
+                    let mut repaired = value.clone();
+                    hx_interpret::check_and_repair(&mut repaired, &packet);
+                    let boundary_failures = hx_interpret::enforce_boundary_continuity(
+                        &mut repaired,
+                        &prior.continuable_episodes,
+                        &boundary_timeline,
+                    );
+                    failures.extend(boundary_failures);
+                    let fallen: Vec<(String, String)> = active
+                        .iter()
+                        .filter_map(|(episode_id, made)| {
+                            let after = repaired.episodes.iter().find(|e| e.id == *episode_id);
+                            if after.is_some_and(|e| {
+                                e.continues_episode_id.as_deref()
+                                    == Some(made.prior_episode_id.as_str())
+                            }) {
+                                return None;
+                            }
+                            let reason = if after.is_some() {
+                                repaired
+                                    .continuations
+                                    .iter()
+                                    .rev()
+                                    .find(|r| r.episode_id == *episode_id && r.outcome == "refused")
+                                    .and_then(|r| r.reason.clone())
+                                    .unwrap_or_else(|| {
+                                        "the join did not pass the checks on the final answer"
+                                            .to_owned()
+                                    })
+                            } else if value.episodes.iter().any(|e| e.id == *episode_id) {
+                                failures
+                                    .iter()
+                                    .rev()
+                                    .find(|f| f.item == *episode_id)
+                                    .map_or_else(
+                                        || "the episode was removed by the checks".to_owned(),
+                                        |f| {
+                                            format!(
+                                                "the episode was removed by the checks: {}",
+                                                f.reason
+                                            )
+                                        },
+                                    )
+                            } else {
+                                "continue_episode accepted it, but the final answer has no episode with this id"
+                                    .to_owned()
+                            };
+                            Some((episode_id.clone(), reason))
+                        })
+                        .collect();
+                    if fallen.is_empty() {
+                        repaired.continuations.extend(superseded);
+                        break (failures, repaired);
+                    }
+                    for (episode_id, reason) in fallen {
+                        if let Some(made) = active.remove(&episode_id) {
+                            lost.push(hx_interpret::ContinuationRecord {
+                                episode_id,
+                                prior_episode_id: made.prior_episode_id,
+                                outcome: "refused".into(),
+                                reason: Some(reason),
+                            });
+                        }
+                    }
+                };
                 repaired.continuations.extend(refused);
-                repaired.continuations.extend(superseded);
-                // An accepted call whose episode did not survive still gets its outcome.
-                for (episode_id, made) in &made {
-                    if repaired.episodes.iter().any(|e| e.id == *episode_id) {
-                        continue;
-                    }
-                    let reason = if value.episodes.iter().any(|e| e.id == *episode_id) {
-                        failures
-                            .iter()
-                            .rev()
-                            .find(|f| f.item == *episode_id)
-                            .map_or_else(
-                                || "the episode was removed by the checks".to_owned(),
-                                |f| format!("the episode was removed by the checks: {}", f.reason),
-                            )
-                    } else {
-                        "continue_episode accepted it, but the final answer has no episode with this id"
-                            .to_owned()
-                    };
-                    repaired.continuations.push(hx_interpret::ContinuationRecord {
-                        episode_id: episode_id.clone(),
-                        prior_episode_id: made.prior_episode_id.clone(),
-                        outcome: "refused".into(),
-                        reason: Some(reason),
-                    });
-                }
+                repaired.continuations.extend(lost);
                 if let Some(response) = responses.last_mut() {
                     response["check_failures"] = serde_json::to_value(&failures)?;
                 }

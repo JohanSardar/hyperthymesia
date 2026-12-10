@@ -424,10 +424,6 @@ pub fn build_packet_with_budget_and_prior(
             "time_support={}",
             serde_json::to_string(&support).expect("intervals serialize")
         ),
-        format!(
-            "trim_support_by_evidence={}",
-            serde_json::to_string(&support_by_evidence).expect("intervals serialize")
-        ),
         "Unlisted time has unknown coverage; never infer idle or engagement.".into(),
     ];
     for (key, items) in &digest_groups {
@@ -540,6 +536,7 @@ pub fn build_packet_with_budget_and_prior(
             })
             .collect(),
         input_digest: String::new(),
+        trim_support: support_by_evidence,
     };
     // Keep complete lines, especially time_support JSON, within the serialized budget.
     // Group digests precede detailed lanes/points so high-volume noise cannot hide them.
