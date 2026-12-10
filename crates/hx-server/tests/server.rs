@@ -2350,6 +2350,31 @@ if mode=='attention':
  episode.update(intervals=[span['interval']],title='Probably away',description='Inferred absence from healthy capture',evidence=ids)
  episode['claims'][0].update(action='was probably away',object='Mac',basis='inferred',evidence=ids)
  answer['summary']='Probably away'
+if mode=='review-point-trim':
+ answer['episodes'][0]['intervals']=[{'start':'2026-01-01T01:00:05Z','end':'2026-01-01T01:00:15Z'}]
+if mode=='review-continuation-dropped':
+ if instr.startswith('Repair only'):
+  answer['episodes']=[]
+ else:
+  result=rpc('tools/call',{'name':'continue_episode','arguments':{'prior_episode_id':'earlier','episode_id':'synthetic-episode','starts_at':start,'ends_at':start,'title':'Read and revisited synthetic nebula','description':'Read the synthetic nebula page and then visited it again.'}})
+  assert json.loads(result['content'][0]['text'])['continued'] is True
+  answer['episodes'][0]['evidence']=[999999999]
+if mode=='review-continuation-replaced':
+ def join(episode_id):
+  result=rpc('tools/call',{'name':'continue_episode','arguments':{'prior_episode_id':'earlier','episode_id':episode_id,'starts_at':start,'ends_at':start,'title':'Read and revisited synthetic nebula','description':'Read the synthetic nebula page and then visited it again.'}})
+  return json.loads(result['content'][0]['text'])
+ good=answer['episodes'][0]
+ current=next(item for item in data['evidence'] if item['at']==start)
+ good.update(intervals=[{'start':start,'end':start}],evidence=[current['id']])
+ good['claims'][0].update(basis='inferred',evidence=[current['id']])
+ second=json.loads(json.dumps(good)); second['id']='synthetic-second'
+ if instr.startswith('Repair only'):
+  assert join(second['id'])['replaced_earlier_call_for']==[good['id']]
+  answer['episodes']=[second]
+ else:
+  assert join(good['id'])['continued'] is True
+  second['evidence']=[999999999]
+  answer['episodes'].append(second)
 if mode=='invalid': answer='this is not JSON'
 if mode=='empty-repair':
  counter=pathlib.Path('COUNTER')
@@ -5317,5 +5342,255 @@ async fn review_mcp_timeline_keeps_recent_episodes_with_long_open_task_history()
             );
         }
     }
+    f.close().await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn review_interval_trim_keeps_a_cited_instant() {
+    let f = Fixture::new().await;
+    let mut visit = event("fx-point-only-trim", 1);
+    let window = hx_store::window_at(visit.time.observed_at);
+    let at = window.start + Duration::seconds(10);
+    visit.time = ObservationTime::point(at);
+    ingest(&f.store, vec![visit]).await;
+    f.store.normalize_window(window).await.unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    select_test_model(&f.store).await;
+    let config = fake_fx(scratch.path(), "review-point-trim");
+    assert!(
+        hx_server::fx::interpret_window(&f.store, window, "review-point-trim", &config)
+            .await
+            .unwrap()
+    );
+    let timeline = review_timeline(&f.store, window).await;
+    assert_eq!(
+        timeline["episodes"][0]["intervals"],
+        json!([{"start":at,"end":at}]),
+        "the episode must retain the visit instant but none of the unsupported duration: {}",
+        timeline["episodes"]
+    );
+    f.close().await;
+}
+
+#[cfg(unix)]
+async fn review_seed_fx_continuation(store: &Store) -> ReviewWindow {
+    let current = hx_store::window_at(event("current", 1).time.observed_at);
+    let prior = hx_store::window_at(current.start - Duration::seconds(1));
+    let span = ReviewWindow {
+        start: prior.end - Duration::seconds(15),
+        end: prior.end,
+    };
+    ingest(
+        store,
+        vec![
+            review_focus("earlier-visit", span, "synthetic nebula"),
+            event("current-visit", 1),
+        ],
+    )
+    .await;
+    store.normalize_window(prior).await.unwrap();
+    let evidence = store.observations(prior, true).await.unwrap()[0].id;
+    let provider = ReviewEpisodeProvider(json!({
+        "episodes":[{
+            "id":"earlier","intervals":[span],"title":"Read synthetic nebula",
+            "description":"Read the synthetic nebula page in Editor.",
+            "claims":[{"actor":"owner","action":"read","object":"synthetic nebula",
+                "outcome":"unknown","basis":"inferred","evidence":[evidence]}],
+            "evidence":[evidence],"confidence":0.9
+        }],
+        "tasks":[],"summary":""
+    }));
+    assert!(
+        hx_server::processing::interpret_window(store, prior, &provider)
+            .await
+            .unwrap()
+    );
+    store.normalize_window(current).await.unwrap();
+    current
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn review_validation_drop_has_a_continuation_audit_outcome() {
+    let f = Fixture::new().await;
+    let window = review_seed_fx_continuation(&f.store).await;
+    let scratch = tempfile::tempdir().unwrap();
+    select_test_model(&f.store).await;
+    let config = fake_fx(scratch.path(), "review-continuation-dropped");
+    assert!(
+        hx_server::fx::interpret_window(&f.store, window, "review-continuation-dropped", &config)
+            .await
+            .unwrap()
+    );
+    let id = f
+        .store
+        .required_canonical_revision_at(window.start)
+        .await
+        .unwrap();
+    let row = f.store.revision_contents(id).await.unwrap();
+    let revision: Value = row.get("interpretation");
+    let agent_run: Value = row.get("agent_run");
+    assert_eq!(
+        agent_run["calls"][1]["result"]["continued"], true,
+        "{agent_run}"
+    );
+    assert_eq!(revision["episodes"], json!([]), "{revision}");
+    assert!(
+        revision["continuations"].as_array().is_some_and(|records| {
+            records.iter().any(|record| {
+                record["episode_id"] == "synthetic-episode"
+                    && record["prior_episode_id"] == "earlier"
+                    && record["outcome"] == "refused"
+                    && record["reason"]
+                        .as_str()
+                        .is_some_and(|reason| !reason.is_empty())
+            })
+        }),
+        "accepted tool call had no final disposition after validation: {}",
+        revision["continuations"]
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn review_repair_does_not_restore_a_replaced_continuation() {
+    let f = Fixture::new().await;
+    let window = review_seed_fx_continuation(&f.store).await;
+    let scratch = tempfile::tempdir().unwrap();
+    select_test_model(&f.store).await;
+    let config = fake_fx(scratch.path(), "review-continuation-replaced");
+    assert!(
+        hx_server::fx::interpret_window(&f.store, window, "review-continuation-replaced", &config)
+            .await
+            .unwrap()
+    );
+    let id = f
+        .store
+        .required_canonical_revision_at(window.start)
+        .await
+        .unwrap();
+    let row = f.store.revision_contents(id).await.unwrap();
+    let revision: Value = row.get("interpretation");
+    let agent_run: Value = row.get("agent_run");
+    assert_eq!(
+        agent_run["calls"][3]["result"]["replaced_earlier_call_for"],
+        json!(["synthetic-episode"]),
+        "{agent_run}"
+    );
+    let joined: Vec<_> = revision["episodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|episode| episode["continues_episode_id"] == "earlier")
+        .map(|episode| episode["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        joined,
+        ["synthetic-second"],
+        "superseded join survived repair: {}",
+        revision["continuations"]
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn review_non_tool_interval_trim_uses_only_cited_evidence() {
+    let f = Fixture::new().await;
+    let visit = event("review-unrelated-visit", 1);
+    let window = hx_store::window_at(visit.time.observed_at);
+    let at = window.start;
+    let unrelated_span = ReviewWindow {
+        start: at + Duration::seconds(10),
+        end: at + Duration::seconds(30),
+    };
+    ingest(
+        &f.store,
+        vec![
+            visit,
+            review_focus("review-unrelated-focus", unrelated_span, "Orchid project"),
+        ],
+    )
+    .await;
+    f.store.normalize_window(window).await.unwrap();
+    let visit_id = f
+        .store
+        .observations(window, true)
+        .await
+        .unwrap()
+        .iter()
+        .find(|observation| observation.envelope.kind.as_str() == "web.visit")
+        .unwrap()
+        .id;
+    let provider = ReviewEpisodeProvider(json!({
+        "episodes":[{
+            "id":"visit","intervals":[{"start":at,"end":at + Duration::seconds(40)}],
+            "title":"Visited the synthetic page","description":"Visited the synthetic page.",
+            "claims":[{"actor":"owner","action":"visited","object":"synthetic page",
+                "outcome":"unknown","basis":"observed","evidence":[visit_id]}],
+            "evidence":[visit_id],"confidence":0.9
+        }],
+        "tasks":[],"summary":""
+    }));
+    assert!(
+        hx_server::processing::interpret_window(&f.store, window, &provider)
+            .await
+            .unwrap()
+    );
+    let timeline = review_timeline(&f.store, window).await;
+    assert_eq!(
+        timeline["episodes"][0]["intervals"],
+        json!([{"start":at,"end":at}]),
+        "the unrelated focus record was never cited"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn review_non_tool_interval_trim_publishes_supported_interior_edge() {
+    let f = Fixture::new().await;
+    let window = hx_store::window_at(event("review-interior-edge", 1).time.observed_at);
+    let at = |seconds| window.start + Duration::seconds(seconds);
+    let recorded = ReviewWindow {
+        start: at(10),
+        end: at(30),
+    };
+    let written = ReviewWindow {
+        start: at(5),
+        end: at(20),
+    };
+    let expected = ReviewWindow {
+        start: at(10),
+        end: at(20),
+    };
+    ingest(
+        &f.store,
+        vec![review_focus(
+            "review-interior-edge",
+            recorded,
+            "Orchid project",
+        )],
+    )
+    .await;
+    f.store.normalize_window(window).await.unwrap();
+    let id = f.store.observations(window, true).await.unwrap()[0].id;
+    let provider = ReviewEpisodeProvider(json!({
+        "episodes":[{
+            "id":"orchid","intervals":[written],"title":"Reviewed Orchid project",
+            "description":"Reviewed the Orchid project in Editor.",
+            "claims":[{"actor":"owner","action":"reviewed","object":"Orchid project",
+                "outcome":"unknown","basis":"inferred","evidence":[id]}],
+            "evidence":[id],"confidence":0.9
+        }],
+        "tasks":[],"summary":""
+    }));
+    let published = hx_server::processing::interpret_window(&f.store, window, &provider).await;
+    assert!(
+        matches!(published, Ok(true)),
+        "publishing the evidence-supported intersection {expected:?} failed: {published:?}"
+    );
+    let timeline = review_timeline(&f.store, window).await;
+    assert_eq!(timeline["episodes"][0]["intervals"], json!([expected]));
     f.close().await;
 }

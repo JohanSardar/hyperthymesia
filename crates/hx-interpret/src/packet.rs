@@ -362,6 +362,33 @@ pub fn build_packet_with_budget_and_prior(
         })
         .map(|span| span.interval)
         .collect();
+    // The same support, record by record, so an episode's times can be cut
+    // down to what its own citations cover.
+    let mut support_by_evidence: BTreeMap<EvidenceId, Vec<Interval>> = BTreeMap::new();
+    for span in timeline.lanes.iter().flat_map(|lane| &lane.intervals) {
+        for id in span.evidence.iter().filter(|id| allowed.contains_key(id)) {
+            if let Some(clipped) = span.interval.intersect(&timeline.window) {
+                let spans = support_by_evidence.entry(*id).or_default();
+                if !spans.contains(&clipped) {
+                    spans.push(clipped);
+                }
+            }
+        }
+    }
+    for point in timeline
+        .points
+        .iter()
+        .filter(|p| allowed.contains_key(&p.evidence) && timeline.window.contains(p.at))
+    {
+        let at = Interval {
+            start: point.at,
+            end: point.at,
+        };
+        let spans = support_by_evidence.entry(point.evidence).or_default();
+        if !spans.contains(&at) {
+            spans.push(at);
+        }
+    }
     support.extend(
         timeline
             .points
@@ -396,6 +423,10 @@ pub fn build_packet_with_budget_and_prior(
         format!(
             "time_support={}",
             serde_json::to_string(&support).expect("intervals serialize")
+        ),
+        format!(
+            "trim_support_by_evidence={}",
+            serde_json::to_string(&support_by_evidence).expect("intervals serialize")
         ),
         "Unlisted time has unknown coverage; never infer idle or engagement.".into(),
     ];

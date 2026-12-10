@@ -65,6 +65,13 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
         .lines()
         .find_map(|line| line.strip_prefix("time_support_by_evidence="))
         .and_then(|json| serde_json::from_str(json).ok());
+    // Per-record spans for packets that carry no `time_support_by_evidence`.
+    // Used only to cut an episode's times down to what its citations cover.
+    let trim_support: Option<BTreeMap<EvidenceId, Vec<Interval>>> = packet
+        .timeline_text
+        .lines()
+        .find_map(|line| line.strip_prefix("trim_support_by_evidence="))
+        .and_then(|json| serde_json::from_str(json).ok());
     let in_time = |id: &EvidenceId, interval: &Interval| {
         let contains_point =
             |at| interval.contains(at) || (interval.is_empty() && interval.start == at);
@@ -138,50 +145,112 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
             fail(&episode.id, "rejected episode with unknown evidence id");
             return false;
         }
-        if !valid_intervals(&episode.intervals, packet.window)
-            || !supported(&episode.intervals)
-            || !supported_by_citations(&episode.intervals, &episode.evidence)
-        {
+        // What the episode's own cited records cover: spans, and single instants.
+        let mut cited_spans: Vec<Interval> = Vec::new();
+        let mut cited_points: Vec<DateTime<Utc>> = Vec::new();
+        for id in &episode.evidence {
+            let recorded: Vec<Interval> = match (&support_by_evidence, &trim_support) {
+                // The run's own per-record spans are the whole truth when present.
+                (Some(by_id), _) => by_id.get(id).cloned().unwrap_or_default(),
+                (None, Some(by_id)) if by_id.contains_key(id) => by_id[id].clone(),
+                // A record without spans establishes only its own instant.
+                _ => evidence
+                    .get(id)
+                    .map(|e| Interval {
+                        start: e.at,
+                        end: e.at,
+                    })
+                    .into_iter()
+                    .collect(),
+            };
+            for span in recorded {
+                if span.start == span.end {
+                    if packet.window.contains(span.start) {
+                        cited_points.push(span.start);
+                    }
+                } else if let Some(span) = span.intersect(&packet.window) {
+                    cited_spans.push(span);
+                }
+            }
+        }
+        let cited_spans = merged(cited_spans.into_iter());
+        cited_points.sort();
+        cited_points.dedup();
+        let covered = |i: &Interval| {
+            if i.start == i.end {
+                cited_points.contains(&i.start)
+                    || cited_spans
+                        .iter()
+                        .any(|s| s.start <= i.start && i.start <= s.end)
+            } else {
+                hx_schema::union_len(
+                    &cited_spans
+                        .iter()
+                        .filter_map(|s| s.intersect(i))
+                        .collect::<Vec<_>>(),
+                ) == i.end - i.start
+            }
+        };
+        // Times the server already cut down to covered time need only stay
+        // covered; the model's own times must also sit on recorded boundaries.
+        let sound = if episode.times_trimmed {
+            valid_intervals(&episode.intervals, packet.window)
+                && episode.intervals.iter().all(&covered)
+        } else {
+            valid_intervals(&episode.intervals, packet.window)
+                && supported(&episode.intervals)
+                && supported_by_citations(&episode.intervals, &episode.evidence)
+        };
+        if !sound {
             // Keep exactly the written time that the cited records cover, and
             // say which time that is so a repair can copy it.
-            let cited: Vec<Interval> = match &support_by_evidence {
-                Some(by_id) => merged(
-                    episode
-                        .evidence
-                        .iter()
-                        .filter_map(|id| by_id.get(id))
-                        .flatten()
-                        .filter_map(|span| span.intersect(&packet.window)),
-                ),
-                None => merged(support.iter().copied()),
-            };
-            let kept = merged(episode.intervals.iter().flat_map(|written| {
-                let sound = valid_intervals(&[*written], packet.window)
+            let mut kept: Vec<Interval> = Vec::new();
+            for written in &episode.intervals {
+                let as_written = !episode.times_trimmed
+                    && valid_intervals(&[*written], packet.window)
                     && supported(&[*written])
                     && supported_by_citations(&[*written], &episode.evidence);
-                if sound {
-                    return vec![*written];
+                if as_written {
+                    kept.push(*written);
+                    continue;
                 }
-                cited
+                let pieces: Vec<Interval> = cited_spans
                     .iter()
                     .filter_map(|span| span.intersect(written))
-                    .filter(|piece| {
-                        hx_schema::union_len(
-                            &support
-                                .iter()
-                                .filter_map(|s| s.intersect(piece))
-                                .collect::<Vec<_>>(),
-                        ) == piece.end - piece.start
-                    })
-                    .collect()
-            }));
+                    .collect();
+                kept.extend(
+                    cited_points
+                        .iter()
+                        .filter(|at| written.start <= **at && **at <= written.end)
+                        .filter(|at| !pieces.iter().any(|p| p.start <= **at && **at <= p.end))
+                        .map(|at| Interval {
+                            start: *at,
+                            end: *at,
+                        }),
+                );
+                kept.extend(pieces);
+            }
+            let mut kept = merged(kept.into_iter());
+            kept.dedup();
             let show = |spans: &[Interval]| {
                 spans
                     .iter()
-                    .map(|i| format!("{} to {}", crate::utc(i.start), crate::utc(i.end)))
+                    .map(|i| {
+                        if i.start == i.end {
+                            format!("the instant {}", crate::utc(i.start))
+                        } else {
+                            format!("{} to {}", crate::utc(i.start), crate::utc(i.end))
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             };
+            let mut cited: Vec<Interval> = cited_spans.clone();
+            cited.extend(cited_points.iter().map(|at| Interval {
+                start: *at,
+                end: *at,
+            }));
+            cited.sort_by_key(|i| (i.start, i.end));
             if kept.is_empty() {
                 fail(
                     &episode.id,
@@ -207,6 +276,7 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
                 ),
             );
             episode.intervals = kept;
+            episode.times_trimmed = true;
         }
         if !episode.confidence.is_finite() || !(0.0..=1.0).contains(&episode.confidence) {
             fail(&episode.id, "rejected invalid confidence");

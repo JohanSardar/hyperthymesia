@@ -1092,11 +1092,30 @@ pub(crate) async fn interpret_window_with_settle(
                     let audit = broker.audit.lock().await;
                     (audit.continuations.clone(), audit.refused_continuations.clone())
                 };
+                // Kept as the model wrote it: a repair pass starts from this, and
+                // the calls in force by then are applied afresh.
+                let written = value.clone();
+                let mut superseded = Vec::new();
                 for episode in &mut value.episodes {
                     if let Some(made) = made.get(&episode.id) {
                         episode.continues_episode_id = Some(made.prior_episode_id.clone());
                         episode.merged_title = Some(made.title.clone());
                         episode.merged_description = Some(made.description.clone());
+                    } else if let Some(prior_id) = episode.continues_episode_id.clone()
+                        && let Some((other, _)) =
+                            made.iter().find(|(_, c)| c.prior_episode_id == prior_id)
+                    {
+                        // A join made through the tool wins over one written
+                        // only in the final answer for the same earlier episode.
+                        episode.continues_episode_id = None;
+                        superseded.push(hx_interpret::ContinuationRecord {
+                            episode_id: episode.id.clone(),
+                            prior_episode_id: prior_id,
+                            outcome: "refused".into(),
+                            reason: Some(format!(
+                                "continue_episode joined that earlier episode to {other}"
+                            )),
+                        });
                     }
                 }
                 let mut failures = hx_interpret::check(&value, &packet);
@@ -1109,18 +1128,31 @@ pub(crate) async fn interpret_window_with_settle(
                 );
                 failures.extend(boundary_failures);
                 repaired.continuations.extend(refused);
+                repaired.continuations.extend(superseded);
+                // An accepted call whose episode did not survive still gets its outcome.
                 for (episode_id, made) in &made {
-                    if !value.episodes.iter().any(|e| e.id == *episode_id) {
-                        repaired.continuations.push(hx_interpret::ContinuationRecord {
-                            episode_id: episode_id.clone(),
-                            prior_episode_id: made.prior_episode_id.clone(),
-                            outcome: "refused".into(),
-                            reason: Some(
-                                "continue_episode accepted it, but the final answer has no episode with this id"
-                                    .into(),
-                            ),
-                        });
+                    if repaired.episodes.iter().any(|e| e.id == *episode_id) {
+                        continue;
                     }
+                    let reason = if value.episodes.iter().any(|e| e.id == *episode_id) {
+                        failures
+                            .iter()
+                            .rev()
+                            .find(|f| f.item == *episode_id)
+                            .map_or_else(
+                                || "the episode was removed by the checks".to_owned(),
+                                |f| format!("the episode was removed by the checks: {}", f.reason),
+                            )
+                    } else {
+                        "continue_episode accepted it, but the final answer has no episode with this id"
+                            .to_owned()
+                    };
+                    repaired.continuations.push(hx_interpret::ContinuationRecord {
+                        episode_id: episode_id.clone(),
+                        prior_episode_id: made.prior_episode_id.clone(),
+                        outcome: "refused".into(),
+                        reason: Some(reason),
+                    });
                 }
                 if let Some(response) = responses.last_mut() {
                     response["check_failures"] = serde_json::to_value(&failures)?;
@@ -1166,7 +1198,7 @@ pub(crate) async fn interpret_window_with_settle(
                     serde_json::to_string(&reasons)?
                 );
                 let ids = rejected.iter().map(|e| e.id.clone()).collect();
-                first = Some((value, ids));
+                first = Some((written, ids));
             }
             Err(_) => {
                 instruction = format!(

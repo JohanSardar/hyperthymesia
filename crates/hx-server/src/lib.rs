@@ -566,21 +566,16 @@ pub(crate) async fn merge_revisions_with_chain(
         .map(|(id, _, interp)| (id, interp))
         .collect();
     let mut merged = merge_revision_values(&pairs, expanded_timeline.as_ref().or(base_timeline));
-    merged.episodes.retain(|ep| {
-        ep.intervals
-            .iter()
-            .any(|iv| iv.start < range.end && iv.end > range.start)
-    });
+    merged
+        .episodes
+        .retain(|ep| ep.intervals.iter().any(|iv| falls_in(iv, &range)));
     let kept_ep_ids: std::collections::BTreeSet<&str> =
         merged.episodes.iter().map(|e| e.id.as_str()).collect();
     merged.tasks.retain(|task| {
         task.episode_ids
             .iter()
             .any(|id| kept_ep_ids.contains(id.as_str()))
-            || task
-                .intervals
-                .iter()
-                .any(|iv| iv.start < range.end && iv.end > range.start)
+            || task.intervals.iter().any(|iv| falls_in(iv, &range))
     });
     Ok((merged, chain_namespaces.into_iter().collect()))
 }
@@ -779,3 +774,13 @@ async fn now(
 }
 
 pub mod desktop;
+
+/// Whether an interval falls in a half-open range. An instant counts when the
+/// range holds it, including at the range's own start.
+fn falls_in(interval: &hx_schema::Interval, range: &hx_schema::Interval) -> bool {
+    if interval.start == interval.end {
+        range.contains(interval.start)
+    } else {
+        interval.start < range.end && interval.end > range.start
+    }
+}

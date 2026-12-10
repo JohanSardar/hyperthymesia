@@ -121,6 +121,10 @@ pub struct Episode {
     /// Description for the whole combined stretch; same rules as `merged_title`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merged_description: Option<String>,
+    /// The server cut these intervals down to the time the cited records cover.
+    /// Server-set: anything the model puts here is discarded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub times_trimmed: bool,
 }
 
 /// What became of one attempt to continue an earlier episode.
@@ -290,6 +294,7 @@ fn discard_server_fields(episodes: &mut [Episode]) {
         episode.continues_source_episode_id = None;
         episode.merged_title = None;
         episode.merged_description = None;
+        episode.times_trimmed = false;
     }
 }
 
