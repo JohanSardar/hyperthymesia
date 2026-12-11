@@ -23,7 +23,7 @@ fn s2_never_record_site_does_not_persist_text_when_ax_url_is_unavailable() {
         bundle_id: "com.google.Chrome".into(),
         name: "Google Chrome".into(),
         pid: 1,
-        title: Some("Inbox (1) - alice@gmail.com - Gmail".into()),
+        title: Some("Inbox (1) - synthetic@example.com - Gmail".into()),
         electron: false,
         url: None,
     };

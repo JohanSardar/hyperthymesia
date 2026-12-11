@@ -216,6 +216,32 @@ pub fn tables() -> Vec<Table> {
             "engine_version,source_event_id,sha256",
             false,
         ),
+        Table::new("app_settings", "id:i value:j", "id", false),
+        Table::new(
+            "pull_history",
+            "id:i recipe_id:s source_id:s started_at:t finished_at:t status:s accepted:i duplicates:i rejected:i",
+            "id",
+            false,
+        ),
+        Table::new("recording_controls", "id:i value:j", "id", false),
+        Table::new(
+            "agent_runs",
+            "id:i kind:s job_id:i window_start:t label:s provider:s model:s effort:s started_at:t finished_at:t state:s problem:s cost_usd:r input_tokens:i output_tokens:i revision_id:i log:j",
+            "id",
+            false,
+        ),
+        Table::new(
+            "device_names",
+            "device:s name:s merged_into:s",
+            "device",
+            false,
+        ),
+        Table::new(
+            "erased_ranges",
+            "id:i start_at:t end_at:t created_at:t",
+            "id",
+            false,
+        ),
     ]
 }
 pub fn target_table(table: &Table) -> Table {

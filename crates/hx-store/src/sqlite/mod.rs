@@ -223,7 +223,7 @@ impl Store {
         Self::connect(&path, SqliteJournalMode::Wal).await
     }
 
-    async fn connect(path: &Path, journal: SqliteJournalMode) -> Result<Self> {
+    pub(crate) async fn connect(path: &Path, journal: SqliteJournalMode) -> Result<Self> {
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(false)
@@ -266,7 +266,7 @@ fn private_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn readonly(path: &Path) -> Result<SqliteConnection> {
+pub(crate) async fn readonly(path: &Path) -> Result<SqliteConnection> {
     ensure!(
         std::fs::symlink_metadata(path)?.is_file(),
         "expected a regular database file"
