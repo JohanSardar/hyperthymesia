@@ -82,6 +82,9 @@ fn run_inner(
     let mut last_health = Instant::now() - Duration::from_secs(45);
     let mut last_screen = None;
     let mut retry = Instant::now() - Duration::from_secs(60);
+    // An untitled front window that the screen cannot be read from, such as
+    // the desktop or a system panel: nothing to read, not a broken recorder.
+    let mut unreadable: Option<Focus> = None;
     while !stop.load(Ordering::Relaxed) {
         let mut focus = context.lock().expect("capture context").clone();
         if let Some(f) = focus.as_mut() {
@@ -92,6 +95,9 @@ fn run_inner(
             hx_macos_sys::session_locked().unwrap_or(true),
             hx_macos_sys::display_asleep(),
         );
+        if unreadable.is_some() && unreadable != focus {
+            unreadable = None;
+        }
         let allowed = active
             && !control.is_paused()
             && !hx_macos_sys::secure_input()
@@ -128,7 +134,7 @@ fn run_inner(
             let granted = screen;
             let status = if !granted {
                 CollectorStatus::PermissionDenied
-            } else if !allowed {
+            } else if !allowed || unreadable.is_some() {
                 CollectorStatus::Paused
             } else if failure.is_none() {
                 CollectorStatus::Running
@@ -139,6 +145,8 @@ fn run_inner(
                 "Screen Recording permission is off. Enable it in System Settings > Privacy & Security > Screen Recording.".into()
             } else if !allowed {
                 "Screenshots are paused.".into()
+            } else if unreadable.is_some() {
+                UNREADABLE.into()
             } else {
                 failure.clone().unwrap_or_else(|| {
                     "Reading foreground screen text; images are never saved.".into()
@@ -169,7 +177,21 @@ fn run_inner(
                             focus: f.clone(),
                             stills: StillFrames::new(),
                         });
+                        unreadable = None;
                         last_hash.clear();
+                    }
+                    Err(_) if f.title.is_none() => {
+                        if unreadable.is_none() {
+                            send_health(
+                                &mut producer,
+                                &tx,
+                                &live,
+                                CollectorStatus::Paused,
+                                UNREADABLE.into(),
+                                0,
+                            )?;
+                        }
+                        unreadable = Some(f.clone());
                     }
                     Err(error) => {
                         failure = Some(error.clone());
@@ -415,6 +437,8 @@ pub(crate) fn run(
     }
 }
 
+const UNREADABLE: &str =
+    "The front window has no title and shows nothing the screen can be read from.";
 const RESTART_MIN: Duration = Duration::from_secs(15);
 const RESTART_MAX: Duration = Duration::from_secs(300);
 /// A capture that ran this long before failing restarts at the minimum delay.
