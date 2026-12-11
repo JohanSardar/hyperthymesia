@@ -15,3 +15,14 @@ docs/BUILD-BRIEF.md	identity-name	1	the public repository URL
 docs/setup.md	identity-name	1	the public repository clone URL in the source-build guide
 scripts/readme-commands.test.py	identity-name	1	the public Pages installation URL asserted by the README contract
 docs/maintainers/validation.md	identity-name	5	public project workflow, Pages install and release URLs in the acceptance evidence
+CHANGELOG.md	identity-name	1	history only: the public GitLab project address on an unmerged branch; owner approved 2026-12-10
+SECURITY.md	identity-name	1	history only: the public GitLab project address on an unmerged branch; owner approved 2026-12-10
+docs/maintainers/decisions.md	identity-name	1	history only: the public GitLab project address on an unmerged branch; owner approved 2026-12-10
+docs/releases.md	identity-name	1	history only: the public GitLab project address on an unmerged branch; owner approved 2026-12-10
+scripts/pages-site.sh	identity-name	3	history only: the public GitLab project address on an unmerged branch; owner approved 2026-12-10
+metadata:commit-message	identity-name	*	merge request links in old merge commits, which cannot be rewritten; owner approved 2026-12-10
+metadata:commit-author	email	*	author addresses on already published commits, which cannot be rewritten; owner approved 2026-12-10
+app/node_modules	home-path	1	history only: a deleted symlink; owner approved 2026-12-10
+app/node_modules	identity-name	1	history only: a deleted symlink; owner approved 2026-12-10
+crates/hx-agent/tests/review_recording.rs	email	1	history only: a made-up address in an old test, since replaced
+crates/hx-agent/tests/review_recording.rs	window-title	1	history only: a made-up window title in an old test, since replaced
