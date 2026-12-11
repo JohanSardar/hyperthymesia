@@ -999,7 +999,8 @@ async fn interpretation_packet_redacts_private_evidence_and_tracks_inputs() {
         .await
         .unwrap();
     assert_eq!(input.packet.evidence.len(), 2);
-    assert!(input.packet.evidence.iter().any(|e| e.self_generated));
+    // A window titled Hyperthymesia is the owner's activity like any other.
+    assert!(input.packet.evidence.iter().all(|e| !e.self_generated));
     assert!(
         !serde_json::to_string(&input.packet)
             .unwrap()
@@ -1568,7 +1569,8 @@ async fn ocr_source_policy_redaction_self_generated_and_bounded_retries() {
             .iter()
             .find(|e| e.kind.ends_with("ocr.text"))
             .unwrap();
-        assert!(item.self_generated);
+        // Only records the server wrote itself are excluded, not a window title.
+        assert!(!item.self_generated);
         assert_eq!(
             item.text.contains("ORCHID"),
             policy == hx_server::processing::SensitiveEgress::Full
@@ -2210,7 +2212,7 @@ async fn mcp_tools_are_bounded_and_current_policy_controls_all_context() {
 
 #[tokio::test]
 #[cfg(unix)]
-async fn fx_reads_the_digest_cites_its_printed_times_and_stops_at_the_lookup_cap() {
+async fn fx_reads_the_digest_cites_its_printed_times_and_looks_up_without_a_cap() {
     let f = Fixture::new().await;
     // Sub-second times: the digest prints whole seconds, and those must validate.
     let base = Utc.with_ymd_and_hms(2026, 1, 1, 1, 0, 0).unwrap() + Duration::milliseconds(250);
@@ -2258,19 +2260,8 @@ async fn fx_reads_the_digest_cites_its_printed_times_and_stops_at_the_lookup_cap
     let run: Value = f.store.fx_digest_agent_run().await.unwrap();
     assert!(run["digest"].as_str().unwrap().contains("Synthetic Editor"));
     let calls = run["calls"].as_array().unwrap();
-    // Repair attempts share the cap: later attempts get no fresh lookups.
-    assert!(calls.len() > hx_server::fx::DIGEST_LOOKUPS);
-    let capped = hx_server::fx::DIGEST_LOOKUPS;
-    assert!(
-        calls[..capped]
-            .iter()
-            .all(|c| c["result"]["error"].is_null())
-    );
-    assert!(
-        calls[capped..]
-            .iter()
-            .all(|c| c["result"]["error"].as_str().unwrap().contains("budget"))
-    );
+    // No lookup is refused for a per-window cap.
+    assert!(calls.iter().all(|c| c["result"]["error"].is_null()));
     f.close().await;
 }
 
@@ -2302,9 +2293,10 @@ assert work.name=='work' and not (home/'.codex').exists() and not (home/'.claude
 assert '--no-save' in sys.argv and '--no-fast' in sys.argv and '--no-ultrafast' in sys.argv
 assert sys.argv[sys.argv.index('--effort')+1]=='xhigh'
 assert sys.argv[sys.argv.index('--model')+1]=='gpt-6.1-sol'
-assert 'hx-replica/v10' in sys.argv[sys.argv.index('--system')+1]
+assert 'hx-replica/v11' in sys.argv[sys.argv.index('--system')+1]
 instr=sys.stdin.read()
-assert instr.strip() and ('<digest>' in instr or 'Repair only' in instr)
+assert instr.strip() and '<digest>' in instr
+repair='<changes_made_by_the_checks>' in instr
 if mode=='timeout': time.sleep(3)
 if mode=='failure': print(json.dumps({'error':'synthetic failure','exit_code':1}));sys.exit(1)
 if mode=='generate': print(json.dumps({'error':'could not generate output','exit_code':1}));sys.exit(1)
@@ -2353,7 +2345,7 @@ if mode=='attention':
 if mode=='review-point-trim':
  answer['episodes'][0]['intervals']=[{'start':'2026-01-01T01:00:05Z','end':'2026-01-01T01:00:15Z'}]
 if mode=='review-continuation-dropped':
- if instr.startswith('Repair only'):
+ if repair:
   answer['episodes']=[]
  else:
   result=rpc('tools/call',{'name':'continue_episode','arguments':{'prior_episode_id':'earlier','episode_id':'synthetic-episode','starts_at':start,'ends_at':start,'title':'Read and revisited synthetic nebula','description':'Read the synthetic nebula page and then visited it again.'}})
@@ -2368,7 +2360,7 @@ if mode=='review-continuation-replaced':
  good.update(intervals=[{'start':start,'end':start}],evidence=[current['id']])
  good['claims'][0].update(basis='inferred',evidence=[current['id']])
  second=json.loads(json.dumps(good)); second['id']='synthetic-second'
- if instr.startswith('Repair only'):
+ if repair:
   assert join(second['id'])['replaced_earlier_call_for']==[good['id']]
   answer['episodes']=[second]
  else:
@@ -2395,8 +2387,8 @@ if mode=='merge-repair':
  good=answer['episodes'][0]
  fixed=json.loads(json.dumps(good)); fixed['id']='synthetic-second'; fixed['title']='Second visit'
  if counter.exists():
-  assert 'Repair only these episodes' in instr and '<digest>' in instr and 'synthetic-second' in instr
-  assert 'synthetic-episode' not in instr.split('Rejected episodes:')[1]
+  assert repair and 'synthetic-second' in instr.split('<changes_made_by_the_checks>')[1]
+  assert 'synthetic-episode' in instr.split('<your_answer>')[1]
   intruder=json.loads(json.dumps(good)); intruder['id']='intruder'
   answer={'episodes':[fixed,intruder],'tasks':[],'summary':''}
  else:
@@ -2407,7 +2399,7 @@ if mode=='merge-repair':
 if mode=='repair-failure':
  counter=pathlib.Path('COUNTER')
  if counter.exists(): print(json.dumps({'error':'synthetic repair failure','exit_code':1}));sys.exit(1)
- counter.write_text('1'); answer['episodes'][0]['claims'][0]['outcome']='completed'
+ counter.write_text('1'); answer['episodes'][0]['claims'].append(dict(answer['episodes'][0]['claims'][0],evidence=[999999999]))
 print(json.dumps({'exit_code':0,'model':'gpt-6.1-sol','steps':2,'final_output':answer if isinstance(answer,str) else json.dumps(answer),'tool_calls':[{'name':'mcp_hyperthymesia_window_overview','status':'success'}]}))
 "#;
     std::fs::write(
@@ -2535,7 +2527,7 @@ async fn fx_attention_intervals_are_citable_time_support() {
         .unwrap();
     assert_eq!(interrupted.label, "unknown");
 
-    // A capped scan cannot certify silence: all returned attention stays unknown.
+    // A busy stretch is read in pages, so the reading still covers the range.
     let dense: Vec<_> = (0..2100)
         .map(|i| {
             let mut e = event(&format!("attention-dense-{i}"), 1);
@@ -2546,13 +2538,13 @@ async fn fx_attention_intervals_are_citable_time_support() {
     ingest(&f.store, dense).await;
     let result = broker.call("window_overview", args).await.unwrap();
     let lanes: Vec<hx_compile::Lane> = serde_json::from_value(result["attention"].clone()).unwrap();
-    assert!(!lanes.is_empty());
-    assert!(
-        lanes
-            .iter()
-            .flat_map(|lane| &lane.intervals)
-            .all(|span| span.label == "unknown")
-    );
+    let labels: Vec<&str> = lanes
+        .iter()
+        .flat_map(|lane| &lane.intervals)
+        .map(|span| span.label.as_str())
+        .collect();
+    assert!(labels.contains(&"unknown"), "{labels:?}");
+    assert!(labels.iter().any(|l| *l != "unknown"), "{labels:?}");
     f.close().await;
 }
 
@@ -2689,7 +2681,7 @@ async fn fx_job_success_audit_citations_failure_timeout_and_repair_retention() {
         let result =
             hx_server::fx::interpret_window(&f.store, w, &format!("synthetic-fx-{mode}"), &config)
                 .await;
-        assert!(result.is_err(), "{mode}");
+        assert!(result.is_err(), "{mode}: {result:?}");
         // A retrying usage limit must be noticed at once, not after the fx timeout.
         assert!(
             started.elapsed() < std::time::Duration::from_secs(8),
@@ -2733,14 +2725,16 @@ async fn fx_job_success_audit_citations_failure_timeout_and_repair_retention() {
             .unwrap()
     );
     let value: Value = f.store.fx_repaired_interpretation().await.unwrap();
-    assert_eq!(value["episodes"][0]["claims"][0]["outcome"], "attempted");
+    // The repair run failed, so the first checked answer is kept without the
+    // claim that cited a record that does not exist.
+    assert_eq!(value["episodes"][0]["claims"].as_array().unwrap().len(), 1);
     assert!(!value["check_failures"].as_array().unwrap().is_empty());
     f.close().await;
 }
 
 #[tokio::test]
 #[cfg(unix)]
-async fn fx_keeps_the_fuller_answer_when_a_repair_comes_back_empty() {
+async fn fx_corrected_answer_stands_even_when_it_has_fewer_episodes() {
     let f = Fixture::new().await;
     ingest(&f.store, vec![event("fx-empty-repair", 1)]).await;
     let w = hx_store::window_at(Utc.with_ymd_and_hms(2026, 1, 1, 1, 0, 0).unwrap());
@@ -2754,15 +2748,16 @@ async fn fx_keeps_the_fuller_answer_when_a_repair_comes_back_empty() {
             .unwrap()
     );
     let value: Value = f.store.fx_empty_repair_interpretation().await.unwrap();
-    // The rejected episode triggered one repair; the empty repair must not replace the first answer.
-    assert_eq!(value["episodes"].as_array().unwrap().len(), 1, "{value}");
+    // The removed episode triggered one correction round. What the model
+    // answers then is its page; the count of episodes does not pick a winner.
+    assert_eq!(value["episodes"].as_array().unwrap().len(), 0, "{value}");
     assert!(std::fs::metadata(scratch.path().join("counter")).is_ok());
     f.close().await;
 }
 
 #[tokio::test]
 #[cfg(unix)]
-async fn fx_repair_replaces_only_rejected_episodes_and_keeps_the_rest() {
+async fn fx_correction_round_shows_the_whole_answer_and_its_reply_stands() {
     let f = Fixture::new().await;
     ingest(&f.store, vec![event("fx-merge-repair", 1)]).await;
     let w = hx_store::window_at(Utc.with_ymd_and_hms(2026, 1, 1, 1, 0, 0).unwrap());
@@ -2782,8 +2777,10 @@ async fn fx_repair_replaces_only_rejected_episodes_and_keeps_the_rest() {
         .iter()
         .map(|e| e["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, ["synthetic-episode", "synthetic-second"], "{value}");
-    assert_eq!(value["tasks"][0]["id"], "synthetic-task", "{value}");
+    // The model saw its whole answer and every change, and returned a whole
+    // corrected answer: that one is stored, not a splice made by code.
+    assert_eq!(ids, ["synthetic-second", "intruder"], "{value}");
+    assert!(value["tasks"].as_array().unwrap().is_empty(), "{value}");
     f.close().await;
 }
 
@@ -3560,7 +3557,7 @@ async fn device_ocr_matches_server_evidence_broker_dashboard_and_disclosure() {
                 .filter(|e| e.kind.ends_with("ocr.text"))
                 .collect();
             assert_eq!(ocr.len(), 2);
-            assert!(ocr.iter().any(|e| e.self_generated));
+            assert!(ocr.iter().all(|e| !e.self_generated));
             assert_eq!(
                 ocr.iter().any(|e| e.text.contains("ORCHID")),
                 sensitive == SensitiveEgress::Full

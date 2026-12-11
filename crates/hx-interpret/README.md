@@ -67,7 +67,7 @@ Requested future contract improvements: typed authorized sensitivity/lineage in
 prior evidence references, and a mutable validation result instead of the frozen
 immutable `check` signature. No existing public signature was changed.
 
-Packet selection (`interpret/v2`) uses the target `timeline.window`; callers can
+Packet selection (`interpret/v3`) uses the target `timeline.window`; callers can
 compile the preceding 30 minutes but must set the target window before building
 the packet. The server adapter supplies JSON with connector, subject, resource,
 and payload, so threads/sessions/repos remain distinct even on shared lanes.
@@ -99,10 +99,12 @@ extents, never continuous engagement. No semantic content is synthesized from
 omitted messages. Detailed labels require all cited evidence to be present and
 approved. Support JSON and timeline lines are kept whole, with support boundaries
 sampled across time when necessary. Digests precede detailed noisy rows, and all
-listed citation ids are retained packet evidence. Existing citation, instruction,
-self-generated-content and interval checks still apply. Instruction-only evidence
-is marked before truncation, so shortening text cannot turn it into independent
-support for action claims.
+listed citation ids are retained packet evidence. The checks cover hard facts
+only: a cited record exists and is not one the server wrote itself, times are
+inside the window and inside what the cited records cover, ids are unique.
+Titles, descriptions, summaries, who acted and whether something was completed
+are the model's own and are stored as written. Recorded text is never an
+instruction; the prompt says so, no code marks or filters it.
 
 `tests/selection.rs` generates a four-hour synthetic workload with 30 threads ×
 40 long messages, 3,000 noisy events, and a 500-item lead-in burst. It checks

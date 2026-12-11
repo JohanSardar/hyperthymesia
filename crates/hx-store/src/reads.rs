@@ -31,6 +31,25 @@ pub struct PriorRevision {
     pub id: i64,
     pub interpretation: Value,
 }
+/// A written page with the window it covers.
+#[derive(Debug, sqlx::FromRow)]
+pub struct WindowRevision {
+    pub id: i64,
+    pub interpretation: Value,
+    #[sqlx(try_from = "Ts")]
+    pub start_at: DateTime<Utc>,
+    #[sqlx(try_from = "Ts")]
+    pub end_at: DateTime<Utc>,
+}
+/// One row of a paged scan, with the position to continue after.
+#[derive(Debug, sqlx::FromRow)]
+pub struct ScanRecord {
+    pub id: i64,
+    #[sqlx(try_from = "Ts")]
+    pub received_at: DateTime<Utc>,
+    pub envelope: Value,
+    pub source_start: i64,
+}
 #[derive(Debug, sqlx::FromRow)]
 pub struct EntityAssertion {
     pub entity: String,
@@ -72,12 +91,42 @@ impl Store {
     ) -> Result<Option<Value>> {
         sqlx::query_scalar("SELECT envelope FROM events WHERE id=$1 UNION ALL SELECT e.envelope FROM ocr_evidence d JOIN events e ON e.id=d.source_event_id WHERE d.id=$1 UNION ALL SELECT envelope FROM live_snapshots WHERE id=$1 AND ($2 IS NULL OR run_token=$2)").bind(id).bind(run_token.map(|token| token.to_string())).fetch_optional(&self.pool).await
     }
+    /// Every record overlapping `[start, end)`, read a page at a time so a
+    /// busy range is read whole.
     pub async fn attention_records(
         &self,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<Vec<EventRecord>> {
-        sqlx::query_as("SELECT id,received_at,envelope FROM events WHERE source_start<$2 AND coalesce(source_end,source_start)>=$1 ORDER BY source_start,id LIMIT 2001").bind(Ts::from(start)).bind(Ts::from(end)).fetch_all(&self.pool).await
+        let mut out = Vec::new();
+        let mut after = None;
+        loop {
+            let page = self.records_page(start, end, after).await?;
+            let last = page.last().map(|row| (row.source_start, row.id));
+            let full = page.len() == Self::SCAN_PAGE;
+            out.extend(page.into_iter().map(|row| EventRecord {
+                id: row.id,
+                received_at: row.received_at,
+                envelope: row.envelope,
+            }));
+            match last {
+                Some(last) if full => after = Some(last),
+                _ => return Ok(out),
+            }
+        }
+    }
+    /// Rows a paged scan reads at once.
+    pub const SCAN_PAGE: usize = 2000;
+    /// One page of the records overlapping `[start, end)` in time order,
+    /// starting after the position of the last row already read.
+    pub async fn records_page(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        after: Option<(i64, i64)>,
+    ) -> Result<Vec<ScanRecord>> {
+        let (after_start, after_id) = after.unwrap_or((i64::MIN, i64::MIN));
+        sqlx::query_as("SELECT id,received_at,envelope,source_start FROM events WHERE source_start<$2 AND coalesce(source_end,source_start)>=$1 AND (source_start>$3 OR (source_start=$3 AND id>$4)) ORDER BY source_start,id LIMIT $5").bind(Ts::from(start)).bind(Ts::from(end)).bind(after_start).bind(after_id).bind(Self::SCAN_PAGE as i64).fetch_all(&self.pool).await
     }
     pub async fn exploration_records(
         &self,
@@ -109,6 +158,15 @@ impl Store {
     }
     pub async fn prior_revisions(&self, before: DateTime<Utc>) -> Result<Vec<PriorRevision>> {
         sqlx::query_as("SELECT r.id,r.interpretation FROM windows w JOIN revisions r ON r.id=w.canonical_revision WHERE w.end_at<=$1 AND w.end_at>$1-57600000000 ORDER BY w.end_at DESC LIMIT 32").bind(Ts::from(before)).fetch_all(&self.pool).await
+    }
+    /// Written pages for windows ending at or before `before`, newest first,
+    /// with no limit on how far back they reach.
+    pub async fn revisions_before(
+        &self,
+        before: DateTime<Utc>,
+        limit: i64,
+    ) -> Result<Vec<WindowRevision>> {
+        sqlx::query_as("SELECT r.id,r.interpretation,w.start_at,w.end_at FROM windows w JOIN revisions r ON r.id=w.canonical_revision WHERE w.end_at<=$1 ORDER BY w.end_at DESC LIMIT $2").bind(Ts::from(before)).bind(limit).fetch_all(&self.pool).await
     }
     /// Owner/context-only historical lookup. Citable tool results use the run variant.
     pub async fn source_namespace(&self, id: i64) -> Result<Option<String>> {

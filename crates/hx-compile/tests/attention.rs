@@ -198,11 +198,11 @@ fn unhealthy_missing_and_policy_capture_are_unknown() {
     assert!(attention(&events).iter().all(|s| s.label == "unknown"));
 }
 #[test]
-fn audio_and_changing_hashes_support_watching_and_lock_overrides_activity() {
+fn changing_hashes_support_watching_and_lock_overrides_activity() {
     let mut events = fixture(false);
+    // A title never decides attention, whatever it says.
     events[0].envelope.payload["window_title"] = json!("Video — Audio playing");
-    assert_eq!(state_at(&attention(&events), 100), "watching");
-    events[0].envelope.payload["window_title"] = json!("Static page");
+    assert_eq!(state_at(&attention(&events), 100), "probably_away");
     let mut frame = events[1].clone();
     frame.id = 9000;
     frame.envelope.source_key = SourceKey::new("changed-frame");
@@ -232,10 +232,6 @@ fn sparse_silence_and_zero_buckets_have_identical_attention() {
     sparse
         .retain(|o| o.envelope.kind.as_str() != "input.bucket" || o.envelope.payload["keys"] != 0);
     assert_eq!(attention(&events), attention(&sparse));
-    sparse.retain(|o| o.envelope.kind.as_str() != "input.bucket");
-    sparse[0].envelope.payload["window_title"] = json!("Audio playing");
-    assert_eq!(state_at(&attention(&sparse), 0), "watching");
-    assert_eq!(state_at(&attention(&sparse), 200), "watching");
 }
 
 #[test]

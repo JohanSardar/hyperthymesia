@@ -287,7 +287,7 @@ async fn interpret_window_key<P: Provider>(
             );
             let boundary = broker
                 .boundary_timeline(Interval {
-                    start: w.start - Duration::minutes(10),
+                    start: w.start - hx_store::WINDOW_DURATION,
                     end: w.end,
                 })
                 .await?;
@@ -309,15 +309,10 @@ async fn interpret_window_key<P: Provider>(
     drop(guard);
     result
 }
+/// Only records the server wrote itself. A window the owner has open on this
+/// product is the owner's own activity like any other.
 pub(crate) fn self_generated(e: &hx_schema::Envelope) -> bool {
     e.connector_instance.as_str().starts_with("hyperthymesia:")
-        || ["window_title", "title", "surface"].iter().any(|key| {
-            e.payload[key].as_str().is_some_and(|v| {
-                v.starts_with("Hyperthymesia")
-                    || v.contains("127.0.0.1:7377")
-                    || v.contains("localhost:7377")
-            })
-        })
 }
 pub struct PreparedInput {
     pub packet: hx_interpret::Packet,

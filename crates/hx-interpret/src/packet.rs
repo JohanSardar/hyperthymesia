@@ -150,7 +150,7 @@ impl EvidenceItem {
             } else {
                 bounded(text, MAX_TEXT)
             },
-            self_generated: self_generated || kind.to_ascii_lowercase().contains("hyperthymesia"),
+            self_generated,
         })
     }
 }
@@ -258,18 +258,12 @@ pub fn build_packet_with_budget_and_prior(
             continue;
         }
         let key = group_key(&e, &fallback);
-        let instruction_only =
-            crate::validation::instruction_only(&e.text) || e.kind.ends_with(":instruction-only");
         e.kind = bounded(&e.kind, 160);
-        if instruction_only {
-            e.kind.push_str(":instruction-only");
-        }
         e.text = if e.kind.starts_with("sensitive:") {
             "[sensitive content redacted]".into()
         } else {
             e.text
         };
-        e.self_generated |= e.kind.to_ascii_lowercase().contains("hyperthymesia");
         if e.at < timeline.window.start {
             lead.push(e);
         } else {
@@ -580,48 +574,4 @@ pub(crate) fn compiler_version(packet: &Packet) -> String {
         .and_then(|s| s.strip_prefix("compiler_version="))
         .unwrap_or("unknown")
         .into()
-}
-
-/// Assertion JSON lines, grounded in claim objects explicitly typed project/repo/person.
-/// Prior tasks supply first-seen bounds only when linked by the same stable task id.
-pub fn entity_assertions(prior_tasks: &[Task], interpretation: &Interpretation) -> Vec<String> {
-    let mut assertions =
-        BTreeMap::<String, (DateTime<Utc>, DateTime<Utc>, BTreeSet<EvidenceId>)>::new();
-    for episode in &interpretation.episodes {
-        for claim in &episode.claims {
-            if !["project:", "repo:", "person:"]
-                .iter()
-                .any(|prefix| claim.object.starts_with(prefix))
-                || claim.evidence.is_empty()
-            {
-                continue;
-            }
-            let Some(first) = episode.intervals.iter().map(|i| i.start).min() else {
-                continue;
-            };
-            let last = episode
-                .intervals
-                .iter()
-                .map(|i| i.end)
-                .max()
-                .unwrap_or(first);
-            let prior_first = interpretation
-                .tasks
-                .iter()
-                .filter(|t| t.episode_ids.contains(&episode.id))
-                .flat_map(|task| prior_tasks.iter().filter(move |p| p.id == task.id))
-                .flat_map(|t| t.intervals.iter().map(|i| i.start))
-                .min()
-                .unwrap_or(first);
-            let entry = assertions.entry(claim.object.clone()).or_insert((
-                first.min(prior_first),
-                last,
-                BTreeSet::new(),
-            ));
-            entry.0 = entry.0.min(first.min(prior_first));
-            entry.1 = entry.1.max(last);
-            entry.2.extend(&claim.evidence);
-        }
-    }
-    assertions.into_iter().map(|(entity, (first_seen, last_seen, evidence))| serde_json::json!({"entity":entity,"first_seen":first_seen,"last_seen":last_seen,"evidence":evidence}).to_string()).collect()
 }
