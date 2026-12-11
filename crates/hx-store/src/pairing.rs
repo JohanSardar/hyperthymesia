@@ -1,8 +1,11 @@
 //! One-use pairing credentials. Raw codes and tokens are returned once, never stored.
+use crate::sqlite::readonly;
 use crate::{Store, Ts, hash, random_secret, valid_hash};
 use anyhow::{Result, ensure};
 use chrono::{Duration, Utc};
 use serde::Serialize;
+use sqlx::{Connection, sqlite::SqliteJournalMode};
+use std::path::Path;
 
 /// Safe to display: `id` is a token hash, never the bearer secret.
 #[derive(Serialize, sqlx::FromRow)]
@@ -125,6 +128,41 @@ impl Store {
             == 1;
         tx.commit().await?;
         Ok(changed)
+    }
+
+    /// API keys and paired devices are credentials, not history: a restore keeps
+    /// them as they are now, so a Mac paired after the backup keeps uploading and a
+    /// key revoked since stays revoked. Runs before the server opens the restored
+    /// state, so it checks no schema version: every version has this table.
+    pub async fn carry_tokens(prior_state: &Path, restored_state: &Path) -> Result<()> {
+        let mut prior = readonly(&prior_state.join("core.sqlite")).await?;
+        let tokens: Vec<(String, String, String, String, i64)> =
+            sqlx::query_as("SELECT hash,name,prefixes,scopes,revoked FROM device_tokens")
+                .fetch_all(&mut prior)
+                .await?;
+        prior.close().await?;
+        let store =
+            Self::connect(&restored_state.join("core.sqlite"), SqliteJournalMode::Wal).await?;
+        let result = async {
+            let mut tx = store.begin_write().await?;
+            for (hash, name, prefixes, scopes, revoked) in tokens {
+                sqlx::query(
+                    "INSERT INTO device_tokens(hash,name,prefixes,scopes,revoked) VALUES($1,$2,$3,$4,$5) \
+                     ON CONFLICT(hash) DO UPDATE SET name=excluded.name, prefixes=excluded.prefixes, scopes=excluded.scopes, revoked=excluded.revoked",
+                )
+                .bind(hash)
+                .bind(name)
+                .bind(prefixes)
+                .bind(scopes)
+                .bind(revoked)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await
+        }
+        .await;
+        store.pool.close().await;
+        result
     }
 
     pub async fn list_tokens(&self) -> Result<Vec<TokenInfo>> {

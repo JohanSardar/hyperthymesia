@@ -732,7 +732,9 @@ pub async fn apply_pending_restore(state_dir: &FsPath) -> anyhow::Result<()> {
                 copy_tree(&source, &state_dir.join(item))?;
             }
         }
-        carry_tokens(&aside.join("core.sqlite"), &state_dir.join("core.sqlite")).await?;
+        if aside.join("core.sqlite").is_file() {
+            Store::carry_tokens(&aside, state_dir).await?;
+        }
         Ok(aside)
     }
     .await;
@@ -751,39 +753,6 @@ pub async fn apply_pending_restore(state_dir: &FsPath) -> anyhow::Result<()> {
         .append(true)
         .open(backups.join("deletions.jsonl"))?;
     writeln!(log, "{}", serde_json::to_string(&entry)?)?;
-    Ok(())
-}
-/// API keys and paired devices are credentials, not history: a restore keeps
-/// them as they are now, so a Mac paired after the backup keeps uploading and a
-/// key revoked since stays revoked.
-async fn carry_tokens(prior: &FsPath, restored: &FsPath) -> anyhow::Result<()> {
-    use sqlx::{ConnectOptions, Connection};
-    if !prior.is_file() {
-        return Ok(());
-    }
-    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(restored)
-        .connect()
-        .await?;
-    let path = prior
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("the old state folder's path isn't UTF-8"))?;
-    sqlx::query("ATTACH DATABASE $1 AS prior")
-        .bind(path)
-        .execute(&mut conn)
-        .await?;
-    let mut tx = conn.begin().await?;
-    sqlx::query(
-        "INSERT INTO device_tokens(hash,name,prefixes,scopes,revoked) SELECT hash,name,prefixes,scopes,revoked FROM prior.device_tokens WHERE true \
-         ON CONFLICT(hash) DO UPDATE SET name=excluded.name, prefixes=excluded.prefixes, scopes=excluded.scopes, revoked=excluded.revoked",
-    )
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    sqlx::query("DETACH DATABASE prior")
-        .execute(&mut conn)
-        .await?;
-    conn.close().await?;
     Ok(())
 }
 fn copy_tree(from: &FsPath, to: &FsPath) -> anyhow::Result<()> {

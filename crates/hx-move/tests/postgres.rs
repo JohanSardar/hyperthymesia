@@ -36,7 +36,13 @@ async fn exercise(url: &str) -> Result<()> {
             .execute(&mut pg)
             .await?;
     }
-    let w = hx_store::window_at("2026-01-02T04:00:00Z".parse()?);
+    // A migration-10 database was written when windows were four hours long,
+    // and the mover copies its windows as they are.
+    let start: DateTime<Utc> = "2026-01-02T04:00:00Z".parse()?;
+    let w = hx_schema::Interval {
+        start,
+        end: start + chrono::Duration::hours(4),
+    };
     let mut originals = Vec::new();
     for (id, at, kind, hash, sensitivity) in [
         (

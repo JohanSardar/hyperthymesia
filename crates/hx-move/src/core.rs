@@ -110,6 +110,9 @@ pub async fn table_hash(store: &Store, table: &Table) -> Result<TableHash> {
                     Cell::Null
                 } else if matches!(kind, 'i' | 'b' | 't') {
                     Cell::Integer(row.try_get(i)?)
+                } else if *kind == 'r' {
+                    // A REAL column: hash the exact stored number, not a rounded text.
+                    Cell::Integer(row.try_get::<f64, _>(i)?.to_bits() as i64)
                 } else {
                     Cell::Text(row.try_get(i)?)
                 })
