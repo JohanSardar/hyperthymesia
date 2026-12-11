@@ -723,13 +723,20 @@ impl Broker {
         let mut after = None;
         let start = match args.get("from") {
             Some(Value::String(from)) if from.contains('#') => {
-                let (time, id) = from.split_once('#').unwrap_or_default();
+                // `<asked from>#<last record's start>#<last record's id>`: the
+                // asked range stays as it was, the rest only says where to go on.
+                let bad = || anyhow::anyhow!("from must be a time or a next_from value");
+                let mut parts = from.split('#');
+                let (Some(asked), Some(time), Some(id), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(bad());
+                };
+                let asked: DateTime<Utc> = serde_json::from_value(json!(asked))?;
                 let time: DateTime<Utc> = serde_json::from_value(json!(time))?;
-                let id: i64 = id
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("from must be a time or a next_from value"))?;
+                let id: i64 = id.parse().map_err(|_| bad())?;
                 after = Some((time.timestamp_micros(), id));
-                time
+                asked
             }
             Some(v) => serde_json::from_value(v.clone())?,
             None => self.window.start,
@@ -1612,7 +1619,13 @@ impl Broker {
                             }]}),
                         )
                     } else {
-                        Ok(json!({"evidence":self.project(id, &e).await?}))
+                        // A long screen-text record shows its first part
+                        // only: a cut answer like any other.
+                        let more = e.kind.as_str() == "text.snapshot"
+                            && e.payload["text"]
+                                .as_str()
+                                .is_some_and(|text| text_page(text, 0).1.is_some());
+                        Ok(json!({"truncated":more,"evidence":self.project(id, &e).await?}))
                     }
                 }
             }
@@ -1725,7 +1738,12 @@ impl Broker {
                                             .filter(|(_, c)| *c == '\n')
                                             .last()
                                             .map_or(0, |(i, _)| i + 1);
-                                        if let Some(page) = text_page_projection(&e, line) {
+                                        // A line longer than a page: start
+                                        // at the match itself.
+                                        let shown = text_page(body, line).0.chars().count();
+                                        let start =
+                                            if line + shown > before { line } else { before };
+                                        if let Some(page) = text_page_projection(&e, start) {
                                             item.text = page;
                                         }
                                     }
@@ -1739,7 +1757,10 @@ impl Broker {
                         if size + cost > MAX_RESULT_BYTES / 2 && !selected.is_empty() {
                             next_from = after.map(|(at, id)| {
                                 format!(
-                                    "{}#{id}",
+                                    "{}#{}#{id}",
+                                    range
+                                        .start
+                                        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
                                     DateTime::from_timestamp_micros(at)
                                         .unwrap_or(range.start)
                                         .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
