@@ -54,6 +54,10 @@ define_class!(
         }
     }
 );
+/// `ScreenStream::start` errors that mean there is no window to capture, as
+/// opposed to capture itself failing.
+pub const NO_WINDOW_BOUNDS: &str = "focused window bounds unavailable";
+pub const NO_MATCHING_WINDOW: &str = "no matching focused window";
 pub struct ScreenStream {
     stream: Retained<SCStream>,
     _output: Retained<Output>,
@@ -87,7 +91,7 @@ impl ScreenStream {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let pid = focus.pid;
         let title = focus.title.clone();
-        let bounds = window_bounds(focus).ok_or("focused window bounds unavailable")?;
+        let bounds = window_bounds(focus).ok_or(NO_WINDOW_BOUNDS)?;
         let block = RcBlock::new(
             move |content: *mut SCShareableContent, error: *mut NSError| {
                 let result = (|| -> Result<_, String> {
@@ -117,7 +121,7 @@ impl ScreenStream {
                             bounds,
                             title.as_deref(),
                         )
-                        .ok_or("no matching focused window")?;
+                        .ok_or(NO_MATCHING_WINDOW)?;
                         let window = windows.objectAtIndex(index);
                         let display = content
                             .displays()

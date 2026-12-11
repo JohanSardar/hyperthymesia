@@ -28,7 +28,18 @@ impl CaptureSwitch {
 struct Session {
     stream: ScreenStream,
     focus: Focus,
+    /// Where the window was when the stream started; kept only for a window
+    /// without a title, which nothing else tells apart from its siblings.
+    frame: Option<[i64; 4]>,
     stills: StillFrames<Frame>,
+}
+impl Session {
+    /// Whether `now` is still the window this stream was started on.
+    fn shows(&self, now: Option<&Focus>) -> bool {
+        now == Some(&self.focus)
+            && (self.focus.title.is_some()
+                || now.and_then(hx_macos_sys::window_frame) == self.frame)
+    }
 }
 /// The interval owns the latest approved sample independently of SCK arrivals.
 struct StillFrames<T> {
@@ -82,25 +93,27 @@ fn run_inner(
     let mut last_health = Instant::now() - Duration::from_secs(45);
     let mut last_screen = None;
     let mut retry = Instant::now() - Duration::from_secs(60);
+    // An untitled front window that the screen cannot be read from, such as
+    // the desktop or a system panel: nothing to read, not a broken recorder.
+    let mut unreadable: Option<Focus> = None;
     while !stop.load(Ordering::Relaxed) {
         let mut focus = context.lock().expect("capture context").clone();
         if let Some(f) = focus.as_mut() {
             f.title = hx_macos_sys::window_title(f);
         }
         let screen = hx_macos_sys::permissions().screen;
-        let active = capture_active(
-            hx_macos_sys::idle_seconds(),
-            config.idle_threshold_s,
+        let active = screen_showing(
             hx_macos_sys::session_locked().unwrap_or(true),
             hx_macos_sys::display_asleep(),
         );
+        if unreadable.is_some() && unreadable != focus {
+            unreadable = None;
+        }
         let allowed = active
             && !control.is_paused()
             && !hx_macos_sys::secure_input()
             && screen
-            && focus
-                .as_ref()
-                .is_some_and(|f| policy.allows_focus(f) && f.title.is_some());
+            && focus.as_ref().is_some_and(|f| policy.allows_focus(f));
         if health_due(last_health.elapsed(), last_screen, screen) {
             last_health = Instant::now();
             last_screen = Some(screen);
@@ -132,7 +145,7 @@ fn run_inner(
             let granted = screen;
             let status = if !granted {
                 CollectorStatus::PermissionDenied
-            } else if !allowed {
+            } else if !allowed || unreadable.is_some() {
                 CollectorStatus::Paused
             } else if failure.is_none() {
                 CollectorStatus::Running
@@ -143,6 +156,8 @@ fn run_inner(
                 "Screen Recording permission is off. Enable it in System Settings > Privacy & Security > Screen Recording.".into()
             } else if !allowed {
                 "Screenshots are paused.".into()
+            } else if unreadable.is_some() {
+                UNREADABLE.into()
             } else {
                 failure.clone().unwrap_or_else(|| {
                     "Reading foreground screen text; images are never saved.".into()
@@ -157,9 +172,7 @@ fn run_inner(
                 session.as_ref().map_or(0, |s| s.stream.dropped()),
             )?;
         }
-        let changed = session
-            .as_ref()
-            .is_some_and(|s| focus.as_ref() != Some(&s.focus));
+        let changed = session.as_ref().is_some_and(|s| !s.shows(focus.as_ref()));
         if !allowed || changed {
             session = None;
         }
@@ -171,9 +184,35 @@ fn run_inner(
                         session = Some(Session {
                             stream,
                             focus: f.clone(),
+                            frame: f
+                                .title
+                                .is_none()
+                                .then(|| hx_macos_sys::window_frame(f))
+                                .flatten(),
                             stills: StillFrames::new(),
                         });
+                        unreadable = None;
                         last_hash.clear();
+                    }
+                    Err(error)
+                        if f.title.is_none()
+                            && [
+                                hx_macos_sys::NO_WINDOW_BOUNDS,
+                                hx_macos_sys::NO_MATCHING_WINDOW,
+                            ]
+                            .contains(&error.as_str()) =>
+                    {
+                        if unreadable.is_none() {
+                            send_health(
+                                &mut producer,
+                                &tx,
+                                &live,
+                                CollectorStatus::Paused,
+                                UNREADABLE.into(),
+                                0,
+                            )?;
+                        }
+                        unreadable = Some(f.clone());
                     }
                     Err(error) => {
                         failure = Some(error.clone());
@@ -198,12 +237,10 @@ fn run_inner(
                     // The page address comes from the main loop; compare the rest.
                     f.url.clone_from(&s.focus.url);
                 }
-                if now.as_ref() != Some(&s.focus)
+                if !s.shows(now.as_ref())
                     || control.is_paused()
                     || hx_macos_sys::secure_input()
-                    || !capture_active(
-                        hx_macos_sys::idle_seconds(),
-                        config.idle_threshold_s,
+                    || !screen_showing(
                         hx_macos_sys::session_locked().unwrap_or(true),
                         hx_macos_sys::display_asleep(),
                     )
@@ -225,13 +262,11 @@ fn run_inner(
                 // The page address comes from the main loop; compare the rest.
                 f.url.clone_from(&s.focus.url);
             }
-            if now.as_ref() != Some(&s.focus)
+            if !s.shows(now.as_ref())
                 || control.is_paused()
                 || hx_macos_sys::secure_input()
                 || !hx_macos_sys::permissions().screen
-                || !capture_active(
-                    hx_macos_sys::idle_seconds(),
-                    config.idle_threshold_s,
+                || !screen_showing(
                     hx_macos_sys::session_locked().unwrap_or(true),
                     hx_macos_sys::display_asleep(),
                 )
@@ -242,12 +277,10 @@ fn run_inner(
                 continue;
             }
             let profile = Profile::select(hx_macos_sys::power(), &config);
-            let cadence = config.still_cadence_s.max(match profile {
-                Profile::Full => 1,
-                Profile::Balanced => 30,
-                Profile::Saver => 120,
-            });
-            if let Some(frame) = s.stills.take_sample(Instant::now(), cadence) {
+            if let Some(frame) = s
+                .stills
+                .take_sample(Instant::now(), profile.screen_text_pace_s())
+            {
                 // Encoding, hashing and OCR happen only for the selected frame.
                 let nanos = frame.nanos;
                 let bytes = frame.jpeg().map_err(anyhow::Error::msg)?;
@@ -257,7 +290,7 @@ fn run_inner(
                     continue;
                 }
                 let mut payload = crate::screen_text::recognize(&s.focus, bytes, &engine, || {
-                    hx_macos_sys::window_text(&s.focus, 256, Duration::from_millis(150), 65536)
+                    hx_macos_sys::window_text(&s.focus)
                 })?;
                 // Recognition may outlive a focus, pause, or policy change.
                 let mut now = hx_macos_sys::frontmost();
@@ -266,13 +299,11 @@ fn run_inner(
                     // The page address comes from the main loop; compare the rest.
                     f.url.clone_from(&s.focus.url);
                 }
-                if now.as_ref() != Some(&s.focus)
+                if !s.shows(now.as_ref())
                     || control.is_paused()
                     || hx_macos_sys::secure_input()
                     || !hx_macos_sys::permissions().screen
-                    || !capture_active(
-                        hx_macos_sys::idle_seconds(),
-                        config.idle_threshold_s,
+                    || !screen_showing(
                         hx_macos_sys::session_locked().unwrap_or(true),
                         hx_macos_sys::display_asleep(),
                     )
@@ -427,6 +458,8 @@ pub(crate) fn run(
     }
 }
 
+const UNREADABLE: &str =
+    "The front window has no title and shows nothing the screen can be read from.";
 const RESTART_MIN: Duration = Duration::from_secs(15);
 const RESTART_MAX: Duration = Duration::from_secs(300);
 /// A capture that ran this long before failing restarts at the minimum delay.
@@ -436,8 +469,10 @@ fn next_backoff(current: Duration) -> Duration {
     (current * 2).min(RESTART_MAX)
 }
 
-fn capture_active(idle_s: f64, threshold_s: u32, locked: bool, asleep: bool) -> bool {
-    idle_s.is_finite() && idle_s < threshold_s as f64 && !locked && !asleep
+/// The screen can be read while it is unlocked and lit, whether or not a key
+/// or the mouse was touched: reading and watching are activity too.
+fn screen_showing(locked: bool, asleep: bool) -> bool {
+    !locked && !asleep
 }
 #[cfg(test)]
 fn still_trigger(previous_hash: &str, hash: &str) -> Option<StillTrigger> {
@@ -500,8 +535,7 @@ mod statechart_regressions {
                 selected.len()
             );
         }
-        let cadence = Config::default().still_cadence_s;
-        assert_eq!(cadence, 60);
+        let cadence = 60;
         assert_eq!(
             still_trigger("", "initial"),
             Some(StillTrigger::FocusChange)
@@ -540,12 +574,10 @@ mod statechart_regressions {
         );
     }
     #[test]
-    fn idle_locked_and_sleeping_devices_suppress_media() {
-        assert!(capture_active(10., 300, false, false));
-        assert!(!capture_active(300., 300, false, false));
-        assert!(!capture_active(0., 300, true, false));
-        assert!(!capture_active(0., 300, false, true));
-        assert!(!capture_active(f64::NAN, 300, false, false));
+    fn locked_and_sleeping_screens_suppress_media() {
+        assert!(screen_showing(false, false));
+        assert!(!screen_showing(true, false));
+        assert!(!screen_showing(false, true));
     }
     #[test]
     fn screen_permission_loss_is_reported_before_heartbeat() {

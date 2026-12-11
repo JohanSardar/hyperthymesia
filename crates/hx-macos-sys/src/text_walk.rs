@@ -14,8 +14,10 @@ fn secure(node: &impl Node) -> bool {
     node.string("AXSubrole").as_deref() == Some("AXSecureTextField")
 }
 
-pub(crate) fn walk<N: Node>(root: N, node_cap: usize, deadline: Duration, byte_cap: usize) -> Text {
-    if node_cap == 0 || byte_cap == 0 || deadline.is_zero() {
+/// One read is bounded by time and by bytes of text, never by a count of
+/// elements: a busy window is read as far as the deadline allows.
+pub(crate) fn walk<N: Node>(root: N, deadline: Duration, byte_cap: usize) -> Text {
+    if byte_cap == 0 || deadline.is_zero() {
         return Text {
             text: String::new(),
             truncated: true,
@@ -24,16 +26,13 @@ pub(crate) fn walk<N: Node>(root: N, node_cap: usize, deadline: Duration, byte_c
     }
     let start = Instant::now();
     // Search breadth first using roles only. Browser chrome must not spend the
-    // page's text/node budget before AXWebArea is even reached. Reserve most of
+    // page's text budget before AXWebArea is even reached. Reserve most of
     // the deadline for collecting content, even in a pathological native tree.
     let mut queue = VecDeque::from([root.clone()]);
     let mut web = Vec::new();
-    let mut searched = 0;
-    let search_cap = node_cap.max(1024);
     let mut discovery_clipped = false;
-    while !queue.is_empty() && searched < search_cap && start.elapsed() < deadline / 3 {
+    while !queue.is_empty() && start.elapsed() < deadline / 3 {
         let node = queue.pop_front().expect("nonempty queue");
-        searched += 1;
         if secure(&node) {
             continue;
         }
@@ -41,7 +40,7 @@ pub(crate) fn walk<N: Node>(root: N, node_cap: usize, deadline: Duration, byte_c
             web.push(node);
             continue;
         }
-        let (children, clipped) = node.children(search_cap.saturating_sub(searched + queue.len()));
+        let (children, clipped) = node.children(usize::MAX);
         discovery_clipped |= clipped;
         queue.extend(children);
     }
@@ -58,8 +57,7 @@ pub(crate) fn walk<N: Node>(root: N, node_cap: usize, deadline: Duration, byte_c
     };
     let mut last_line = String::new();
     while let Some((node, chrome)) = stack.pop() {
-        if result.nodes >= node_cap || start.elapsed() >= deadline || result.text.len() >= byte_cap
-        {
+        if start.elapsed() >= deadline || result.text.len() >= byte_cap {
             result.truncated = true;
             break;
         }
@@ -97,7 +95,7 @@ pub(crate) fn walk<N: Node>(root: N, node_cap: usize, deadline: Duration, byte_c
                 }
             }
         }
-        let (children, clipped) = node.children(node_cap.saturating_sub(result.nodes));
+        let (children, clipped) = node.children(usize::MAX);
         result.truncated |= clipped;
         stack.extend(children.into_iter().rev().map(|n| (n, chrome)));
     }
@@ -162,7 +160,7 @@ mod tests {
             ],
             ..Fake::default()
         };
-        let result = walk(root, 16, Duration::from_secs(1), 100);
+        let result = walk(root, Duration::from_secs(1), 40);
         assert!(
             result
                 .text
@@ -188,7 +186,7 @@ mod tests {
             ],
             ..Fake::default()
         };
-        let result = walk(root, 100, Duration::from_secs(1), 1000);
+        let result = walk(root, Duration::from_secs(1), 1000);
         assert_eq!(result.text, "Close\nBody\nNext\n");
         assert!(!result.truncated);
     }
@@ -218,16 +216,16 @@ mod tests {
                 ..Fake::default()
             };
         }
-        let result = walk(content, 64, Duration::from_secs(1), 100);
+        let result = walk(content, Duration::from_secs(1), 100);
         assert_eq!(result.text, "Value body\nDescription body\n");
         assert!(!result.truncated);
     }
     #[test]
     fn utf8_and_zero_budgets_are_bounded() {
-        let result = walk(label("ééé"), 10, Duration::from_secs(1), 5);
+        let result = walk(label("ééé"), Duration::from_secs(1), 5);
         assert_eq!(result.text, "éé");
         assert!(result.truncated);
-        assert!(walk(label("text"), 0, Duration::from_secs(1), 100).truncated);
-        assert!(walk(label("text"), 10, Duration::ZERO, 100).truncated);
+        assert!(walk(label("text"), Duration::from_secs(1), 0).truncated);
+        assert!(walk(label("text"), Duration::ZERO, 100).truncated);
     }
 }

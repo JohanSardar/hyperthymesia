@@ -167,7 +167,13 @@ fn io_worker_recording(
                 if let Err(e)=envelope.validate() {eprintln!("dropped invalid {} record: {e}",envelope.kind.as_str());if let Some(reply)=reply {let _=reply.send(false);}continue;}
                 let result=crate::policy::persist(&mut outbox,&policy,focus.as_ref(),secure,&envelope,&blobs);if let Some(reply)=reply {let _=reply.send(matches!(&result,Ok(true)));}
                 if let Err(e)=result {eprintln!("outbox: {e}");stop.store(true,Ordering::Relaxed);return Err(e);}},None=>break},
-            ()=tokio::time::sleep_until(next)=>{if let Err(e)=uploader.once(&mut outbox).await {eprintln!("upload retained for retry: {e}");}latest_health.insert("upload".into(),upload_health(&outbox)?);save_health(&dir,&latest_health)?;next=tokio::time::Instant::now()+uploader.delay();}
+            ()=tokio::time::sleep_until(next)=>{
+                let sent=uploader.once(&mut outbox).await;
+                if let Err(e)=&sent {eprintln!("upload retained for retry: {e}");}
+                latest_health.insert("upload".into(),upload_health(&outbox)?);save_health(&dir,&latest_health)?;
+                // A backlog from a stretch without the server goes up batch after
+                // batch, so the activity behind it arrives without a long wait.
+                next=tokio::time::Instant::now()+if matches!(sent, Ok(true)) && outbox.full_batch_waiting()? {Duration::ZERO} else {uploader.delay()};}
         }}
         Ok(())
     })
@@ -419,6 +425,8 @@ pub fn run(options: RunOptions) -> Result<()> {
         menu.set_paired(!cfg.token.is_empty());
         menu.update(None);
     }
+    // Nothing but health is recorded until the server's Recording switch is
+    // known: its answer, or what it last said when it cannot be reached.
     let recording = Arc::new(AtomicBool::new(options.dry_run));
     let (tx, rx) = tokio::sync::mpsc::channel(1024);
     let (companion_tx, companion_rx) = mpsc::sync_channel(128);
@@ -514,7 +522,7 @@ pub fn run(options: RunOptions) -> Result<()> {
     let start = Instant::now();
     let mut last_tick = Instant::now() - Duration::from_secs(1);
     let mut last_health = Instant::now() - Duration::from_secs(45);
-    let mut last_text = Instant::now();
+    let mut last_text_at = Instant::now();
     let mut focus: Option<Focus> = None;
     let mut focus_span: Option<Envelope> = None;
     let mut presence_span: Option<Envelope> = None;
@@ -737,7 +745,7 @@ pub fn run(options: RunOptions) -> Result<()> {
                             focus_span = Some(span);
                             focus = Some(activated);
                             ax_observer = focus.as_ref().and_then(hx_macos_sys::AxObserver::new);
-                            last_text = Instant::now() - Duration::from_secs(3600);
+                            last_text_at = Instant::now() - Duration::from_secs(3600);
                             last_text_hash.clear();
                         }
                     }
@@ -866,7 +874,7 @@ pub fn run(options: RunOptions) -> Result<()> {
                     }
                     focus = current;
                     *capture_context.lock().expect("capture context") = focus.clone();
-                    last_text = Instant::now() - Duration::from_secs(3600);
+                    last_text_at = Instant::now() - Duration::from_secs(3600);
                     last_text_hash.clear();
                 }
             }
@@ -904,9 +912,9 @@ pub fn run(options: RunOptions) -> Result<()> {
             }
             let profile = Profile::select(hx_macos_sys::power(), &cfg);
             if content_allowed
-                && last_text.elapsed() >= Duration::from_secs(profile.text_interval())
+                && last_text_at.elapsed() >= Duration::from_secs(profile.screen_text_pace_s())
             {
-                last_text = Instant::now();
+                last_text_at = Instant::now();
                 if let Some(f) = &focus
                     && ax
                         .request

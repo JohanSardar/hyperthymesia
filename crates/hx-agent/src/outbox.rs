@@ -36,6 +36,19 @@ impl Outbox {
         // Additive migration: never rewrite existing events, pending batches or blobs.
         db.execute_batch("CREATE TABLE IF NOT EXISTS ocr_queue (sha TEXT PRIMARY KEY, connector TEXT NOT NULL, device TEXT, display TEXT, app TEXT, captured INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, available INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS ocr_history (sha TEXT PRIMARY KEY, connector TEXT NOT NULL, device TEXT, display TEXT, app TEXT, captured INTEGER NOT NULL, engine_version TEXT NOT NULL, perceptual_hash TEXT NOT NULL);")?;
+        // Health pings are counted apart from records of what the person did, so a
+        // long stretch without the server cannot fill the queue with pings and
+        // push activity out. A queue from an older build is sorted once.
+        db.execute_batch("CREATE TABLE IF NOT EXISTS health_events (identity TEXT PRIMARY KEY, bytes INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS health_events_version (version INTEGER PRIMARY KEY);")?;
+        if db.query_row("SELECT COUNT(*) FROM health_events_version", [], |r| {
+            r.get::<_, i64>(0)
+        })? == 0
+        {
+            let tx = db.unchecked_transaction()?;
+            tx.execute("INSERT OR IGNORE INTO health_events(identity,bytes) SELECT identity,bytes FROM events WHERE json_extract(CAST(json AS TEXT),'$.kind')='collector.health' AND COALESCE(json_extract(CAST(json AS TEXT),'$.coverage.scope'),'')<>'media_evicted' AND identity NOT IN (SELECT identity FROM reserved_events)", [])?;
+            tx.execute("INSERT INTO health_events_version VALUES(1)", [])?;
+            tx.commit()?;
+        }
         // Migrate the outstanding history once. New checkpoints survive acknowledgments.
         if db.query_row("SELECT COUNT(*) FROM checkpoint_version", [], |r| {
             r.get::<_, i64>(0)
@@ -78,13 +91,20 @@ impl Outbox {
         {
             return Ok(vec![]);
         }
-        let used: u64 = tx.query_row("SELECT COALESCE(SUM(bytes),0) FROM events WHERE identity NOT IN (SELECT identity FROM reserved_events)", [], |r| {
-            r.get::<_, i64>(0)
-        })? as u64;
-        ensure!(
-            used + json.len() as u64 <= self.event_budget,
-            BudgetRejected("event_budget")
-        );
+        // Each of the two kinds has the whole event budget to itself.
+        let health = envelope.kind.as_str() == "collector.health";
+        let (activity_used, health_used) = queued_bytes(&tx)?;
+        if health {
+            ensure!(
+                health_used + json.len() as u64 <= self.event_budget,
+                BudgetRejected("health_budget")
+            );
+        } else {
+            ensure!(
+                activity_used + json.len() as u64 <= self.event_budget,
+                BudgetRejected("event_budget")
+            );
+        }
         for (reference, data) in blobs {
             ensure!(envelope.blobs.contains(reference), "unreferenced blob");
             ensure!(
@@ -241,17 +261,20 @@ impl Outbox {
             params![envelope.observation_id.to_string(), json, json.len() as i64],
         )?;
         let id = tx.last_insert_rowid();
+        if health {
+            tx.execute(
+                "INSERT INTO health_events(identity,bytes) VALUES(?,?)",
+                params![envelope.observation_id.to_string(), json.len() as i64],
+            )?;
+        }
         for b in &envelope.blobs {
             tx.execute(
                 "INSERT INTO refs(event,sha) VALUES(?,?)",
                 params![id, b.sha256],
             )?;
         }
-        let used: i64 = tx.query_row("SELECT COALESCE(SUM(bytes),0) FROM events WHERE identity NOT IN (SELECT identity FROM reserved_events)", [], |r| {
-            r.get(0)
-        })?;
         ensure!(
-            used as u64 <= self.event_budget,
+            queued_bytes(&tx)?.0 <= self.event_budget,
             BudgetRejected("eviction_loss_budget")
         );
         checkpoint(&tx, &envelope)?;
@@ -267,7 +290,11 @@ impl Outbox {
                 let Some(reason) = error.downcast_ref::<BudgetRejected>() else {
                     return Err(error);
                 };
-                self.record_capture_loss(envelope, reason.0)?;
+                // A ping that does not fit is not activity: it takes none of
+                // the space kept for reporting lost activity.
+                if reason.0 != "health_budget" {
+                    self.record_capture_loss(envelope, reason.0)?;
+                }
                 Ok(false)
             }
         }
@@ -494,6 +521,14 @@ impl Outbox {
         )?;
         Ok(Some(batch))
     }
+    /// Whether at least one more whole batch is waiting to upload.
+    pub fn full_batch_waiting(&self) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM events LIMIT 128)",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? >= 128)
+    }
     pub fn blob(&self, sha: &str) -> Result<Option<(String, Vec<u8>)>> {
         Ok(self
             .db
@@ -532,15 +567,17 @@ impl Outbox {
                 )?;
             }
         }
-        for e in batch.envelopes {
+        let sent: Vec<String> = batch
+            .envelopes
+            .iter()
+            .map(|e| e.observation_id.to_string())
+            .collect();
+        for e in &sent {
             tx.execute(
                 "DELETE FROM refs WHERE event IN (SELECT id FROM events WHERE identity=?)",
-                [e.observation_id.to_string()],
+                [e],
             )?;
-            tx.execute(
-                "DELETE FROM events WHERE identity=?",
-                [e.observation_id.to_string()],
-            )?;
+            tx.execute("DELETE FROM events WHERE identity=?", [e])?;
         }
         tx.execute(
             "DELETE FROM blobs WHERE sha NOT IN (SELECT sha FROM refs UNION SELECT sha FROM dead_letter_refs UNION SELECT sha FROM ocr_queue)",
@@ -550,6 +587,9 @@ impl Outbox {
             "DELETE FROM reserved_events WHERE identity NOT IN (SELECT identity FROM events)",
             [],
         )?;
+        for e in &sent {
+            tx.execute("DELETE FROM health_events WHERE identity=?", [e])?;
+        }
         tx.execute("DELETE FROM pending", [])?;
         tx.commit()?;
         Ok(())
@@ -594,6 +634,17 @@ impl Outbox {
     }
 }
 
+/// Bytes waiting to upload: records of what the person did, then health pings.
+/// The small reserve for loss summaries and restart closures is in neither.
+fn queued_bytes(tx: &Transaction<'_>) -> Result<(u64, u64)> {
+    let all: i64 = tx.query_row("SELECT COALESCE(SUM(bytes),0) FROM events WHERE identity NOT IN (SELECT identity FROM reserved_events)", [], |r| r.get(0))?;
+    let health: i64 = tx.query_row(
+        "SELECT COALESCE(SUM(bytes),0) FROM health_events",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(((all - health).max(0) as u64, health as u64))
+}
 fn allocate_sequence(tx: &Transaction<'_>, envelope: &mut Envelope) -> Result<()> {
     let last: Option<i64> = tx
         .query_row(
@@ -697,6 +748,61 @@ mod migration_tests {
     const LEGACY_SCHEMA: &str = r#"CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, identity TEXT UNIQUE NOT NULL, json BLOB NOT NULL, bytes INTEGER NOT NULL, created INTEGER NOT NULL DEFAULT (unixepoch())); CREATE TABLE IF NOT EXISTS blobs (sha TEXT PRIMARY KEY, media_type TEXT NOT NULL, data BLOB NOT NULL, bytes INTEGER NOT NULL, created INTEGER NOT NULL DEFAULT(unixepoch())); CREATE TABLE IF NOT EXISTS refs (event INTEGER NOT NULL, sha TEXT NOT NULL, PRIMARY KEY(event,sha)); CREATE TABLE IF NOT EXISTS pending (singleton INTEGER PRIMARY KEY CHECK(singleton=1), json BLOB NOT NULL); CREATE TABLE IF NOT EXISTS losses (id INTEGER PRIMARY KEY, sha TEXT NOT NULL, bytes INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS sequences (connector TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS reserved_events (identity TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS open_intervals (connector TEXT NOT NULL, source_key TEXT NOT NULL, json BLOB NOT NULL, PRIMARY KEY(connector,source_key)); CREATE TABLE IF NOT EXISTS observed (connector TEXT PRIMARY KEY, json BLOB NOT NULL); CREATE TABLE IF NOT EXISTS checkpoint_version (version INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS dead_letters (identity TEXT PRIMARY KEY, batch_id TEXT NOT NULL, json BLOB NOT NULL, reason TEXT NOT NULL, rejected_at INTEGER NOT NULL DEFAULT(unixepoch())); CREATE TABLE IF NOT EXISTS dead_letter_refs (identity TEXT NOT NULL, sha TEXT NOT NULL, PRIMARY KEY(identity,sha));"#;
+
+    #[test]
+    fn health_overflow_cannot_stop_capture_when_recovery_reserve_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut outbox = Outbox::open(&dir.path().join("outbox.sqlite"), 4_000, 8).unwrap();
+        let mut producer = crate::envelope::Producer::new("synthetic".into()).unwrap();
+        // The reserve can be occupied by restart closures and interruption gaps
+        // after repeated recorder restarts while the server is unreachable.
+        for i in 0..128 {
+            let mut gap = producer.calibration();
+            gap.source_key = SourceKey::new(format!("interruption:{i:03}"));
+            gap.kind = Kind::new("policy.gap");
+            gap.payload = serde_json::json!({"reason":"capture_interrupted","open":false});
+            gap.coverage = Some(Coverage {
+                scope: "capture_interrupted".into(),
+                completeness: Completeness::Unknown,
+            });
+            let tx = outbox.db.transaction().unwrap();
+            match insert_reserved(&tx, &mut gap) {
+                Ok(()) => tx.commit().unwrap(),
+                Err(e) if e.to_string() == "durable recovery reserve exhausted" => break,
+                Err(e) => panic!("could not seed a recovery gap: {e}"),
+            }
+        }
+        let mut ping = |i| {
+            producer.core(
+                format!("health:{i:03}"),
+                "0",
+                Operation::Observe,
+                CorePayload::CollectorHealth(CollectorHealth {
+                    collector: "media".into(),
+                    status: CollectorStatus::Running,
+                    last_sequence: None,
+                    last_observed_at: None,
+                    queue_age_ms: None,
+                    dropped: 0,
+                    detail: None,
+                }),
+            )
+        };
+        let rejected = (0..32)
+            .map(&mut ping)
+            .find(|event| match outbox.enqueue(event, &[]) {
+                Ok(_) => false,
+                Err(e) if e.to_string() == "health_budget" => true,
+                Err(e) => panic!("could not fill the health queue: {e}"),
+            })
+            .expect("health budget should fill");
+        let result = outbox.capture(&rejected, &[]);
+        assert!(
+            matches!(result, Ok(false)),
+            "health overflow should leave capture running, got {result:?}"
+        );
+        assert!(outbox.capture(&producer.calibration(), &[]).unwrap());
+    }
 
     #[test]
     fn pre_device_ocr_outbox_migration_keeps_every_existing_row() {

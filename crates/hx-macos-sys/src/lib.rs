@@ -284,6 +284,17 @@ fn window_bounds(focus: &Focus) -> Option<CGRect> {
     }
     Some(CGRect::new(point, dimensions))
 }
+/// Where the focused window is and how large, as whole points: the only thing
+/// that tells two windows of one app apart when neither has a title.
+pub fn window_frame(focus: &Focus) -> Option<[i64; 4]> {
+    let b = window_bounds(focus)?;
+    Some([
+        b.origin.x.round() as i64,
+        b.origin.y.round() as i64,
+        b.size.width.round() as i64,
+        b.size.height.round() as i64,
+    ])
+}
 pub fn window_title(focus: &Focus) -> Option<String> {
     enable_accessibility(focus);
     string_attr(&*focused_window(focus.pid)?, "AXTitle")
@@ -294,21 +305,21 @@ pub struct Text {
     pub truncated: bool,
     pub nodes: usize,
 }
-pub fn window_text(
-    focus: &Focus,
-    node_cap: usize,
-    deadline: Duration,
-    byte_cap: usize,
-) -> Option<Text> {
+/// The longest one read of a window's text may take.
+const WINDOW_TEXT_DEADLINE: Duration = Duration::from_millis(150);
+/// The most text one read of a window keeps.
+const WINDOW_TEXT_BYTES: usize = 64 * 1024;
+/// The focused window's text, read until it ends, the time is up or the text
+/// is full. `truncated` says whether the read was cut.
+pub fn window_text(focus: &Focus) -> Option<Text> {
     if secure_input() {
         return None;
     }
     enable_accessibility(focus);
     Some(text_walk::walk(
         focused_window(focus.pid)?,
-        node_cap,
-        deadline,
-        byte_cap,
+        WINDOW_TEXT_DEADLINE,
+        WINDOW_TEXT_BYTES,
     ))
 }
 impl text_walk::Node for CFRetained<AXUIElement> {
@@ -775,7 +786,7 @@ impl Drop for AxObserver {
 mod media;
 mod text_walk;
 mod window_match;
-pub use media::{Frame, ScreenStream};
+pub use media::{Frame, NO_MATCHING_WINDOW, NO_WINDOW_BOUNDS, ScreenStream};
 
 pub fn session_locked() -> Option<bool> {
     let dictionary = CGSessionCopyCurrentDictionary()?;
