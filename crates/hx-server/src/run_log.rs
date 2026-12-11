@@ -83,12 +83,12 @@ impl RunLog {
         let id: i64 = hx_store::retry_busy("start run record", |_| async {
             let mut tx = store.begin_write().await?;
             // A run that only waited (login in use, a limit) and spent nothing is the
-            // same run trying again: it keeps its row instead of adding one per wait.
+            // same run trying again: it keeps its row, start and log instead of adding one per wait.
             let waited: Option<i64> = sqlx::query_scalar("SELECT id FROM agent_runs WHERE kind=$1 AND job_id=$2 AND state='waiting' AND cost_usd IS NULL AND id=(SELECT max(id) FROM agent_runs WHERE kind=$1 AND job_id=$2)")
                 .bind(start.kind).bind(start.job_id).fetch_optional(&mut *tx).await?;
             if let Some(id) = waited {
-                sqlx::query("UPDATE agent_runs SET state='running',problem=NULL,finished_at=NULL,started_at=$2,provider=$3,model=$4,effort=$5,log='[]' WHERE id=$1")
-                    .bind(id).bind(Ts::now()).bind(provider).bind(start.model)
+                sqlx::query("UPDATE agent_runs SET state='running',problem=NULL,finished_at=NULL,provider=$2,model=$3,effort=$4 WHERE id=$1")
+                    .bind(id).bind(provider).bind(start.model)
                     .bind(Some(start.effort).filter(|e| !e.is_empty())).execute(&mut *tx).await?;
                 tx.commit().await?;
                 return Ok(id);

@@ -500,6 +500,16 @@ impl Store {
             .await?;
         Ok(())
     }
+    /// A catch-up job counts its tries against the data version it runs on,
+    /// so new data that arrived while it waited doesn't buy that data fresh tries.
+    pub async fn note_catch_up_generation(&self, job_id: i64, generation: i64) -> Result<()> {
+        sqlx::query("UPDATE jobs SET generation=$2 WHERE id=$1 AND kind='interpret' AND json_type(payload,'$.catch_up') IS NOT NULL")
+            .bind(job_id)
+            .bind(generation)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
     pub async fn finish_empty(&self, w: Interval, generation: i64) -> Result<bool> {
         Ok(sqlx::query("UPDATE windows SET empty_generation=$2,dirty=false WHERE start_at=$1 AND generation=$2")
             .bind(Ts::from(w.start)).bind(generation).execute(&self.pool).await?.rows_affected() == 1)

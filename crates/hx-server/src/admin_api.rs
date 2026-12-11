@@ -880,22 +880,25 @@ async fn erase_confirmed(
     // No log, no delete: the entry is written before anything goes.
     append_log(&store, json!({"at": Utc::now(), "action": "deleting", "start": range.start, "end": range.end, "backup": backup}))
         .map_err(failed)?;
-    let summary = store.erase(&scope).await.map_err(failed)?;
-    *STORAGE.lock().expect("storage cache") = None;
     // The agent's own tables have no times, so the tables of a connection
-    // that lost a record or a lookup may hold copies of what went. Those are
-    // emptied, and the agent fills them at its next setup; the rest stay.
-    let cleared = clear_agent_tables(&store, &summary.sources)
+    // that loses a record or a lookup may hold copies of what goes. Those are
+    // emptied first, while the range still says whose they are, so a failure
+    // here deletes nothing and a retry finds the same tables. The agent fills
+    // them again at its next setup; the rest stay.
+    let plan = store.erase_plan(&scope).await.map_err(failed)?;
+    let cleared = clear_agent_tables(&store, &plan.sources)
         .await
         .map_err(|error| {
             ApiError(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!(
-                    "The time was deleted, but the agent's own tables couldn't be emptied: {}",
+                    "Nothing was deleted: the agent's own tables couldn't be emptied: {}",
                     plain(&error)
                 ),
             )
         })?;
+    let summary = store.erase(&scope).await.map_err(failed)?;
+    *STORAGE.lock().expect("storage cache") = None;
     let entry = json!({"at": Utc::now(), "action": "deleted_range", "start": range.start, "end": range.end, "backup": backup, "removed": summary, "agent_tables_cleared": cleared});
     if let Err(error) = append_log(&store, entry.clone()) {
         tracing::error!(

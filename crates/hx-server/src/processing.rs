@@ -603,6 +603,11 @@ impl<P: Provider> Handler for Runner<P> {
                 }
                 let state = self.store.interpretation_state(w).await?;
                 ensure_settled(&self.store, w, state.generation).await?;
+                if catch_up {
+                    self.store
+                        .note_catch_up_generation(job.id, state.generation)
+                        .await?;
+                }
                 if revision24 {
                     // Jobs queued during the grace period may survive prolonged downtime.
                     if Utc::now() >= w.end + Duration::hours(48)

@@ -860,6 +860,13 @@ async fn run_limited(
         }
         return Ok(value);
     }
+    // fx's typed sign-in refusal comes first; its words can mention a status code.
+    if auth_refused(&value) {
+        return Err(auth_problem(&selection.provider).error(format!(
+            "fx {} refused the saved login or key",
+            selection.provider
+        )));
+    }
     let rate_limited = value["error"].to_string().to_lowercase();
     if rate_limit_named(&value)
         || rate_limited.contains("rate limit")
@@ -867,12 +874,6 @@ async fn run_limited(
         || rate_limited.contains("usage limit")
     {
         return Err(hx_jobs::Deferred::RateLimited.into());
-    }
-    if auth_refused(&value) {
-        return Err(auth_problem(&selection.provider).error(format!(
-            "fx {} refused the saved login or key",
-            selection.provider
-        )));
     }
     anyhow::bail!(
         "fx {} provider failed; check the selected model and {} login",

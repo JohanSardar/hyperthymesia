@@ -2862,3 +2862,42 @@ async fn source_off_during_run_defers_publication_and_next_start_is_free() {
     assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     f.close().await;
 }
+
+#[tokio::test]
+async fn issue105_catch_up_does_not_reset_failed_tries_for_the_generation_it_ran() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let f = Fixture::new().await;
+    let w = stale_sweep_window(&f.store, 8).await;
+    f.store.schedule_catch_up(Utc::now(), None).await.unwrap();
+    // Input arrives while the old request is queued, before its first try.
+    ingest(&f.store, vec![event("late-while-queued", 8)]).await;
+    f.store.normalize_window(w).await.unwrap();
+    hx_server::processing::compile_window(&f.store, w)
+        .await
+        .unwrap();
+    f.store.settle_inputs().await.unwrap();
+
+    let runner = hx_server::processing::Runner {
+        store: f.store.clone(),
+        provider: CountsFail(AtomicUsize::new(0)),
+    };
+    for _ in 0..7 {
+        f.store.make_jobs_due("ready", None).await.unwrap();
+        // An ordinary provider failure is expected.
+        let _ = hx_jobs::run_one(&f.store, &runner).await;
+    }
+    let spent = runner.provider.0.load(Ordering::SeqCst);
+    assert_eq!(
+        spent, 5,
+        "the provider spent all five tries on the newer input"
+    );
+    f.store.schedule_catch_up(Utc::now(), None).await.unwrap();
+    let _ = hx_jobs::run_one(&f.store, &runner).await;
+    assert_eq!(
+        runner.provider.0.load(Ordering::SeqCst),
+        spent,
+        "the same input ran after exhausting its tries"
+    );
+    f.close().await;
+}

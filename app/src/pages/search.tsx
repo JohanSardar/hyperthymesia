@@ -99,7 +99,7 @@ function SearchPage() {
   const [scope, setScope] = useState<Scope>("all")
   const [result, setResult] = useState<{ q: string; data?: FindResponse; error?: string }>()
   // Which list is reading on, and what went wrong the last time one did.
-  const [more, setMore] = useState<{ list?: "entries" | "records"; error?: string }>({})
+  const [more, setMore] = useState<{ q?: string; list?: "entries" | "records"; error?: string }>({})
   const [recent, setRecent] = useState(readRecent)
   const inputRef = useRef<HTMLInputElement>(null)
   const { open, sheet } = useCitations()
@@ -140,10 +140,12 @@ function SearchPage() {
     const next = result?.data?.next
     const from = list === "entries" ? next?.entries : next?.records
     if (from == null || more.list) return
-    setMore({ list })
+    setMore({ q, list })
+    // An answer that comes back after the search changed touches nothing.
+    const settle = (value: { error?: string }) => setMore((current) => (current.q === q ? { q, ...value } : current))
     dayApi.find(q, list === "entries" ? { entries: from as number } : { records: from as string }).then(
       (page) => {
-        setMore({})
+        settle({})
         // A slower answer for an earlier search is dropped.
         setResult((current) =>
           current?.q !== q || !current.data
@@ -158,7 +160,7 @@ function SearchPage() {
               },
         )
       },
-      (error: Error) => setMore({ error: error.message }),
+      (error: Error) => settle({ error: error.message }),
     )
   }
 
