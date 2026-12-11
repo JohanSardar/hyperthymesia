@@ -425,7 +425,7 @@ pub fn run(options: RunOptions) -> Result<()> {
         menu.set_paired(!cfg.token.is_empty());
         menu.update(None);
     }
-    let recording = Arc::new(AtomicBool::new(options.dry_run));
+    let recording = Arc::new(AtomicBool::new(options.dry_run || controls.last_enabled()));
     let (tx, rx) = tokio::sync::mpsc::channel(1024);
     let (companion_tx, companion_rx) = mpsc::sync_channel(128);
     let socket = if options.dry_run {
@@ -520,7 +520,7 @@ pub fn run(options: RunOptions) -> Result<()> {
     let start = Instant::now();
     let mut last_tick = Instant::now() - Duration::from_secs(1);
     let mut last_health = Instant::now() - Duration::from_secs(45);
-    let mut last_text = Instant::now();
+    let mut last_text_at = Instant::now();
     let mut focus: Option<Focus> = None;
     let mut focus_span: Option<Envelope> = None;
     let mut presence_span: Option<Envelope> = None;
@@ -530,6 +530,7 @@ pub fn run(options: RunOptions) -> Result<()> {
     let mut display_off = hx_macos_sys::display_asleep();
     let mut last_state = None;
     let mut last_text_hash = String::new();
+    let mut last_text = String::new();
     let ax = crate::accessibility::Worker::start();
     let mut ax_dropped = 0u64;
     let mut buckets = crate::input::Buckets::new(hx_macos_sys::continuous_nanos());
@@ -743,8 +744,9 @@ pub fn run(options: RunOptions) -> Result<()> {
                             focus_span = Some(span);
                             focus = Some(activated);
                             ax_observer = focus.as_ref().and_then(hx_macos_sys::AxObserver::new);
-                            last_text = Instant::now() - Duration::from_secs(3600);
+                            last_text_at = Instant::now() - Duration::from_secs(3600);
                             last_text_hash.clear();
+                            last_text.clear();
                         }
                     }
                     NativeEvent::Lock => locked = true,
@@ -872,8 +874,9 @@ pub fn run(options: RunOptions) -> Result<()> {
                     }
                     focus = current;
                     *capture_context.lock().expect("capture context") = focus.clone();
-                    last_text = Instant::now() - Duration::from_secs(3600);
+                    last_text_at = Instant::now() - Duration::from_secs(3600);
                     last_text_hash.clear();
+                    last_text.clear();
                 }
             }
             if tick
@@ -910,9 +913,9 @@ pub fn run(options: RunOptions) -> Result<()> {
             }
             let profile = Profile::select(hx_macos_sys::power(), &cfg);
             if content_allowed
-                && last_text.elapsed() >= Duration::from_secs(profile.screen_text_pace_s())
+                && last_text_at.elapsed() >= Duration::from_secs(profile.screen_text_pace_s())
             {
-                last_text = Instant::now();
+                last_text_at = Instant::now();
                 if let Some(f) = &focus
                     && ax
                         .request
@@ -929,10 +932,16 @@ pub fn run(options: RunOptions) -> Result<()> {
                 let payload = match sample.observation {
                     crate::accessibility::Observation::Text(text) => {
                         let hash = sha256_hex(text.text.as_bytes());
-                        if hash == last_text_hash {
+                        // A read cut short by its time limit stops at a different
+                        // element each time. One that only repeats the start of
+                        // the text already stored is the same capture, not a new one.
+                        if hash == last_text_hash
+                            || (text.truncated && last_text.starts_with(&text.text))
+                        {
                             continue;
                         }
                         last_text_hash = hash.clone();
+                        last_text.clone_from(&text.text);
                         CorePayload::TextSnapshot(TextSnapshot {
                             surface: sample.focus.bundle_id.clone(),
                             source: TextSource::Accessibility,

@@ -48,6 +48,9 @@ struct State {
     seen: Seen,
     /// Permissions as last seen, so a revocation is noticed across restarts.
     granted: Option<Granted>,
+    /// The server's Recording switch as last heard, so a restart while the
+    /// server cannot be reached keeps the person's choice. `None`: never heard.
+    enabled: Option<bool>,
 }
 
 /// One desktop notification: id, title, body and what a click opens.
@@ -66,14 +69,18 @@ pub struct Controls {
 impl Controls {
     pub fn load(dir: &Path) -> Self {
         let path = dir.join("recording.json");
-        let state = std::fs::read(&path)
+        let state: State = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         let this = Self {
             path: Arc::new(path),
+            server_switch: Arc::new(std::sync::atomic::AtomicU8::new(match state.enabled {
+                None => 0,
+                Some(true) => 1,
+                Some(false) => 2,
+            })),
             state: Arc::new(Mutex::new(state)),
-            server_switch: Arc::default(),
             permission_notices: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         };
         this.apply();
@@ -95,6 +102,13 @@ impl Controls {
         crate::policy::set_never_record(
             &self.state.lock().expect("recording controls").never_record,
         );
+    }
+    /// Whether the server's Recording switch was on when last heard. Before
+    /// the server has ever answered, nothing but health is recorded.
+    pub fn last_enabled(&self) -> bool {
+        self.server_switch
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 1
     }
     /// True only once the server has said its Recording switch is off.
     pub fn switched_off(&self) -> bool {
@@ -364,6 +378,7 @@ pub async fn sync(
             }
             if let Some(enabled) = value["enabled"].as_bool() {
                 recording.store(enabled, Ordering::Relaxed);
+                controls.with(|s| s.enabled = Some(enabled));
                 controls
                     .server_switch
                     .store(if enabled { 1 } else { 2 }, Ordering::Relaxed);
