@@ -355,12 +355,16 @@ pub(crate) async fn inspect_with(
             return auth_problem(provider)
                 .error(format!("fx {provider} refused the saved login or key"));
         }
+        // While fx waits out a limit it reports it only as a stderr notice, with no type.
         let text = format!(
             "{} {}",
             String::from_utf8_lossy(&response.stdout),
             String::from_utf8_lossy(&response.stderr)
         );
-        if text.to_lowercase().contains("usage limit") || text.contains("429") {
+        if serde_json::from_slice::<Value>(&response.stdout).is_ok_and(|v| rate_limit_named(&v))
+            || text.to_lowercase().contains("usage limit")
+            || text.contains("429")
+        {
             hx_jobs::Deferred::RateLimited.into()
         } else {
             anyhow::anyhow!("provider request failed")
@@ -396,6 +400,10 @@ fn auth_refused(value: &Value) -> bool {
             Some("MissingCredentials" | "CredentialStorageUnavailable")
         )
         || value["code"] == "AuthenticationRejected"
+}
+/// fx's own type name for a provider rate limit, where it gives one.
+fn rate_limit_named(value: &Value) -> bool {
+    value["error"] == "RateLimited" || value["code"] == "RateLimited"
 }
 /// A gateway signs in with a key; the subscriptions with a saved login.
 fn auth_problem(provider: &str) -> crate::run_log::Problem {
@@ -853,7 +861,8 @@ async fn run_limited(
         return Ok(value);
     }
     let rate_limited = value["error"].to_string().to_lowercase();
-    if rate_limited.contains("rate limit")
+    if rate_limit_named(&value)
+        || rate_limited.contains("rate limit")
         || rate_limited.contains("429")
         || rate_limited.contains("usage limit")
     {
