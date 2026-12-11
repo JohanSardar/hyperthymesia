@@ -294,21 +294,21 @@ pub struct Text {
     pub truncated: bool,
     pub nodes: usize,
 }
-pub fn window_text(
-    focus: &Focus,
-    node_cap: usize,
-    deadline: Duration,
-    byte_cap: usize,
-) -> Option<Text> {
+/// The longest one read of a window's text may take.
+const WINDOW_TEXT_DEADLINE: Duration = Duration::from_millis(150);
+/// The most text one read of a window keeps.
+const WINDOW_TEXT_BYTES: usize = 64 * 1024;
+/// The focused window's text, read until it ends, the time is up or the text
+/// is full. `truncated` says whether the read was cut.
+pub fn window_text(focus: &Focus) -> Option<Text> {
     if secure_input() {
         return None;
     }
     enable_accessibility(focus);
     Some(text_walk::walk(
         focused_window(focus.pid)?,
-        node_cap,
-        deadline,
-        byte_cap,
+        WINDOW_TEXT_DEADLINE,
+        WINDOW_TEXT_BYTES,
     ))
 }
 impl text_walk::Node for CFRetained<AXUIElement> {

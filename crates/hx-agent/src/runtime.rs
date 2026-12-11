@@ -167,7 +167,13 @@ fn io_worker_recording(
                 if let Err(e)=envelope.validate() {eprintln!("dropped invalid {} record: {e}",envelope.kind.as_str());if let Some(reply)=reply {let _=reply.send(false);}continue;}
                 let result=crate::policy::persist(&mut outbox,&policy,focus.as_ref(),secure,&envelope,&blobs);if let Some(reply)=reply {let _=reply.send(matches!(&result,Ok(true)));}
                 if let Err(e)=result {eprintln!("outbox: {e}");stop.store(true,Ordering::Relaxed);return Err(e);}},None=>break},
-            ()=tokio::time::sleep_until(next)=>{if let Err(e)=uploader.once(&mut outbox).await {eprintln!("upload retained for retry: {e}");}latest_health.insert("upload".into(),upload_health(&outbox)?);save_health(&dir,&latest_health)?;next=tokio::time::Instant::now()+uploader.delay();}
+            ()=tokio::time::sleep_until(next)=>{
+                let sent=uploader.once(&mut outbox).await;
+                if let Err(e)=&sent {eprintln!("upload retained for retry: {e}");}
+                latest_health.insert("upload".into(),upload_health(&outbox)?);save_health(&dir,&latest_health)?;
+                // A backlog from a stretch without the server goes up batch after
+                // batch, so the activity behind it arrives without a long wait.
+                next=tokio::time::Instant::now()+if matches!(sent, Ok(true)) && outbox.full_batch_waiting()? {Duration::ZERO} else {uploader.delay()};}
         }}
         Ok(())
     })
@@ -904,7 +910,7 @@ pub fn run(options: RunOptions) -> Result<()> {
             }
             let profile = Profile::select(hx_macos_sys::power(), &cfg);
             if content_allowed
-                && last_text.elapsed() >= Duration::from_secs(profile.text_interval())
+                && last_text.elapsed() >= Duration::from_secs(profile.screen_text_pace_s())
             {
                 last_text = Instant::now();
                 if let Some(f) = &focus

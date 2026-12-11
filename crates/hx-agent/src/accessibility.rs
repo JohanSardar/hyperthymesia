@@ -97,10 +97,7 @@ impl Worker {
                     continue;
                 }
                 let observation = match request {
-                    Request::Text(ref f) => {
-                        hx_macos_sys::window_text(f, 256, Duration::from_millis(150), 65536)
-                            .map(Observation::Text)
-                    }
+                    Request::Text(ref f) => hx_macos_sys::window_text(f).map(Observation::Text),
                     Request::Click(_, input) => hx_macos_sys::hit_test(focus, input.x, input.y)
                         .map(|hit| {
                             Observation::Click(

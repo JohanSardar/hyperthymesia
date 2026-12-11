@@ -36,6 +36,19 @@ impl Outbox {
         // Additive migration: never rewrite existing events, pending batches or blobs.
         db.execute_batch("CREATE TABLE IF NOT EXISTS ocr_queue (sha TEXT PRIMARY KEY, connector TEXT NOT NULL, device TEXT, display TEXT, app TEXT, captured INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, available INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS ocr_history (sha TEXT PRIMARY KEY, connector TEXT NOT NULL, device TEXT, display TEXT, app TEXT, captured INTEGER NOT NULL, engine_version TEXT NOT NULL, perceptual_hash TEXT NOT NULL);")?;
+        // Health pings are counted apart from records of what the person did, so a
+        // long stretch without the server cannot fill the queue with pings and
+        // push activity out. A queue from an older build is sorted once.
+        db.execute_batch("CREATE TABLE IF NOT EXISTS health_events (identity TEXT PRIMARY KEY, bytes INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS health_events_version (version INTEGER PRIMARY KEY);")?;
+        if db.query_row("SELECT COUNT(*) FROM health_events_version", [], |r| {
+            r.get::<_, i64>(0)
+        })? == 0
+        {
+            let tx = db.unchecked_transaction()?;
+            tx.execute("INSERT OR IGNORE INTO health_events(identity,bytes) SELECT identity,bytes FROM events WHERE json_extract(CAST(json AS TEXT),'$.kind')='collector.health' AND COALESCE(json_extract(CAST(json AS TEXT),'$.coverage.scope'),'')<>'media_evicted' AND identity NOT IN (SELECT identity FROM reserved_events)", [])?;
+            tx.execute("INSERT INTO health_events_version VALUES(1)", [])?;
+            tx.commit()?;
+        }
         // Migrate the outstanding history once. New checkpoints survive acknowledgments.
         if db.query_row("SELECT COUNT(*) FROM checkpoint_version", [], |r| {
             r.get::<_, i64>(0)
@@ -78,13 +91,20 @@ impl Outbox {
         {
             return Ok(vec![]);
         }
-        let used: u64 = tx.query_row("SELECT COALESCE(SUM(bytes),0) FROM events WHERE identity NOT IN (SELECT identity FROM reserved_events)", [], |r| {
-            r.get::<_, i64>(0)
-        })? as u64;
-        ensure!(
-            used + json.len() as u64 <= self.event_budget,
-            BudgetRejected("event_budget")
-        );
+        // Each of the two kinds has the whole event budget to itself.
+        let health = envelope.kind.as_str() == "collector.health";
+        let (activity_used, health_used) = queued_bytes(&tx)?;
+        if health {
+            ensure!(
+                health_used + json.len() as u64 <= self.event_budget,
+                BudgetRejected("health_budget")
+            );
+        } else {
+            ensure!(
+                activity_used + json.len() as u64 <= self.event_budget,
+                BudgetRejected("event_budget")
+            );
+        }
         for (reference, data) in blobs {
             ensure!(envelope.blobs.contains(reference), "unreferenced blob");
             ensure!(
@@ -241,17 +261,20 @@ impl Outbox {
             params![envelope.observation_id.to_string(), json, json.len() as i64],
         )?;
         let id = tx.last_insert_rowid();
+        if health {
+            tx.execute(
+                "INSERT INTO health_events(identity,bytes) VALUES(?,?)",
+                params![envelope.observation_id.to_string(), json.len() as i64],
+            )?;
+        }
         for b in &envelope.blobs {
             tx.execute(
                 "INSERT INTO refs(event,sha) VALUES(?,?)",
                 params![id, b.sha256],
             )?;
         }
-        let used: i64 = tx.query_row("SELECT COALESCE(SUM(bytes),0) FROM events WHERE identity NOT IN (SELECT identity FROM reserved_events)", [], |r| {
-            r.get(0)
-        })?;
         ensure!(
-            used as u64 <= self.event_budget,
+            queued_bytes(&tx)?.0 <= self.event_budget,
             BudgetRejected("eviction_loss_budget")
         );
         checkpoint(&tx, &envelope)?;
@@ -494,6 +517,14 @@ impl Outbox {
         )?;
         Ok(Some(batch))
     }
+    /// Whether at least one more whole batch is waiting to upload.
+    pub fn full_batch_waiting(&self) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM events LIMIT 128)",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? >= 128)
+    }
     pub fn blob(&self, sha: &str) -> Result<Option<(String, Vec<u8>)>> {
         Ok(self
             .db
@@ -532,15 +563,17 @@ impl Outbox {
                 )?;
             }
         }
-        for e in batch.envelopes {
+        let sent: Vec<String> = batch
+            .envelopes
+            .iter()
+            .map(|e| e.observation_id.to_string())
+            .collect();
+        for e in &sent {
             tx.execute(
                 "DELETE FROM refs WHERE event IN (SELECT id FROM events WHERE identity=?)",
-                [e.observation_id.to_string()],
+                [e],
             )?;
-            tx.execute(
-                "DELETE FROM events WHERE identity=?",
-                [e.observation_id.to_string()],
-            )?;
+            tx.execute("DELETE FROM events WHERE identity=?", [e])?;
         }
         tx.execute(
             "DELETE FROM blobs WHERE sha NOT IN (SELECT sha FROM refs UNION SELECT sha FROM dead_letter_refs UNION SELECT sha FROM ocr_queue)",
@@ -550,6 +583,9 @@ impl Outbox {
             "DELETE FROM reserved_events WHERE identity NOT IN (SELECT identity FROM events)",
             [],
         )?;
+        for e in &sent {
+            tx.execute("DELETE FROM health_events WHERE identity=?", [e])?;
+        }
         tx.execute("DELETE FROM pending", [])?;
         tx.commit()?;
         Ok(())
@@ -594,6 +630,17 @@ impl Outbox {
     }
 }
 
+/// Bytes waiting to upload: records of what the person did, then health pings.
+/// The small reserve for loss summaries and restart closures is in neither.
+fn queued_bytes(tx: &Transaction<'_>) -> Result<(u64, u64)> {
+    let all: i64 = tx.query_row("SELECT COALESCE(SUM(bytes),0) FROM events WHERE identity NOT IN (SELECT identity FROM reserved_events)", [], |r| r.get(0))?;
+    let health: i64 = tx.query_row(
+        "SELECT COALESCE(SUM(bytes),0) FROM health_events",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(((all - health).max(0) as u64, health as u64))
+}
 fn allocate_sequence(tx: &Transaction<'_>, envelope: &mut Envelope) -> Result<()> {
     let last: Option<i64> = tx
         .query_row(

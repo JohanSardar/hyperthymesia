@@ -30,7 +30,8 @@ impl Uploader {
             (1u64 << self.failures.min(8)).min(300)
         })
     }
-    pub async fn once(&mut self, outbox: &mut Outbox) -> Result<()> {
+    /// Upload one batch. `true` means a batch went up and was acknowledged.
+    pub async fn once(&mut self, outbox: &mut Outbox) -> Result<bool> {
         let result = self.send(outbox).await;
         if result.is_ok() {
             self.failures = 0
@@ -39,10 +40,10 @@ impl Uploader {
         }
         result
     }
-    async fn send(&mut self, outbox: &mut Outbox) -> Result<()> {
+    async fn send(&mut self, outbox: &mut Outbox) -> Result<bool> {
         outbox.quarantine_screen_media()?;
         let Some(batch) = outbox.batch()? else {
-            return Ok(());
+            return Ok(false);
         };
         // Fail closed for an outbox left by an older app. Never upload its images.
         ensure!(
@@ -90,7 +91,8 @@ impl Uploader {
             .error_for_status()?
             .json()
             .await?;
-        outbox.ack(&ack)
+        outbox.ack(&ack)?;
+        Ok(true)
     }
 }
 
@@ -131,9 +133,9 @@ impl LiveUploader {
     pub fn delay(&self) -> std::time::Duration {
         self.uploader.delay()
     }
-    pub async fn once(&mut self, outbox: &mut Outbox) -> Result<()> {
+    pub async fn once(&mut self, outbox: &mut Outbox) -> Result<bool> {
         if self.credentials.1.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         self.uploader.once(outbox).await
     }
