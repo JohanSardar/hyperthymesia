@@ -396,8 +396,6 @@ pub(crate) fn merge_revision_values(
     hx_interpret::merge_revisions(&slices, timeline)
 }
 
-const MAX_CONTINUATION_HOPS: usize = 48;
-
 fn has_continuation(interpretation: &Value) -> bool {
     interpretation["episodes"]
         .as_array()
@@ -463,10 +461,7 @@ pub(crate) async fn merge_revisions_with_chain(
     }
 
     // Walk backward while the earliest window in the chain has a continuation.
-    for _ in 0..MAX_CONTINUATION_HOPS {
-        let Some((_, first_w, first_interp)) = chain.first() else {
-            break;
-        };
+    while let Some((_, first_w, first_interp)) = chain.first() {
         if !has_continuation(first_interp) {
             break;
         }
@@ -506,10 +501,7 @@ pub(crate) async fn merge_revisions_with_chain(
     }
 
     // Walk forward while the next adjacent window continues an episode from the tail.
-    for _ in 0..MAX_CONTINUATION_HOPS {
-        let Some((last_id, last_w, last_interp)) = chain.last() else {
-            break;
-        };
+    while let Some((last_id, last_w, last_interp)) = chain.last() {
         let next_end = last_w.end + hx_store::WINDOW_DURATION;
         let rows = store
             .canonical_revisions(last_w.end, next_end, prefixes)

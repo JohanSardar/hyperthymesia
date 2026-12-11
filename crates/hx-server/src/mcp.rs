@@ -11,6 +11,9 @@ use tokio::sync::{Mutex, watch};
 
 pub const MAX_RESULT_BYTES: usize = 48 * 1024;
 pub const MAX_CALLS: usize = 240;
+/// Characters of one screen-text record returned at a time.
+/// Serialized bytes of screen text in one page of a long record.
+const TEXT_PAGE_BYTES: usize = 4096;
 pub const WINDOW_TOOLS: [&str; 11] = [
     "continue_episode",
     "window_overview",
@@ -92,8 +95,6 @@ pub struct Broker {
     pub sensitive: SensitiveEgress,
     pub window: Interval,
     pub audit: Arc<Mutex<Audit>>,
-    /// Lookups answered before the broker asks the model to finish from what it has.
-    pub lookup_limit: usize,
     /// Shared reservations count all source tools separately from stored lookups.
     pub live_limit: usize,
     mode: RunMode,
@@ -137,6 +138,7 @@ pub struct Audit {
     pub key_refused: bool,
     pub source_addons: BTreeMap<String, Vec<hx_store::sources::Addon>>,
     /// Reserved before execution, including requests cancelled before completion.
+    /// A call whose answer had to be cut to fit is given back.
     pub total_calls: usize,
     pub lookups: usize,
     pub live_calls: usize,
@@ -165,6 +167,170 @@ pub struct Continuation {
     pub title: String,
     pub description: String,
 }
+/// Written pages one `prior_context` call reads.
+const PRIOR_PAGE: i64 = 32;
+
+/// Where the record has to be read from to check the joins that lead up to
+/// `before`: the start of the unbroken run of windows, each continuing the one
+/// before it, that ends there. Never later than the window right before.
+fn chain_start(slices: &[hx_interpret::RevisionSlice], before: DateTime<Utc>) -> DateTime<Utc> {
+    let mut ordered: Vec<&hx_interpret::RevisionSlice> = slices
+        .iter()
+        .filter(|s| s.interpretation.window.end <= before)
+        .collect();
+    ordered.sort_by_key(|s| std::cmp::Reverse(s.interpretation.window.end));
+    let mut start = before - hx_store::WINDOW_DURATION;
+    let mut expected_end = before;
+    for slice in ordered {
+        let window = slice.interpretation.window;
+        if window.end != expected_end {
+            break;
+        }
+        start = start.min(window.start);
+        if !slice
+            .interpretation
+            .episodes
+            .iter()
+            .any(|e| e.continues_episode_id.is_some())
+        {
+            break;
+        }
+        expected_end = window.start;
+        start = start.min(window.start - hx_store::WINDOW_DURATION);
+    }
+    start
+}
+
+/// Cut `value` down to at most `budget` serialized bytes, keeping its shape:
+/// lists lose items from the end, long text loses its tail, and every cut is
+/// noted as `(path, kept, of)`. Returns the cuts made.
+fn cut_to_fit(value: &mut Value, budget: usize, path: &str, cuts: &mut Vec<Value>) {
+    let size = |v: &Value| serde_json::to_vec(v).map_or(0, |bytes| bytes.len());
+    if size(value) <= budget {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            // Small fields stay whole; the largest ones share what is left.
+            let mut sizes: Vec<(String, usize)> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), size(v) + k.len() + 4))
+                .collect();
+            sizes.sort_by_key(|(_, n)| *n);
+            let mut left = budget.saturating_sub(2);
+            let mut remaining = sizes.len();
+            for (key, n) in sizes {
+                let share = left / remaining.max(1);
+                remaining -= 1;
+                if n <= share {
+                    left -= n;
+                    continue;
+                }
+                let child = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                let allowed = share.saturating_sub(key.len() + 4);
+                if let Some(v) = map.get_mut(&key) {
+                    cut_to_fit(v, allowed, &child, cuts);
+                    left = left.saturating_sub(size(v) + key.len() + 4);
+                }
+            }
+        }
+        Value::Array(items) => {
+            let total = items.len();
+            let mut used = 2;
+            let mut keep = 0;
+            for item in items.iter() {
+                let cost = size(item) + 1;
+                if used + cost > budget {
+                    break;
+                }
+                used += cost;
+                keep += 1;
+            }
+            if keep == 0 && total > 0 {
+                // Not even the first item fits: keep it, cut inside it.
+                items.truncate(1);
+                cut_to_fit(
+                    &mut items[0],
+                    budget.saturating_sub(3),
+                    &format!("{path}[0]"),
+                    cuts,
+                );
+                keep = 1;
+            } else {
+                items.truncate(keep);
+            }
+            if keep < total {
+                cuts.push(json!({"where":path,"kept_items":keep,"of_items":total}));
+            }
+        }
+        Value::String(text) => {
+            let total = text.len();
+            *text = bounded(text, budget.saturating_sub(2) * 3 / 4);
+            cuts.push(json!({"where":path,"kept_bytes":text.len(),"of_bytes":total}));
+        }
+        _ => {}
+    }
+}
+
+/// One page of long screen text starting `offset` characters in: the page,
+/// the offset of the next page if text remains, and the total length. A page
+/// is sized by the bytes it takes inside a JSON answer, so text in any script
+/// is read to its end.
+fn text_page(text: &str, offset: usize) -> (String, Option<usize>, usize) {
+    let total = text.chars().count();
+    let mut page = String::new();
+    let mut used = 0;
+    let mut end = offset.min(total);
+    for ch in text.chars().skip(offset) {
+        // A JSON string inside a JSON string: quotes, backslashes and control
+        // characters grow when escaped.
+        let cost = match ch {
+            '"' | '\\' => 4,
+            c if c.is_control() => 8,
+            c => c.len_utf8(),
+        };
+        if used + cost > TEXT_PAGE_BYTES && !page.is_empty() {
+            break;
+        }
+        used += cost;
+        page.push(ch);
+        end += 1;
+    }
+    (page, (end < total).then_some(end), total)
+}
+
+/// The projection of a long screen-text record: one page and where the next starts.
+fn text_page_projection(e: &Envelope, offset: usize) -> Option<String> {
+    let body = e.payload["text"].as_str()?;
+    let (shown, next_offset, total) = text_page(body, offset);
+    Some(json!({"connector_instance":e.connector_instance,"time":e.time,"device":e.device,
+        "app_bundle_id":e.payload["app_bundle_id"],"surface":e.payload["surface"],"window_title":e.payload["window_title"],
+        "text":shown,"offset":offset.min(total),"total_chars":total,
+        "next_offset":next_offset,
+        "read_more":"read_evidence with this id and offset=next_offset returns the next part; repeat until next_offset is null"})
+    .to_string())
+}
+
+/// How to get what a cut answer left out, per tool.
+fn rest_hint(name: &str) -> &'static str {
+    match name {
+        "search" | "timeline" | "window_overview" => {
+            "The answer was cut to fit. For the records after it, call again with from set to next_from exactly as given. For a field named in cut, ask for a shorter range."
+        }
+        "read_evidence" | "screen_at" => {
+            "The answer was cut to fit. Read long screen text in parts: read_evidence with the record id and offset."
+        }
+        "prior_context" => {
+            "The answer was cut to fit. For earlier pages call prior_context with before=next_before."
+        }
+        _ => "The answer was cut to fit. Ask for less at a time to get the parts named in cut.",
+    }
+}
+
 pub fn bounded(text: &str, cap: usize) -> String {
     let mut end = text.len().min(cap);
     while !text.is_char_boundary(end) {
@@ -185,7 +351,6 @@ impl Broker {
             sensitive,
             window,
             audit: Arc::default(),
-            lookup_limit: 6,
             live_limit: std::env::var("HX_LIVE_CALLS")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -406,7 +571,13 @@ impl Broker {
         } else {
             json!({"connector_instance":e.connector_instance,"observation_id":e.observation_id,"source_key":e.source_key,"revision":e.revision,"operation":e.operation,"actor":e.actor,"time":e.time,"device":e.device,"subject":e.subject,"resource":e.resource,"links":e.links,"payload":e.payload}).to_string()
         };
-        let text = if text.len() > 12 * 1024 {
+        let text = if text.len() > 12 * 1024
+            && e.kind.as_str() == "text.snapshot"
+            && let Some(page) = text_page_projection(e, 0)
+        {
+            // Long screen text is shown from its start; the rest is read in pages.
+            page
+        } else if text.len() > 12 * 1024 {
             json!({"connector_instance":e.connector_instance,"time":e.time,"device":e.device,"text_excerpt":bounded(&text,8192),"truncated":true}).to_string()
         } else {
             text
@@ -443,7 +614,6 @@ impl Broker {
                 range.end,
             )
             .await?;
-        let incomplete = rows.len() > 2000;
         let mut observations = Vec::new();
         let mut permitted = BTreeMap::new();
         for row in rows {
@@ -490,7 +660,7 @@ impl Broker {
                 .collect();
         let mut ids = std::collections::BTreeSet::new();
         for span in lanes.iter_mut().flat_map(|l| &mut l.intervals) {
-            if incomplete || span.evidence.iter().any(|id| !permitted.contains_key(id)) {
+            if span.evidence.iter().any(|id| !permitted.contains_key(id)) {
                 span.label = "unknown".into();
             }
             span.evidence.retain(|id| permitted.contains_key(id));
@@ -547,12 +717,30 @@ impl Broker {
         }
         Ok(observations)
     }
-    fn range(&self, args: &Value) -> Result<Interval> {
-        let start = args
-            .get("from")
-            .map(|v| serde_json::from_value(v.clone()))
-            .transpose()?
-            .unwrap_or(self.window.start);
+    /// The asked range and, when `from` is the `next_from` of a cut answer,
+    /// the position of the last record that answer held.
+    fn range(&self, args: &Value) -> Result<(Interval, Option<(i64, i64)>)> {
+        let mut after = None;
+        let start = match args.get("from") {
+            Some(Value::String(from)) if from.contains('#') => {
+                // `<asked from>#<last record's start>#<last record's id>`: the
+                // asked range stays as it was, the rest only says where to go on.
+                let bad = || anyhow::anyhow!("from must be a time or a next_from value");
+                let mut parts = from.split('#');
+                let (Some(asked), Some(time), Some(id), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(bad());
+                };
+                let asked: DateTime<Utc> = serde_json::from_value(json!(asked))?;
+                let time: DateTime<Utc> = serde_json::from_value(json!(time))?;
+                let id: i64 = id.parse().map_err(|_| bad())?;
+                after = Some((time.timestamp_micros(), id));
+                asked
+            }
+            Some(v) => serde_json::from_value(v.clone())?,
+            None => self.window.start,
+        };
         let end = args
             .get("to")
             .map(|v| serde_json::from_value(v.clone()))
@@ -562,7 +750,7 @@ impl Broker {
             end > start && end - start <= Duration::days(1),
             "range must be positive and at most one day"
         );
-        Ok(Interval { start, end })
+        Ok((Interval { start, end }, after))
     }
     /// Compile the server-side boundary timeline for gap/away verification across
     /// `[range.start, range.end)`. Uses all normalized capture observations (including
@@ -643,8 +831,63 @@ impl Broker {
             return Ok(ContinuablePriorContext::default());
         }
 
+        // An episode carried across many windows is offered whole: while the
+        // oldest page read still carries on something older, read the page
+        // before it too, however far back the chain goes.
+        while let Some(oldest) = slices.iter().min_by_key(|s| s.interpretation.window.start) {
+            let oldest_start = oldest.interpretation.window.start;
+            let carries_on = oldest
+                .interpretation
+                .episodes
+                .iter()
+                .any(|e| e.continues_episode_id.is_some());
+            // Only a chain that reaches the oldest page read needs more.
+            if !carries_on
+                || chain_start(&slices, before) > oldest_start - hx_store::WINDOW_DURATION
+            {
+                break;
+            }
+            let Some(row) = self
+                .store
+                .revisions_before(oldest_start, 1)
+                .await?
+                .into_iter()
+                .next()
+            else {
+                break;
+            };
+            if row.end_at != oldest_start
+                || !crate::disclosure::revision_disclosable(
+                    &self.store,
+                    &row.interpretation,
+                    &self.policy,
+                    self.sensitive,
+                )
+                .await?
+            {
+                break;
+            }
+            let rev_ns: Vec<String> = row.interpretation["input_manifest"]["input_namespaces"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            namespaces_by_rev.insert(row.id, rev_ns);
+            let Ok(interp) =
+                serde_json::from_value::<hx_interpret::Interpretation>(row.interpretation)
+            else {
+                break;
+            };
+            slices.push(hx_interpret::RevisionSlice {
+                revision_id: row.id,
+                interpretation: interp,
+            });
+        }
+
         let boundary_range = Interval {
-            start: before - Duration::minutes(10),
+            start: chain_start(&slices, before),
             end: before + Duration::minutes(10),
         };
         let boundary = self.boundary_timeline(boundary_range).await?;
@@ -752,7 +995,7 @@ impl Broker {
                     Some(e) => {
                         let boundary = self
                             .boundary_timeline(Interval {
-                                start: self.window.start - Duration::minutes(10),
+                                start: self.window.start - hx_store::WINDOW_DURATION,
                                 end: self.window.end,
                             })
                             .await?;
@@ -808,9 +1051,11 @@ impl Broker {
                 None,
             )),
             Some(p) => {
+                // The earlier episode ended somewhere in the window before this
+                // one, so the record is read from that window's start.
                 let boundary = self
                     .boundary_timeline(Interval {
-                        start: self.window.start - Duration::minutes(10),
+                        start: self.window.start - hx_store::WINDOW_DURATION,
                         end: self.window.end,
                     })
                     .await?;
@@ -909,13 +1154,22 @@ impl Broker {
                 }
             }
         }
-        let rows = self.store.prior_revisions(before).await?;
+        // The model asked, so nothing limits how far back it may look: each
+        // call reads the pages before `before`, and `next_before` continues.
+        let rows = self.store.revisions_before(before, PRIOR_PAGE).await?;
+        let scanned_all = (rows.len() as i64) < PRIOR_PAGE;
+        let oldest_scanned = rows.last().map(|row| row.start_at);
         let mut revisions = vec![];
         let mut slices = vec![];
         let mut prior_revision_ids = std::collections::BTreeSet::new();
+        // Tasks still open in the newest page that mentions them.
+        let mut open_tasks = vec![];
+        let mut seen_tasks = std::collections::BTreeSet::new();
+        let mut size = 0;
+        let mut next_before: Option<DateTime<Utc>> = None;
         for row in rows {
             let value: Value = row.interpretation;
-            if crate::disclosure::revision_disclosable(
+            if !crate::disclosure::revision_disclosable(
                 &self.store,
                 &value,
                 &self.policy,
@@ -923,24 +1177,45 @@ impl Broker {
             )
             .await?
             {
-                if let Ok(interp) =
-                    serde_json::from_value::<hx_interpret::Interpretation>(value.clone())
+                continue;
+            }
+            if let Ok(interp) =
+                serde_json::from_value::<hx_interpret::Interpretation>(value.clone())
+            {
+                slices.push(hx_interpret::RevisionSlice {
+                    revision_id: row.id,
+                    interpretation: interp,
+                });
+            }
+            for task in value["tasks"].as_array().into_iter().flatten() {
+                if let Some(id) = task["id"].as_str()
+                    && seen_tasks.insert(id.to_owned())
+                    && task["open"] == true
                 {
-                    slices.push(hx_interpret::RevisionSlice {
-                        revision_id: row.id,
-                        interpretation: interp,
-                    });
-                }
-                if revisions.len() < 6 {
-                    let ids = revision_evidence(&value);
-                    prior_revision_ids.insert(row.id);
-                    revisions.push(json!({"revision_id":row.id,"episodes":value["episodes"],"tasks":value["tasks"],"summary":value["summary"],"evidence":ids,"input_namespaces":value["input_manifest"]["input_namespaces"],"self_generated":true}));
+                    open_tasks.push(json!({"task":task,"revision_id":row.id,"last_written":row.end_at,"input_namespaces":value["input_manifest"]["input_namespaces"],"self_generated":true}));
                 }
             }
+            if next_before.is_some() {
+                continue;
+            }
+            let ids = revision_evidence(&value);
+            let revision = json!({"revision_id":row.id,"window":{"start":row.start_at,"end":row.end_at},"episodes":value["episodes"],"tasks":value["tasks"],"summary":value["summary"],"evidence":ids,"input_namespaces":value["input_manifest"]["input_namespaces"],"self_generated":true});
+            let cost = serde_json::to_vec(&revision)?.len();
+            if size + cost > MAX_RESULT_BYTES / 2 && !revisions.is_empty() {
+                // Whole pages only; the rest is one more call away.
+                next_before = Some(row.end_at);
+                continue;
+            }
+            size += cost;
+            prior_revision_ids.insert(row.id);
+            revisions.push(revision);
+        }
+        if next_before.is_none() && !scanned_all {
+            next_before = oldest_scanned;
         }
         let boundary = self
             .boundary_timeline(Interval {
-                start: before - Duration::minutes(10),
+                start: chain_start(&slices, before),
                 end: before + Duration::minutes(10),
             })
             .await?;
@@ -956,12 +1231,25 @@ impl Broker {
                 }
             }
         }
-        Ok(json!({
+        for task in &open_tasks {
+            prior_revision_ids.extend(task["revision_id"].as_i64());
+        }
+        let mut result = json!({
             "entities": entities,
             "revisions": revisions,
+            "open_tasks": open_tasks,
             "continuable_episodes": continuable_episodes,
             "prior_revision_ids": prior_revision_ids.into_iter().collect::<Vec<_>>(),
-        }))
+            "next_before": next_before,
+            "truncated": next_before.is_some(),
+        });
+        if let Some(next) = next_before {
+            result["older"] = json!(format!(
+                "Earlier pages and the tasks still open in them: call prior_context with before={}",
+                hx_interpret::utc(next)
+            ));
+        }
+        Ok(result)
     }
     pub async fn call(&self, name: &str, args: Value) -> Result<Value> {
         ensure!(
@@ -1030,15 +1318,8 @@ impl Broker {
                 // Joining an episode reads nothing new, so it is never a lookup.
                 None
             } else if self.mode.tool_names().contains(&name) {
-                if audit.lookups >= self.lookup_limit {
-                    Some(tool_error(
-                        "lookup budget used; finish now from the digest and the evidence you already have",
-                        false,
-                    ))
-                } else {
-                    audit.lookups += 1;
-                    None
-                }
+                audit.lookups += 1;
+                None
             } else {
                 Some(tool_error("tool not available in this run mode", false))
             };
@@ -1086,9 +1367,26 @@ impl Broker {
                     .unwrap_or("tool returned an invalid error"),
                 result["retryable"].as_bool().unwrap_or(false),
             );
-        } else if serde_json::to_vec(&result)?.len() > MAX_RESULT_BYTES {
-            result = json!({"truncated":true,"message":"result exceeds budget; narrow the range or query"});
+        } else {
+            // Too large to return whole: cut it to fit and say where, never drop it.
+            let mut cuts = Vec::new();
+            cut_to_fit(&mut result, MAX_RESULT_BYTES - 2048, "", &mut cuts);
+            if !cuts.is_empty()
+                && let Some(object) = result.as_object_mut()
+            {
+                object.insert("cut".into(), json!(cuts));
+                object.insert("truncated".into(), json!(true));
+            }
+            if result["truncated"] == true
+                && let Some(object) = result.as_object_mut()
+            {
+                object.insert("how_to_get_the_rest".into(), json!(rest_hint(name)));
+            }
         }
+        let cut = !failed && result["truncated"] == true;
+        // A search that found nothing returned nothing useful.
+        let empty =
+            !failed && name == "search" && result["evidence"].as_array().is_some_and(Vec::is_empty);
         let metadata: Result<_> = async {
             let mut namespaces = std::collections::BTreeSet::new();
             if !failed {
@@ -1112,7 +1410,12 @@ impl Broker {
                     );
                 }
                 if name == "prior_context" {
-                    for revision in result["revisions"].as_array().into_iter().flatten() {
+                    for revision in result["revisions"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .chain(result["open_tasks"].as_array().into_iter().flatten())
+                    {
                         namespaces.extend(
                             revision["input_namespaces"]
                                 .as_array()
@@ -1183,6 +1486,11 @@ impl Broker {
             }
         }
         let mut audit = self.audit.lock().await;
+        if (cut || empty) && result.get("error").is_none() {
+            // An answer that had to be cut, or a search that found nothing,
+            // does not use up one of the run's calls.
+            audit.total_calls = audit.total_calls.saturating_sub(1);
+        }
         let already_disabled = source.is_some_and(|source| audit.disabled_sources.contains(source));
         if let Some(source) = source {
             let failures = audit.source_failures.entry(source.to_owned()).or_default();
@@ -1292,22 +1600,32 @@ impl Broker {
                     )
                 } else {
                     let e: Envelope = serde_json::from_value(value["envelope"].clone())?;
-                    if e.kind.as_str() == "text.snapshot" && e.payload.get("ocr").is_some() {
+                    if e.kind.as_str() == "text.snapshot"
+                        && e.payload["text"].is_string()
+                        && (e.payload.get("ocr").is_some() || args.get("offset").is_some())
+                    {
                         let offset = args["offset"].as_u64().unwrap_or(0) as usize;
                         let text = e.payload["text"].as_str().unwrap_or_default();
-                        let page: String = text.chars().skip(offset).take(4096).collect();
-                        let end = offset.saturating_add(page.chars().count());
-                        let total = text.chars().count();
-                        Ok(json!({"evidence":[EvidenceItem {
-                            effective_class:self.policy.effective_class(&e), id,
-                            at:e.time.source_start.unwrap_or(e.time.observed_at),
-                            kind:format!("normal:{}",e.kind),
-                            text:json!({"text":page,"offset":offset,"total_chars":total,
-                                "next_offset":if end < total {Some(end)} else {None}}).to_string(),
-                            self_generated:crate::processing::self_generated(&e),
-                        }]}))
+                        let (page, next_offset, total) = text_page(text, offset);
+                        // A page with more after it is a cut answer like any other.
+                        Ok(
+                            json!({"truncated":next_offset.is_some(),"evidence":[EvidenceItem {
+                                effective_class:self.policy.effective_class(&e), id,
+                                at:e.time.source_start.unwrap_or(e.time.observed_at),
+                                kind:format!("normal:{}",e.kind),
+                                text:json!({"text":page,"offset":offset.min(total),"total_chars":total,
+                                    "next_offset":next_offset}).to_string(),
+                                self_generated:crate::processing::self_generated(&e),
+                            }]}),
+                        )
                     } else {
-                        Ok(json!({"evidence":self.project(id, &e).await?}))
+                        // A long screen-text record shows its first part
+                        // only: a cut answer like any other.
+                        let more = e.kind.as_str() == "text.snapshot"
+                            && e.payload["text"]
+                                .as_str()
+                                .is_some_and(|text| text_page(text, 0).1.is_some());
+                        Ok(json!({"truncated":more,"evidence":self.project(id, &e).await?}))
                     }
                 }
             }
@@ -1353,37 +1671,129 @@ impl Broker {
                         "invalid level"
                     );
                 }
-                let range = self.range(args)?;
-                let (observations, mut items) = self.records(range).await?;
-                if name == "search" {
+                let (range, resume) = self.range(args)?;
+                let query = if name == "search" {
                     let query = args["query"]
                         .as_str()
                         .ok_or_else(|| anyhow::anyhow!("query required"))?
                         .to_lowercase();
                     ensure!(!query.is_empty() && query.len() <= 512, "invalid query");
-                    items.retain(|e| {
-                        e.text.to_lowercase().contains(&query)
-                            && args["sources"].as_array().is_none_or(|sources| {
-                                serde_json::from_str::<Value>(&e.text)
-                                    .ok()
-                                    .is_some_and(|v| sources.contains(&v["connector_instance"]))
-                            })
-                    });
-                }
-                let total = items.len();
-                // Whole records only: no broken JSON or silently cut source text in a result.
+                    Some(query)
+                } else {
+                    None
+                };
+                // Read the range a page at a time, in time order, until the
+                // answer is full or the range ends. Whole records only: no
+                // broken JSON or silently cut source text in a result.
+                let mut observations = vec![];
                 let mut selected = vec![];
                 let mut size = 0;
-                for item in items {
-                    let cost = serde_json::to_vec(&item)?.len();
-                    if selected.len() == 32 || size + cost > MAX_RESULT_BYTES / 2 {
+                // Where the next answer starts: right after the last record
+                // this one holds, by time and then id, so records that share a
+                // time are never repeated or skipped.
+                let mut next_from: Option<String> = None;
+                let mut after = resume;
+                'scan: loop {
+                    let rows = self
+                        .store
+                        .records_page(range.start, range.end, after)
+                        .await?;
+                    let last_page = rows.len() < Store::SCAN_PAGE;
+                    for row in rows {
+                        let e: Envelope = serde_json::from_value(row.envelope)?;
+                        if !self.visible(&e) {
+                            after = Some((row.source_start, row.id));
+                            continue;
+                        }
+                        let mut items = self.project(row.id, &e).await?;
+                        if let Some(query) = &query {
+                            // Match the whole recorded text, not only the part
+                            // a long record shows first.
+                            let body = (e.kind.as_str() == "text.snapshot")
+                                .then(|| e.payload["text"].as_str())
+                                .flatten();
+                            let whole = body.map(str::to_lowercase);
+                            let in_whole = whole.as_deref().and_then(|text| text.find(query));
+                            items.retain(|item| {
+                                (item.text.to_lowercase().contains(query) || in_whole.is_some())
+                                    && args["sources"].as_array().is_none_or(|sources| {
+                                        serde_json::from_str::<Value>(&item.text).ok().is_some_and(
+                                            |v| sources.contains(&v["connector_instance"]),
+                                        )
+                                    })
+                            });
+                            if let (Some(found), Some(body), Some(whole)) = (in_whole, body, &whole)
+                            {
+                                for item in &mut items {
+                                    if item.id == row.id
+                                        && !item.text.to_lowercase().contains(query)
+                                    {
+                                        // The match lies past the first page:
+                                        // show the page that starts at its line.
+                                        let before = whole[..found].chars().count();
+                                        let line = body
+                                            .chars()
+                                            .take(before)
+                                            .enumerate()
+                                            .filter(|(_, c)| *c == '\n')
+                                            .last()
+                                            .map_or(0, |(i, _)| i + 1);
+                                        // A line longer than a page: start
+                                        // at the match itself.
+                                        let shown = text_page(body, line).0.chars().count();
+                                        let start =
+                                            if line + shown > before { line } else { before };
+                                        if let Some(page) = text_page_projection(&e, start) {
+                                            item.text = page;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let cost: usize = items
+                            .iter()
+                            .map(|item| serde_json::to_vec(item).map_or(0, |bytes| bytes.len()))
+                            .sum();
+                        if size + cost > MAX_RESULT_BYTES / 2 && !selected.is_empty() {
+                            next_from = after.map(|(at, id)| {
+                                format!(
+                                    "{}#{}#{id}",
+                                    range
+                                        .start
+                                        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+                                    DateTime::from_timestamp_micros(at)
+                                        .unwrap_or(range.start)
+                                        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+                                )
+                            });
+                            // Nothing before this record was held back.
+                            if next_from.is_none() {
+                                next_from = Some(hx_interpret::utc(range.start));
+                            }
+                            break 'scan;
+                        }
+                        after = Some((row.source_start, row.id));
+                        size += cost;
+                        selected.extend(items);
+                        if e.kind.as_str() != "media.still" {
+                            observations.push(hx_compile::Observation {
+                                id: row.id,
+                                received_at: row.received_at,
+                                envelope: e,
+                            });
+                        }
+                    }
+                    if last_page {
                         break;
                     }
-                    size += cost;
-                    selected.push(item);
                 }
-                let mut result = json!({"evidence":selected,"truncated":total>selected.len(),"range":range,"scan_limit":2000});
-                result["scan_may_be_truncated"] = json!(true);
+                let mut result = json!({"evidence":selected,"truncated":next_from.is_some(),"range":range,"next_from":next_from});
+                if let Some(next) = &next_from {
+                    result["cut_at"] = json!(format!(
+                        "Records after {} are not in this answer. Call again with from set to next_from exactly as given.",
+                        next.split('#').next().unwrap_or_default()
+                    ));
+                }
                 if name != "search" {
                     let mut sources = BTreeMap::<String, Vec<i64>>::new();
                     for item in &selected {
@@ -1411,7 +1821,7 @@ impl Broker {
                     let packet = hx_interpret::build_packet(&timeline, &packet_evidence, &[], &[]);
                     result["timeline"] = json!(bounded(&packet.timeline_text, 10 * 1024));
                     result["coverage_note"] = json!(
-                        "Coverage gaps and unknown attention mean unknown; never infer idle or away outside the attention lane."
+                        "The attention lane is a reading made by code from fixed thresholds over input, screen changes and recorder health: a suggestion, not a verdict. Its unknown means the code could not tell, not that the owner was idle or away. The input and screen records in evidence are the raw signals."
                     );
                     let rev_rows = self
                         .store
@@ -1449,47 +1859,8 @@ impl Broker {
                         None,
                     )
                     .await?;
-                    let mut episodes_val = serde_json::to_value(&merged.episodes)?;
-                    let mut tasks_val = serde_json::to_value(&merged.tasks)?;
-                    result["episodes"] = episodes_val.clone();
-                    result["tasks"] = tasks_val.clone();
-                    if serde_json::to_vec(&result)?.len() > MAX_RESULT_BYTES - 1024
-                        && episodes_val.as_array().is_some_and(|a| !a.is_empty())
-                    {
-                        // Raw records and attention support can fill the budget on their own.
-                        // The canonical episodes are the answer to a range read, so keep them
-                        // whole and leave the raw records out; nothing is returned half-cited.
-                        result = json!({
-                            "range": range,
-                            "level": "episodes",
-                            "episodes": episodes_val.clone(),
-                            "tasks": tasks_val.clone(),
-                            "truncated": true,
-                            "records_omitted": true,
-                            "message": "Records for this range do not fit in one result, so only the day-page episodes and tasks are returned. Narrow the range to read the records.",
-                        });
-                    }
-                    if serde_json::to_vec(&result)?.len() > MAX_RESULT_BYTES - 1024 {
-                        // Still too large: drop whole tasks first, then whole episodes
-                        // from the end, so every episode that is returned keeps its citations.
-                        if let Some(arr) = tasks_val.as_array_mut() {
-                            while !arr.is_empty()
-                                && serde_json::to_vec(&result)?.len() > MAX_RESULT_BYTES - 1024
-                            {
-                                arr.pop();
-                                result["tasks"] = Value::Array(arr.clone());
-                            }
-                        }
-                        if let Some(arr) = episodes_val.as_array_mut() {
-                            while !arr.is_empty()
-                                && serde_json::to_vec(&result)?.len() > MAX_RESULT_BYTES - 1024
-                            {
-                                arr.pop();
-                                result["episodes"] = Value::Array(arr.clone());
-                            }
-                        }
-                        result["truncated"] = json!(true);
-                    }
+                    result["episodes"] = serde_json::to_value(&merged.episodes)?;
+                    result["tasks"] = serde_json::to_value(&merged.tasks)?;
                     if !episode_namespaces.is_empty() {
                         result["_episode_namespaces"] = json!(episode_namespaces);
                     }
