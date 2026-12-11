@@ -855,12 +855,26 @@ async fn erase_range(
         return Err(bad("confirm the delete"));
     }
     let scope = range_scope(&range)?;
-    let _busy = BUSY.try_lock().map_err(|_| {
+    let busy = BUSY.try_lock().map_err(|_| {
         ApiError(
             StatusCode::CONFLICT,
             "Another backup or delete is running".into(),
         )
     })?;
+    // The backup takes minutes. A confirmed delete runs to its end even when
+    // the page that asked is closed meanwhile.
+    tokio::spawn(async move {
+        let _busy = busy;
+        erase_confirmed(store, range, scope).await
+    })
+    .await
+    .map_err(|error| failed(error.into()))?
+}
+async fn erase_confirmed(
+    store: Store,
+    range: Range,
+    scope: hx_store::erase::Scope,
+) -> ApiResult<Json<Value>> {
     // No backup, no delete.
     let (backup, _) = take_backup(&store, "before-delete").await.map_err(failed)?;
     // No log, no delete: the entry is written before anything goes.
