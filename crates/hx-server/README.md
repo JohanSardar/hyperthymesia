@@ -307,9 +307,10 @@ with `fx login codex`; jobs never initiate sign-in or show approval dialogs.
 
 Each window gets an authenticated, ephemeral loopback Streamable HTTP MCP server.
 The bearer credential is random, per invocation, and never stored with the run.
-Only the eight tools in the agent spec are exposed. Results are at most 48 KiB,
-records use explicit excerpts above 12 KiB, and scans cover at most 2,000 rows.
-Narrow time ranges to explore dense data. Timeline levels preserve exact seconds;
+Only the tools in the agent spec are exposed. A result over 48 KiB is cut to
+fit, says where it was cut and how to get the rest, and is not charged to the
+call budget. Long screen text is read in pages (`read_evidence` with `offset`),
+and scans read the whole range in pages of 2,000 rows. Timeline levels preserve exact seconds;
 `minutes`/`lanes` select the same lossless compiled projection. Source completeness
 is explicitly unknown rather than inferred from silence. Search defaults to the
 job window; explicit ranges may cover any day in the store. `screen_at` returns
@@ -330,11 +331,13 @@ server. Automatic upgrades, session saves, prompt history, titles and sounds are
 disabled. `--system` accepts text, so the compiled-in versioned prompt file's
 contents are passed verbatim, with its version and SHA-256 recorded.
 
-A run has 120 total model steps across up to three scoped repairs (`HX_FX_MAX_STEPS`),
+A run has 120 total model steps across the answer and one correction round (`HX_FX_MAX_STEPS`),
 240 total broker calls and a 1,200-second total timeout (`HX_FX_TIMEOUT_S`). A dense
 real four-hour window exhausted the original 24-step budget before producing output. Output streams are capped at 2 MiB each.
-Provider failures and timeouts keep the previous canonical revision. A valid
-repaired response is retained if a later repair fails. Subscription rate limits
+Provider failures and timeouts keep the previous canonical revision. In the
+correction round the model sees its whole answer and every change the checks
+made; its corrected answer is stored. If that round fails, the first checked
+answer is kept. Subscription rate limits
 defer jobs for five minutes without consuming attempts. Publication checks the
 input generation atomically and rejects stale agent runs without storing them.
 

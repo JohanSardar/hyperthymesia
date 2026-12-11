@@ -1,5 +1,7 @@
-//! Deterministic, conservative attention inference. Silence is meaningful only
-//! during fresh running collector health, never across a capture outage.
+//! A reading of attention from fixed thresholds over input, screen changes and
+//! collector health. It is a suggestion for the interpreter, which also sees the
+//! raw signals; only cross-window joins treat it as binding. Silence is
+//! meaningful only during fresh running collector health, never across an outage.
 use crate::*;
 use chrono::Duration;
 use hx_schema::kinds::{CollectorStatus, CorePayload as Payload, DeviceState};
@@ -217,11 +219,6 @@ pub(super) fn derive(
                     if matches!(p.state, DeviceState::Locked | DeviceState::DeviceAsleep | DeviceState::DisplayOff))
             });
             let focused = focus.filter(|o| end(o) == at(o) || end(o) > start);
-            let audio = focused.is_some_and(|o| {
-                o.envelope.payload["window_title"]
-                    .as_str()
-                    .is_some_and(|s| s.to_ascii_lowercase().contains("audio playing"))
-            });
             let recent_change =
                 changed.filter(|(_, o)| after(at(o), config.visual_change_s) > start);
             if let Some((previous, o)) = recent_change {
@@ -243,7 +240,7 @@ pub(super) fn derive(
                 "unknown"
             } else if engaged {
                 "engaged"
-            } else if (audio && healthy("focus")) || recent_change.is_some() {
+            } else if recent_change.is_some() {
                 "watching"
             } else if insufficient_silence
                 || !healthy("media")

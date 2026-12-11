@@ -2622,13 +2622,12 @@ async fn source_off_revokes_running_broker_stored_tools() {
     policy
         .source_grants
         .insert(source.connector_instance.clone());
-    let mut broker = hx_server::mcp::Broker::new(
+    let broker = hx_server::mcp::Broker::new(
         f.store.clone(),
         policy,
         hx_server::processing::SensitiveEgress::Full,
         hx_store::window_at(w.end),
     );
-    broker.lookup_limit = 20;
     assert!(
         broker
             .call("prior_context", json!({}))

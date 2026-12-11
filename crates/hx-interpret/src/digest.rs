@@ -1,9 +1,11 @@
 //! A compact, deterministic digest of one window for a single-call interpreter.
 //!
 //! Consecutive focus records of the same app become one segment, sub-second
-//! flickers are folded in as counted switches, screen text is reduced to lines
-//! not already shown in the same foreground app stretch, and each line names the evidence
-//! ids that support it. Each segment's interval is registered as support for
+//! flickers are folded in as counted switches with their titles, every line of
+//! screen text recorded in a stretch is shown once in that stretch, and each
+//! line names the evidence ids that support it. The raw attention signals
+//! (input and screen-text changes, minute by minute) sit beside the code's
+//! own reading of them. Each segment's interval is registered as support for
 //! all of its member records, so citing a segment never fails because a
 //! 100 ms flicker inside it was left out.
 
@@ -12,8 +14,8 @@ use hx_compile::{Observation, Timeline};
 use hx_schema::Interval;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Tunables for the compact activity and AX section. Complete OCR is appended
-/// separately so these budgets cannot displace either source.
+/// How foreground records are grouped into lines. Nothing here limits how
+/// much recorded text or how many titles a line shows.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct DigestConfig {
     /// A different app shown for less than this is a flicker, not a segment.
@@ -22,10 +24,6 @@ pub struct DigestConfig {
     pub split_gap_s: i64,
     /// Same-app runs also split at this length so long stretches stay readable.
     pub max_segment_s: i64,
-    /// Accessibility text kept per segment; supplemental OCR is independent.
-    pub text_chars: usize,
-    /// Distinct titles listed per segment.
-    pub titles: usize,
     /// Unknown attention shorter than this is not listed as a gap.
     pub min_gap_s: i64,
 }
@@ -36,8 +34,6 @@ impl Default for DigestConfig {
             blip_ms: 3_000,
             split_gap_s: 60,
             max_segment_s: 20 * 60,
-            text_chars: 1_200,
-            titles: 8,
             min_gap_s: 60,
         }
     }
@@ -107,19 +103,20 @@ pub fn build_digest(
     let focus = focus_records(timeline);
     let segments = segment(&focus, config);
     let attention = attention_runs(timeline);
-    let mut seen_lines = BTreeSet::new();
     let mut lines = Vec::new();
     let mut out = String::new();
     out.push_str(&format!(
         "window {} to {} (UTC). One line per stretch of foreground activity.\n\
-         Format: [evidence ids] start-end app | titles | attention | input | urls, then new screen text.\n\
-         Cite any listed id; the line's whole interval is supported by each of its ids.\n",
+         Format: [evidence ids] start-end app | titles, each with the time it first showed | brief switches | code reading | input totals | urls.\n\
+         Under it: the raw signals minute by minute, then every line of screen text recorded in that stretch, shown once per stretch under the id of the record it first appeared in.\n\
+         Cite any listed id; the line's whole interval is supported by each of its ids.\n\
+         \"code reading\" (engaged, reading, watching, probably_away, locked_or_asleep, unknown) is what code made of the signals with fixed thresholds. It is a suggestion; the signals are there for you to judge.\n",
         window.start.to_rfc3339(),
         window.end.to_rfc3339()
     ));
     out.push_str(&totals(&segments, &attention, window));
-    // Unknown stretches go in a closing note: listed inline, they read as
-    // activity and the model wrote episodes about missing capture.
+    // Stretches the code reads as unknown go in a closing note with what that
+    // reading means, so they are not mistaken for recorded activity.
     let gaps: Vec<_> = attention
         .iter()
         .filter(|(i, label, _)| {
@@ -148,22 +145,20 @@ pub fn build_digest(
     let mut legacy_text = Vec::new();
     for s in &segments {
         lines.push((shown(s.interval), s.evidence.clone()));
-        let (activity, text) = segment_line(
-            s,
-            &focus,
-            &attention,
-            observations,
-            screens,
-            config,
-            &mut seen_lines,
-        );
+        let (activity, text) = segment_line(s, &focus, &attention, timeline, observations, screens);
         out.push_str(&activity);
-        for (id, body) in text {
+        let mut under: Option<i64> = None;
+        for (id, at, body) in text {
             if has_captures && text_ids.contains(&id) {
                 legacy_text.push((id, body));
-            } else {
-                out.push_str(&format!("[{id}] {body}\n"));
+                continue;
             }
+            // One heading per record, then its lines: the id is not repeated.
+            if under != Some(id) {
+                out.push_str(&format!("[{id}] {} screen text:\n", hm(at)));
+                under = Some(id);
+            }
+            out.push_str(&format!("  {body}\n"));
         }
     }
     // A line minus the unknown stretches inside it is as supported as the whole
@@ -177,7 +172,7 @@ pub fn build_digest(
     non_core_lines(timeline, observations, &mut out, &mut lines);
     if !gaps.is_empty() {
         out.push_str(
-            "\nUnknown stretches (capture not verified: not idle, not away; write no episodes about them):\n",
+            "\nStretches the code reads as unknown (it could not tell from recorder health, input and screen records whether the owner was there; that is not idle and not away, and it is a suggestion like every code reading):\n",
         );
         for (gap, _, ids) in gaps {
             lines.push((shown(*gap), ids.clone()));
@@ -283,11 +278,13 @@ fn screen_capture_lines(
         .iter()
         .filter_map(|(id, text)| scopes.get(id).map(|scope| (*scope, text.as_str())))
         .collect();
-    // Preserve the previous whole-capture and supplemental AX deduplication.
-    // Scoped line deduplication adds to these reductions; app revisits must not
-    // reintroduce AX text or identical captures previously omitted globally.
+    // Repeats are removed inside one foreground app stretch only: coming back
+    // to a page later shows its text again.
     let mut seen_captures = BTreeSet::new();
-    let mut seen_ax: BTreeSet<_> = legacy_text.iter().map(|(_, text)| text.as_str()).collect();
+    let mut seen_ax: BTreeSet<_> = legacy_text
+        .iter()
+        .filter_map(|(id, text)| scopes.get(id).map(|scope| (*scope, text.as_str())))
+        .collect();
     for o in &records {
         let p = &o.envelope.payload;
         let scope = scopes[&o.id];
@@ -298,7 +295,7 @@ fn screen_capture_lines(
                 .collect::<Vec<_>>()
                 .join("\n");
             let ax = p["accessibility"]["text"].as_str().unwrap_or_default();
-            if !seen_captures.insert((p["surface"].as_str().unwrap_or_default(), body, ax)) {
+            if !seen_captures.insert((scope, p["surface"].as_str().unwrap_or_default(), body, ax)) {
                 continue;
             }
             for text in ocr_lines
@@ -307,10 +304,10 @@ fn screen_capture_lines(
                 .map(str::trim)
             {
                 selected.insert((scope, text));
-                seen_ax.insert(text);
+                seen_ax.insert((scope, text));
             }
             for text in ax.lines().map(str::trim).filter(|line| !line.is_empty()) {
-                if seen_ax.insert(text) {
+                if seen_ax.insert((scope, text)) {
                     selected.insert((scope, text));
                 }
             }
@@ -340,7 +337,7 @@ fn screen_capture_lines(
             .unwrap_or_default()
             .lines()
             .map(str::trim)
-            .flat_map(|line| [line.to_owned(), bounded(line, 240)])
+            .map(str::to_owned)
             .filter(|line| selected.contains(&(scope, line.as_str())))
             .collect();
         text.extend(legacy_candidates.iter().map(String::as_str));
@@ -674,25 +671,33 @@ fn totals(
     )
 }
 
+/// One stretch: its activity line, its raw signals minute by minute, and every
+/// line of screen text recorded in it as `(record id, record time, line)`.
 fn segment_line(
     s: &Segment,
     focus: &[Focus],
     attention: &[(Interval, String, Vec<i64>)],
+    timeline: &Timeline,
     observations: &[Observation],
     screens: &[ScreenText],
-    config: DigestConfig,
-    seen_lines: &mut BTreeSet<String>,
-) -> (String, Vec<(i64, String)>) {
+) -> (String, Vec<(i64, DateTime<Utc>, String)>) {
     let members: BTreeSet<i64> = s.evidence.iter().copied().collect();
     let parts: Vec<&Focus> = focus
         .iter()
         .filter(|f| f.evidence.iter().any(|id| members.contains(id)))
         .collect();
     let mut titles: Vec<(String, DateTime<Utc>)> = Vec::new();
-    let mut flickers = BTreeMap::<&str, usize>::new();
+    // Brief visits to another app, with the titles they showed.
+    let mut flickers = BTreeMap::<&str, (usize, Vec<&str>)>::new();
     for f in &parts {
         if f.app != s.app {
-            *flickers.entry(&f.app).or_default() += 1;
+            let entry = flickers.entry(&f.app).or_default();
+            entry.0 += 1;
+            if let Some(t) = f.title.as_deref()
+                && !entry.1.contains(&t)
+            {
+                entry.1.push(t);
+            }
             continue;
         }
         if let Some(t) = &f.title
@@ -701,15 +706,11 @@ fn segment_line(
             titles.push((t.clone(), f.interval.start));
         }
     }
-    let shown: Vec<String> = titles
+    let title_text = titles
         .iter()
-        .take(config.titles)
-        .map(|(t, at)| format!("{} \"{}\"", hm(*at), bounded(t, 90)))
-        .collect();
-    let mut title_text = shown.join("; ");
-    if titles.len() > config.titles {
-        title_text.push_str(&format!("; +{} more", titles.len() - config.titles));
-    }
+        .map(|(t, at)| format!("{} \"{t}\"", hm(*at)))
+        .collect::<Vec<_>>()
+        .join("; ");
     let mut att = BTreeMap::<&str, i64>::new();
     for (i, label, _) in attention {
         if let Some(o) = i.intersect(&s.interval) {
@@ -717,10 +718,17 @@ fn segment_line(
         }
     }
     let (mut keys, mut clicks, mut scrolls) = (0i64, 0i64, 0i64);
+    // Raw signals per minute: keys, clicks, scrolls, mouse travel, screen-text
+    // captures and how many of those differed from the capture before.
+    let mut minutes = BTreeMap::<DateTime<Utc>, [i64; 6]>::new();
+    let minute = |t: DateTime<Utc>| {
+        t - Duration::seconds(t.timestamp().rem_euclid(60))
+            - Duration::nanoseconds(i64::from(t.timestamp_subsec_nanos()))
+    };
+    let mut last_text = BTreeMap::<String, String>::new();
     let mut urls: Vec<String> = Vec::new();
-    // Lines keyed by their opening so a draft growing across snapshots keeps
-    // only its latest version, in order of first appearance.
-    let mut text: Vec<(String, i64, String)> = Vec::new();
+    let mut seen = BTreeSet::<String>::new();
+    let mut text: Vec<(i64, DateTime<Utc>, String)> = Vec::new();
     for o in observations {
         let Some(at) = o.envelope.time.source_start else {
             continue;
@@ -731,26 +739,34 @@ fn segment_line(
         let p = &o.envelope.payload;
         match o.envelope.kind.as_str() {
             "input.bucket" => {
-                keys += p["keys"].as_i64().unwrap_or(0);
-                clicks += p["clicks"].as_i64().unwrap_or(0);
-                scrolls += p["scroll_events"].as_i64().unwrap_or(0);
+                let counts = [
+                    p["keys"].as_i64().unwrap_or(0),
+                    p["clicks"].as_i64().unwrap_or(0),
+                    p["scroll_events"].as_i64().unwrap_or(0),
+                    p["mouse_px"].as_i64().unwrap_or(0),
+                ];
+                keys += counts[0];
+                clicks += counts[1];
+                scrolls += counts[2];
+                let row = minutes.entry(minute(at)).or_default();
+                for (slot, n) in row.iter_mut().zip(counts) {
+                    *slot += n;
+                }
             }
             "text.snapshot" => {
-                // New OCR must not compete with the established AX selection's
-                // per-segment budget or its deduplication state. Render it below.
-                if p.get("ocr").is_some() {
-                    continue;
-                }
                 let body = p["text"].as_str().unwrap_or_default();
-                // Snapshots start with their window title. One taken during a flicker
-                // to another app belongs to that app, not to this segment.
-                let first = body
-                    .lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty())
-                    .unwrap_or_default();
-                let cleaned = clean_title(first);
-                if !(titles.iter().any(|(t, _)| *t == cleaned) || first.contains(s.app.as_str())) {
+                let surface = p["surface"].as_str().unwrap_or_default().to_owned();
+                let row = minutes.entry(minute(at)).or_default();
+                row[4] += 1;
+                if last_text
+                    .insert(surface, body.to_owned())
+                    .is_some_and(|before| before != body)
+                {
+                    row[5] += 1;
+                }
+                // Captures that carry image-read text are listed in full in
+                // their own section below.
+                if p.get("ocr").is_some() {
                     continue;
                 }
                 for url in addresses(body) {
@@ -759,21 +775,13 @@ fn segment_line(
                     }
                 }
                 for line in body.lines().map(str::trim) {
-                    if line.chars().count() < 12
+                    if line.is_empty()
                         || line.starts_with("Address and search bar")
-                        || !seen_lines.insert(line.to_owned())
+                        || !seen.insert(line.to_owned())
                     {
                         continue;
                     }
-                    let key: String = line.chars().take(48).collect();
-                    if let Some(entry) = text.iter_mut().find(|(k, _, _)| *k == key) {
-                        entry.1 = o.id;
-                        entry.2 = line.to_owned();
-                    } else if text.iter().map(|(_, _, l)| l.len()).sum::<usize>()
-                        < config.text_chars
-                    {
-                        text.push((key, o.id, line.to_owned()));
-                    }
+                    text.push((o.id, at, line.to_owned()));
                 }
             }
             _ => {}
@@ -794,14 +802,25 @@ fn segment_line(
             " | brief switches: {}",
             flickers
                 .iter()
-                .map(|(a, n)| format!("{a} x{n}"))
+                .map(|(a, (n, titles))| if titles.is_empty() {
+                    format!("{a} x{n}")
+                } else {
+                    format!(
+                        "{a} x{n} ({})",
+                        titles
+                            .iter()
+                            .map(|t| format!("\"{t}\""))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
     }
-    if !att.is_empty() {
+    if att.values().any(|secs| *secs > 0) {
         line.push_str(&format!(
-            " | {}",
+            " | code reading: {}",
             att.iter()
                 .filter(|(_, secs)| **secs > 0)
                 .map(|(a, secs)| format!("{a} {}", mins(*secs)))
@@ -820,32 +839,59 @@ fn segment_line(
                 .join(" ")
         ));
     }
-    // Preserve the historical AX digest selection and its OCR fallback.
+    line.push('\n');
+    // Lock, sleep and idle as the Mac reported them.
+    let presence: Vec<String> = timeline
+        .lanes
+        .iter()
+        .filter(|l| l.id.kind == "presence")
+        .flat_map(|l| &l.intervals)
+        .filter_map(|span| {
+            span.interval
+                .intersect(&s.interval)
+                .map(|i| format!("{} {}-{}", span.label, hm(i.start), hm(i.end)))
+        })
+        .collect();
+    if !presence.is_empty() {
+        line.push_str(&format!(
+            "  presence reported by the Mac: {}\n",
+            presence.join(", ")
+        ));
+    }
+    if !minutes.is_empty() {
+        line.push_str(&format!(
+            "  signals by minute (keys clicks scrolls mouse_px, screen-text captures/changed): {}\n",
+            minutes
+                .iter()
+                .map(|(at, n)| format!(
+                    "{} {} {} {} {}, {}/{}",
+                    at.format("%H:%M"),
+                    n[0],
+                    n[1],
+                    n[2],
+                    n[3],
+                    n[4],
+                    n[5]
+                ))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    // Text read from screenshots stands in where no window text was recorded.
     if text.is_empty() {
-        let mut used = 0;
         for shot in screens
             .iter()
             .filter(|t| t.at >= s.interval.start && t.at < s.interval.end)
         {
             for l in shot.text.lines().map(str::trim) {
-                if used >= config.text_chars / 2 {
-                    break;
-                }
-                if l.chars().count() < 12 || !seen_lines.insert(l.to_owned()) {
+                if l.is_empty() || !seen.insert(l.to_owned()) {
                     continue;
                 }
-                used += l.len();
-                text.push((String::new(), shot.id, format!("(screenshot) {l}")));
+                text.push((shot.id, shot.at, format!("(screenshot) {l}")));
             }
         }
     }
-    line.push('\n');
-    (
-        line,
-        text.into_iter()
-            .map(|(_, id, text)| (id, bounded(&text, 240)))
-            .collect(),
-    )
+    (line, text)
 }
 
 /// URLs Chrome exposes after its "Address and search bar" label.
@@ -1055,7 +1101,6 @@ mod tests {
 
     #[test]
     fn mac_only_digest_matches_main_bytes() {
-        // Golden captured with origin/main's renderer at 4197f953cd145c48.
         let observations = vec![
             focus(1, "2026-01-01T10:00:00Z", "2026-01-01T10:02:00Z"),
             focus(2, "2026-01-01T10:02:00Z", "2026-01-01T10:02:00.500Z"),
@@ -1311,9 +1356,9 @@ mod tests {
         }];
         let digest = build_digest(&timeline, &observations, &screens, DigestConfig::default());
         assert!(
-            digest
-                .text
-                .contains("[99] (screenshot) Synthetic quarterly planning notes"),
+            digest.text.contains(
+                "[99] 10:05:00 screen text:\n  (screenshot) Synthetic quarterly planning notes"
+            ),
             "{}",
             digest.text
         );
