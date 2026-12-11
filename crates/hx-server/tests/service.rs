@@ -274,7 +274,7 @@ async fn seed(store: &Store, old: bool) -> Interval {
     store.finish_all_jobs().await.unwrap();
     store.settle_inputs().await.unwrap();
     if old {
-        store.schedule_daily_sweep(Utc::now()).await.unwrap();
+        store.schedule_catch_up(Utc::now(), None).await.unwrap();
     } else {
         store.request_interpretation(w, g, false).await.unwrap();
         store.make_jobs_due("ready", None).await.unwrap();

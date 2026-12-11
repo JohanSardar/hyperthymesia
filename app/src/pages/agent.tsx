@@ -245,11 +245,11 @@ function Schedule({ upcoming, loaded }: { upcoming: { available_at: number; catc
         />
         <Row
           leading={<RotateCw size={16} strokeWidth={1.75} className="row-icon" aria-hidden />}
-          label="Next-day catch-up"
-          description="A day later it reads each window again with anything that arrived late, such as synced calendar events, and updates the page only if something changed."
+          label="Catch-up"
+          description="From a day later on, any window with recordings and no write-up gets one, however old it is, and a window whose recordings changed after its write-up, such as late calendar events, is read again."
           control={<span className="schedule-next">{!loaded ? <Skeleton width={90} /> : nextCatchUp ? `Next ${when(nextCatchUp.available_at)}` : "None due"}</span>}
         />
-        {held && <Row label="Held by the spending limit" description="Some runs wait for next month, or for a higher limit below." />}
+        {held && <Row label="Held by the spending limit" description="Some write-ups wait for next month, or for a higher limit below." />}
       </Card>
     </Section>
   )
@@ -282,7 +282,7 @@ function SpendingLimit({ spent, limit, onSave }: { spent: number | undefined; li
         <span id="limit" className="account-anchor" />
         <Row
           label="Monthly limit"
-          description="When this month's spending reaches it, no new runs start until next month or until you raise it. A run already going finishes."
+          description="When this month's spending reaches it, no new write-ups start until next month or until you raise it. A run already going finishes. Test and connection setup still work."
           control={
             <Switch
               checked={on}

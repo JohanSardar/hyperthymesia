@@ -153,7 +153,10 @@ fn render_day_with(
         html! {
             h1 {(local_start.format("%A, %B %-d, %Y")) " " small {"(" (zone_label(zone)) ")"}}
             form method="get" {input name="q" placeholder="Search captured text"; button type="submit" {"Search"}}
-            @for result in results {p {a href=(format!("/evidence/{}",result["id"])) {(result["text"].as_str().unwrap_or(""))}}}
+            @for result in results {
+                @if let Some(more) = result["more"].as_str() {p {a href=(more) {"More results"}}}
+                @else {p {a href=(format!("/evidence/{}",result["id"])) {(result["text"].as_str().unwrap_or(""))}}}
+            }
             @for revision in revisions {
                 @if let Some(summary) = revision["interpretation"]["summary"].as_str().filter(|s| !s.is_empty()) {
                     @if let (Ok(start), Ok(end)) = (
@@ -252,6 +255,8 @@ async fn owner_zone(store: &Store) -> ApiResult<chrono::FixedOffset> {
 #[derive(Default, Deserialize)]
 pub struct DayQuery {
     q: Option<String>,
+    /// Where an earlier results page stopped.
+    before: Option<String>,
 }
 pub async fn today(
     State(store): State<Store>,
@@ -298,8 +303,21 @@ pub async fn day(
         .collect();
     let timeline = hx_compile::compile(&observations, w);
     let l3 = crate::timeline_value(&store, &token, &policy, w, "episodes").await?;
-    let results = if let Some(q) = q.q {
-        store.search(&q, true, &token.prefixes).await?
+    let results = if let Some(text) = q.q {
+        let (hits, next) =
+            crate::search_page(&store, &token, &policy, &text, q.before.as_deref()).await?;
+        let mut results: Vec<serde_json::Value> = hits
+            .into_iter()
+            .map(|hit| serde_json::json!({"id":hit.id,"text":hit.text}))
+            .collect();
+        if let Some(next) = next {
+            let query: String = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("q", &text)
+                .append_pair("before", &next)
+                .finish();
+            results.push(serde_json::json!({"more":format!("?{query}")}));
+        }
+        results
     } else {
         vec![]
     };
@@ -317,11 +335,12 @@ pub async fn day(
 }
 pub async fn evidence_page(
     State(store): State<Store>,
+    Extension(policy): Extension<DisclosurePolicy>,
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> ApiResult<Html<String>> {
     let token = auth(&store, &headers, "read_raw").await?;
-    let value = authorized_evidence(&store, &token, id).await?;
+    let value = authorized_evidence(&store, &token, &policy, id).await?;
     // Embedded images must be verified raster formats; never render captured SVG/HTML.
     let mut thumbnails = vec![];
     if value["envelope"]["kind"] == "media.still"

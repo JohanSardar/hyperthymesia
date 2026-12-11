@@ -175,21 +175,118 @@ pub async fn current(store: &hx_store::Store) -> Result<DisclosurePolicy> {
 }
 
 /// Prose is indivisible: an uncited source is still an input dependency.
+/// Whether a page was written under the privacy settings, the sensitive-text
+/// setting and the source grants in force now. One that was not stays hidden
+/// whole until it is written again.
+fn written_under(
+    value: &serde_json::Value,
+    policy: &DisclosurePolicy,
+    sensitive: crate::processing::SensitiveEgress,
+) -> bool {
+    value["input_manifest"]["disclosure_policy"]["digest"] == policy.digest()
+        && value["input_manifest"]["sensitive_egress"] == serde_json::json!(sensitive)
+        && !input_namespaces(value)
+            .any(|ns| ns.starts_with("source:") && !policy.source_grants.contains(ns))
+}
+
+/// Whether the whole page may be shown: written under the current settings and
+/// every record it cites is one the AI's filter shows.
 pub async fn revision_disclosable(
     store: &hx_store::Store,
     value: &serde_json::Value,
     policy: &DisclosurePolicy,
     sensitive: crate::processing::SensitiveEgress,
 ) -> Result<bool> {
-    if value["input_manifest"]["disclosure_policy"]["digest"] != policy.digest()
-        || value["input_manifest"]["sensitive_egress"] != serde_json::json!(sensitive)
-        || input_namespaces(value)
-            .any(|ns| ns.starts_with("source:") && !policy.source_grants.contains(ns))
-    {
+    if !written_under(value, policy, sensitive) {
         return Ok(false);
     }
     let ids = crate::mcp::revision_evidence(value);
     Ok(ids.is_empty() || crate::mcp::owner_allowed_ids(store, policy, sensitive, &ids).await?)
+}
+
+/// The page as a reader without the raw permission gets it. `None` when the
+/// page was written under other settings. When a record it cites is hidden,
+/// the page stays and loses what rests on that record: the episodes that cite
+/// it, the tasks built on those episodes, and the window summary, which rests
+/// on every record. `withheld` on the page says what was left out.
+pub async fn revision_view(
+    store: &hx_store::Store,
+    value: &serde_json::Value,
+    policy: &DisclosurePolicy,
+    sensitive: crate::processing::SensitiveEgress,
+) -> Result<Option<serde_json::Value>> {
+    use serde_json::Value;
+    if !written_under(value, policy, sensitive) {
+        return Ok(None);
+    }
+    let ids = crate::mcp::revision_evidence(value);
+    let hidden = crate::mcp::hidden_ids(store, policy, sensitive, &ids).await?;
+    if hidden.is_empty() {
+        return Ok(Some(value.clone()));
+    }
+    let cites_hidden = |item: &Value| {
+        ["evidence", "outcome_evidence"].iter().any(|key| {
+            item[*key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_i64)
+                .any(|id| hidden.contains(&id))
+        })
+    };
+    let mut view = value.clone();
+    let Some(page) = view.as_object_mut() else {
+        return Ok(None);
+    };
+    let mut dropped = BTreeSet::new();
+    let mut episodes = 0;
+    if let Some(list) = page.get_mut("episodes").and_then(Value::as_array_mut) {
+        list.retain(|episode| {
+            let hide = cites_hidden(episode)
+                || episode["claims"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(&cites_hidden);
+            if hide {
+                episodes += 1;
+                if let Some(id) = episode["id"].as_str() {
+                    dropped.insert(id.to_owned());
+                }
+            }
+            !hide
+        });
+    }
+    let mut tasks = 0;
+    if let Some(list) = page.get_mut("tasks").and_then(Value::as_array_mut) {
+        let before = list.len();
+        list.retain(|task| {
+            !task["episode_ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|id| dropped.contains(id))
+        });
+        tasks = before - list.len();
+    }
+    page.insert("summary".into(), Value::String(String::new()));
+    // The audit notes can quote what was left out.
+    if page.contains_key("check_failures") {
+        page.insert("check_failures".into(), serde_json::json!([]));
+    }
+    if let Some(list) = page.get_mut("continuations").and_then(Value::as_array_mut) {
+        list.retain(|c| {
+            !c["episode_id"]
+                .as_str()
+                .is_some_and(|id| dropped.contains(id))
+        });
+    }
+    page.insert(
+        "withheld".into(),
+        serde_json::json!({"episodes": episodes, "tasks": tasks, "summary": true}),
+    );
+    Ok(Some(view))
 }
 pub(crate) fn input_namespaces(value: &serde_json::Value) -> impl Iterator<Item = &str> {
     value["input_manifest"]["input_namespaces"]

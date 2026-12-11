@@ -175,7 +175,7 @@ async fn run_one_interval<H: Handler>(
     Ok(true)
 }
 
-/// Pre-provider readiness refunds attempts; rate limits after launch spend them.
+/// A deferral is not a failed try: the job waits and runs again with its tries unchanged.
 #[derive(Debug)]
 pub enum Deferred {
     NormalizationPending,
@@ -211,8 +211,8 @@ async fn defer_attempt(store: &hx_store::Store, job: &Job, reason: &Deferred) ->
         Deferred::ProviderBusy => Ts(now.0 + 5_000_000),
         _ => Ts(now.0 + 1_000_000),
     };
-    let changed = sqlx::query("UPDATE jobs SET state=CASE WHEN $5 AND attempts>=max_attempts THEN 'failed' ELSE 'ready' END,attempts=CASE WHEN $5 THEN attempts WHEN request_version>leased_version AND kind<>'interpret' THEN 0 ELSE max(attempts-1,0) END,last_error=$3,available_at=$4,lease_until=NULL,lease_owner=NULL WHERE id=$1 AND lease_owner=$2 AND state='running' AND lease_until>$6")
-        .bind(job.id).bind(&job.owner).bind(reason.to_string()).bind(at).bind(matches!(reason,Deferred::RateLimited)).bind(now).execute(&mut *tx).await?.rows_affected()==1;
+    let changed = sqlx::query("UPDATE jobs SET state='ready',attempts=CASE WHEN request_version>leased_version AND kind<>'interpret' THEN 0 ELSE max(attempts-1,0) END,last_error=$3,available_at=$4,lease_until=NULL,lease_owner=NULL WHERE id=$1 AND lease_owner=$2 AND state='running' AND lease_until>$5")
+        .bind(job.id).bind(&job.owner).bind(reason.to_string()).bind(at).bind(now).execute(&mut *tx).await?.rows_affected()==1;
     tx.commit().await?;
     Ok(changed)
 }

@@ -26,12 +26,20 @@ async fn record(
     start: chrono::DateTime<Utc>,
     end: Option<chrono::DateTime<Utc>>,
 ) -> Result<i64> {
+    record_as(store, "source:review", start, end).await
+}
+async fn record_as(
+    store: &Store,
+    connection: &str,
+    start: chrono::DateTime<Utc>,
+    end: Option<chrono::DateTime<Utc>>,
+) -> Result<i64> {
     let mut time = ObservationTime::point(start);
     time.source_end = end;
     let envelope = Envelope {
         envelope_version: 1,
         observation_id: ObservationId::generate(),
-        connector_instance: ConnectorInstance::new("source:review"),
+        connector_instance: ConnectorInstance::new(connection),
         source_key: SourceKey::new("retreat"),
         revision: Revision::append_only(),
         operation: Operation::Observe,
@@ -126,8 +134,9 @@ async fn s2_erase_does_not_leave_deleted_content_readable_by_agent_sql() -> Resu
     let _turn = TURN.lock().await;
     let dir = tempfile::tempdir()?;
     let store = Store::create(&dir.path().join("state")).await?;
-    record(&store, at(), None).await?;
     let source = store.connect_source("Review", "Synthetic only", 1).await?;
+    // The deleted record is this connection's own, so its tables may hold a copy.
+    record_as(&store, source.connector_instance.as_str(), at(), None).await?;
     let mut policy = DisclosurePolicy::laptop();
     policy
         .source_grants
@@ -228,5 +237,43 @@ async fn n1_deleting_backup_does_not_hide_unfinished_erase() -> Result<()> {
             .any(|e| e["action"] == "deleting"),
         "N1: deleting a backup hid the only unfinished erase record: {body}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn issue105_erase_retry_clears_tables_after_the_range_records_are_gone() -> Result<()> {
+    let _turn = TURN.lock().await;
+    let dir = tempfile::tempdir()?;
+    let store = Store::create(&dir.path().join("state")).await?;
+    let source = store
+        .connect_source("Review retry", "Synthetic only", 1)
+        .await?;
+    let id = record_as(&store, source.connector_instance.as_str(), at(), None).await?;
+    let table = format!("s_{}_notes", source.id);
+    let db = rusqlite::Connection::open(store.data_dir.join("agent.sqlite"))?;
+    db.execute_batch(&format!(
+        "CREATE TABLE {table}(text TEXT);
+         INSERT INTO {table} VALUES ('synthetic deleted content');
+         CREATE TRIGGER refuse_delete BEFORE DELETE ON {table}
+         BEGIN SELECT RAISE(ABORT,'synthetic write failure'); END;"
+    ))?;
+    let (status, body) = erase(&store, true).await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    db.execute_batch("DROP TRIGGER refuse_delete;")?;
+
+    // Avoid colliding with the first backup's wall-clock name in this fast test.
+    for entry in std::fs::read_dir(hx_server::admin_api::backups_dir(&store))? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            std::fs::rename(entry.path(), dir.path().join(entry.file_name()))?;
+        }
+    }
+    let (status, body) = erase(&store, true).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows: i64 = db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+        row.get(0)
+    })?;
+    assert_eq!(rows, 0, "successful retry left a copy of erased content");
+    assert!(store.evidence(id).await?.is_none());
     Ok(())
 }

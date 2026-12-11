@@ -794,7 +794,9 @@ fn range_scope(r: &Range) -> ApiResult<Scope> {
         end: r.end,
     })
 }
-async fn agent_tables(store: &Store) -> anyhow::Result<Vec<(String, i64)>> {
+/// The agent's own tables that belong to these connections (`s_<id>_...`),
+/// with their row counts. They carry no times, only whose they are.
+async fn agent_tables(store: &Store, sources: &[String]) -> anyhow::Result<Vec<(String, i64)>> {
     let path = store.data_dir.join("agent.sqlite");
     let conn =
         rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -806,6 +808,12 @@ async fn agent_tables(store: &Store) -> anyhow::Result<Vec<(String, i64)>> {
         .collect::<Result<_, _>>()?;
     let mut out = vec![];
     for name in names {
+        if !sources
+            .iter()
+            .any(|id| name.starts_with(&format!("s_{id}_")))
+        {
+            continue;
+        }
         let count: i64 = conn.query_row(
             &format!("SELECT count(*) FROM \"{}\"", name.replace('"', "\"\"")),
             [],
@@ -826,7 +834,7 @@ async fn erase_plan(
         .erase_plan(&range_scope(&range)?)
         .await
         .map_err(failed)?;
-    let tables: Vec<Value> = agent_tables(&store)
+    let tables: Vec<Value> = agent_tables(&store, &plan.sources)
         .await
         .unwrap_or_default()
         .into_iter()
@@ -847,30 +855,50 @@ async fn erase_range(
         return Err(bad("confirm the delete"));
     }
     let scope = range_scope(&range)?;
-    let _busy = BUSY.try_lock().map_err(|_| {
+    let busy = BUSY.try_lock().map_err(|_| {
         ApiError(
             StatusCode::CONFLICT,
             "Another backup or delete is running".into(),
         )
     })?;
+    // The backup takes minutes. A confirmed delete runs to its end even when
+    // the page that asked is closed meanwhile.
+    tokio::spawn(async move {
+        let _busy = busy;
+        erase_confirmed(store, range, scope).await
+    })
+    .await
+    .map_err(|error| failed(error.into()))?
+}
+async fn erase_confirmed(
+    store: Store,
+    range: Range,
+    scope: hx_store::erase::Scope,
+) -> ApiResult<Json<Value>> {
     // No backup, no delete.
     let (backup, _) = take_backup(&store, "before-delete").await.map_err(failed)?;
     // No log, no delete: the entry is written before anything goes.
     append_log(&store, json!({"at": Utc::now(), "action": "deleting", "start": range.start, "end": range.end, "backup": backup}))
         .map_err(failed)?;
+    // The agent's own tables have no times, so the tables of a connection
+    // that loses a record or a lookup may hold copies of what goes. Those are
+    // emptied first, while the range still says whose they are, so a failure
+    // here deletes nothing and a retry finds the same tables. The agent fills
+    // them again at its next setup; the rest stay.
+    let plan = store.erase_plan(&scope).await.map_err(failed)?;
+    let cleared = clear_agent_tables(&store, &plan.sources)
+        .await
+        .map_err(|error| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "Nothing was deleted: the agent's own tables couldn't be emptied: {}",
+                    plain(&error)
+                ),
+            )
+        })?;
     let summary = store.erase(&scope).await.map_err(failed)?;
     *STORAGE.lock().expect("storage cache") = None;
-    // The agent's own tables have no times, so they may hold copies of what
-    // went; they're always emptied, and the agent fills them at its next setup.
-    let cleared = clear_agent_tables(&store).await.map_err(|error| {
-        ApiError(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!(
-                "The time was deleted, but the agent's own tables couldn't be emptied: {}",
-                plain(&error)
-            ),
-        )
-    })?;
     let entry = json!({"at": Utc::now(), "action": "deleted_range", "start": range.start, "end": range.end, "backup": backup, "removed": summary, "agent_tables_cleared": cleared});
     if let Err(error) = append_log(&store, entry.clone()) {
         tracing::error!(
@@ -881,8 +909,8 @@ async fn erase_range(
     }
     Ok(Json(entry))
 }
-async fn clear_agent_tables(store: &Store) -> anyhow::Result<Vec<String>> {
-    let tables = agent_tables(store).await?;
+async fn clear_agent_tables(store: &Store, sources: &[String]) -> anyhow::Result<Vec<String>> {
+    let tables = agent_tables(store, sources).await?;
     let path = store.data_dir.join("agent.sqlite");
     let conn = rusqlite::Connection::open(&path)?;
     conn.execute_batch("PRAGMA secure_delete=ON")?;

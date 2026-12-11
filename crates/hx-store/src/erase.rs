@@ -50,6 +50,9 @@ pub struct Summary {
     /// or ended after a range are removed whole, so this can be wider.
     pub first: Option<DateTime<Utc>>,
     pub last: Option<DateTime<Utc>>,
+    /// Ids of the connections that lose a record or a lookup. The agent's own
+    /// tables carry no times, only the connection they belong to.
+    pub sources: Vec<String>,
 }
 
 const LOCKS: [&str; 3] = [
@@ -189,6 +192,14 @@ async fn summarize(conn: &mut sqlx::SqliteConnection, scope: &Scope) -> Result<S
             .await?,
             Scope::Older { .. } => 0,
         };
+    let sources: Vec<String> = match scope {
+        Scope::Range { start, end } => sqlx::query_scalar("SELECT id FROM sources WHERE connector_instance IN (SELECT connector_instance FROM events WHERE id IN (SELECT id FROM temp.erase_ids)) OR connector_instance IN (SELECT connector_instance FROM live_snapshots WHERE created_at >= $1 AND created_at < $2) ORDER BY id")
+            .bind(Ts::from(*start))
+            .bind(Ts::from(*end))
+            .fetch_all(&mut *conn)
+            .await?,
+        Scope::Older { .. } => vec![],
+    };
     let time = |v: Option<i64>| v.and_then(DateTime::<Utc>::from_timestamp_micros);
     Ok(Summary {
         records: row.get("records"),
@@ -205,6 +216,7 @@ async fn summarize(conn: &mut sqlx::SqliteConnection, scope: &Scope) -> Result<S
         lookups,
         first: time(row.get("first")),
         last: time(row.get("last")),
+        sources,
     })
 }
 

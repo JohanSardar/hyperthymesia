@@ -49,18 +49,19 @@ impl Store {
         sqlx::query("UPDATE jobs SET state='done',revivals=3 WHERE kind='interpret' AND state<>'running' AND window_start+100800000000<=$1").bind(now).execute(&mut *tx).await?;
         tx.commit().await
     }
+    /// Old windows the catch-up has queued: the day it asked, the window, and
+    /// whether a worker has picked the request up.
     pub async fn sweep_reservations(
         &self,
     ) -> Result<Vec<(chrono::NaiveDate, DateTime<Utc>, bool)>> {
         let rows: Vec<(String, Ts, bool)> =
-            sqlx::query_as("SELECT day,start_at,started FROM daily_sweeps ORDER BY day")
+            sqlx::query_as("SELECT payload->>'sweep_day',window_start,state<>'ready' OR attempts>0 FROM jobs WHERE json_type(payload,'$.catch_up') IS NOT NULL AND json_type(payload,'$.sweep_day') IS NOT NULL ORDER BY window_start DESC")
                 .fetch_all(&self.pool)
                 .await?;
         rows.into_iter()
             .map(|(day, at, started)| Ok((day.parse()?, at.into(), started)))
             .collect()
     }
-
     pub async fn window_state(&self, w: Interval) -> Result<WindowState> {
         Ok(sqlx::query_as(
             "SELECT generation,dirty,canonical_revision FROM windows WHERE start_at=$1",
@@ -146,17 +147,6 @@ impl Store {
         .fetch_one(&self.pool)
         .await?;
         Ok((at.into(), sequence.parse::<u64>()?.to_string()))
-    }
-    /// Move a synthetic reservation and its request past the UTC-day boundary.
-    pub async fn expire_sweep_day(&self) -> Result<()> {
-        let mut tx = self.begin_write().await?;
-        sqlx::query("UPDATE daily_sweeps SET day=date(day,'-1 day')")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("UPDATE jobs SET payload=json_set(payload,'$.sweep_day',date(payload->>'sweep_day','-1 day')) WHERE json_type(payload,'$.sweep_day') IS NOT NULL")
-            .execute(&mut *tx).await?;
-        tx.commit().await?;
-        Ok(())
     }
     /// Deterministically defer a worker at the provider guard, after sweep admission.
     pub async fn hold_interpretation_gate(&self, w: Interval) -> Result<InterpretationGate> {

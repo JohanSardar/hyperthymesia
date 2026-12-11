@@ -66,8 +66,6 @@ pub async fn run(store: &Store, job: &hx_jobs::Job) -> Result<()> {
             return Ok(());
         }
     }
-    // The spending limit holds setup like any other run, until next month or a raise.
-    crate::run_log::check_spending(store).await?;
     let mut broker = Broker::new(
         store.clone(),
         crate::disclosure::current(store).await?,
@@ -134,6 +132,8 @@ pub async fn run(store: &Store, job: &hx_jobs::Job) -> Result<()> {
     }
     match result {
         Ok(()) => Ok(()),
+        // A busy or rate-limited login is a wait, not a failed try: the job runs again.
+        Err(error) if error.downcast_ref::<hx_jobs::Deferred>().is_some() => Err(error),
         Err(_) => {
             // A refused key with nothing saved won't improve on a second paid attempt.
             let key_dead = broker.audit.lock().await.key_refused

@@ -1636,6 +1636,27 @@ pub(crate) async fn owner_allowed_ids(
     Ok(true)
 }
 
+/// The cited records the AI's filter does not show now, or that are gone.
+pub(crate) async fn hidden_ids(
+    store: &Store,
+    policy: &DisclosurePolicy,
+    sensitive: SensitiveEgress,
+    ids: &[i64],
+) -> Result<std::collections::BTreeSet<i64>> {
+    let mut hidden = std::collections::BTreeSet::new();
+    for id in ids {
+        let shown = store
+            .source_envelope(*id)
+            .await?
+            .and_then(|value| serde_json::from_value::<Envelope>(value).ok())
+            .is_some_and(|envelope| visible(policy, sensitive, &envelope));
+        if !shown {
+            hidden.insert(*id);
+        }
+    }
+    Ok(hidden)
+}
+
 fn visible(policy: &DisclosurePolicy, sensitive: SensitiveEgress, e: &Envelope) -> bool {
     !(sensitive == SensitiveEgress::Redact && e.connector_instance.as_str().starts_with("source:"))
         && policy.effective_class(e) != Sensitivity::Restricted

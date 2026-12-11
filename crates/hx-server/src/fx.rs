@@ -122,6 +122,7 @@ impl Selection {
                 anyhow::Error::new(hx_jobs::Deferred::Until(
                     chrono::Utc::now() + chrono::Duration::minutes(5),
                 ))
+                .context(crate::run_log::Problem::NoModel)
                 .context("choose a provider and model in Settings first")
             })?;
         let selection = Self {
@@ -193,6 +194,7 @@ async fn doctor_selection(
     let credential = credential_path(config, &selection.provider);
     if login_file(&selection.provider).is_some() {
         let metadata = std::fs::symlink_metadata(&credential)
+            .context(crate::run_log::Problem::SignIn)
             .context("fx login missing; run fx login for HX_FX_PROVIDER")?;
         ensure!(
             metadata.is_file(),
@@ -229,10 +231,10 @@ async fn doctor_selection(
         }
     } else {
         let key = key.unwrap_or_default();
-        ensure!(
-            !key.trim().is_empty() && !key.chars().any(char::is_control),
-            "fx gateway login requires a nonempty AI_GATEWAY_API_KEY"
-        );
+        if key.trim().is_empty() || key.chars().any(char::is_control) {
+            return Err(crate::run_log::Problem::Key
+                .error("fx gateway login requires a nonempty AI_GATEWAY_API_KEY"));
+        }
     }
     // fx version checks must not load the owner's profile or auto-upgrade.
     let home = tempfile::Builder::new().prefix("hx-doctor-").tempdir()?;
@@ -289,13 +291,17 @@ pub(crate) async fn inspect_with(
     let _credential = login_file(provider)
         .map(|name| {
             CredentialLease::acquire(&credential_path(&config, provider), profile.join(name))
-                .with_context(|| {
-                    format!("fx {provider} credential unavailable; run fx login {provider}")
+                .map_err(|error| {
+                    login_unavailable(
+                        error,
+                        format!("fx {provider} credential unavailable; run fx login {provider}"),
+                    )
                 })
         })
         .transpose()?;
     if provider == "gateway" && crate::preferences::gateway_key(store)?.is_none() {
-        anyhow::bail!("fx gateway login requires a nonempty AI_GATEWAY_API_KEY");
+        return Err(crate::run_log::Problem::Key
+            .error("fx gateway login requires a nonempty AI_GATEWAY_API_KEY"));
     }
     let mut command = tokio::process::Command::new(&config.binary);
     command
@@ -344,17 +350,24 @@ pub(crate) async fn inspect_with(
     }
     let response = response?;
     let failure = |response: &std::process::Output| {
+        if serde_json::from_slice::<Value>(&response.stdout).is_ok_and(|value| auth_refused(&value))
+        {
+            return auth_problem(provider)
+                .error(format!("fx {provider} refused the saved login or key"));
+        }
+        // While fx waits out a limit it reports it only as a stderr notice, with no type.
         let text = format!(
             "{} {}",
             String::from_utf8_lossy(&response.stdout),
             String::from_utf8_lossy(&response.stderr)
         );
-        match crate::run_log::provider_failure(&text, provider) {
-            Some(kind) => anyhow::anyhow!("fx {provider} {kind}"),
-            None if text.to_lowercase().contains("usage limit") || text.contains("429") => {
-                hx_jobs::Deferred::RateLimited.into()
-            }
-            None => anyhow::anyhow!("provider request failed"),
+        if serde_json::from_slice::<Value>(&response.stdout).is_ok_and(|v| rate_limit_named(&v))
+            || text.to_lowercase().contains("usage limit")
+            || text.contains("429")
+        {
+            hx_jobs::Deferred::RateLimited.into()
+        } else {
+            anyhow::anyhow!("provider request failed")
         }
     };
     if !response.status.success() {
@@ -375,6 +388,45 @@ pub(crate) async fn inspect_with(
         );
     }
     Ok(value)
+}
+
+/// Whether fx's own typed answer says the saved login or key is missing,
+/// unusable or was refused. fx names these in fields of its own; nothing is
+/// read out of its message text.
+fn auth_refused(value: &Value) -> bool {
+    value["auth_failure"].is_object()
+        || matches!(
+            value["error"].as_str(),
+            Some("MissingCredentials" | "CredentialStorageUnavailable")
+        )
+        || value["code"] == "AuthenticationRejected"
+}
+/// fx's own type name for a provider rate limit, where it gives one.
+fn rate_limit_named(value: &Value) -> bool {
+    value["error"] == "RateLimited" || value["code"] == "RateLimited"
+}
+/// A gateway signs in with a key; the subscriptions with a saved login.
+fn auth_problem(provider: &str) -> crate::run_log::Problem {
+    if matches!(provider, "gateway" | "vercel") {
+        crate::run_log::Problem::Key
+    } else {
+        crate::run_log::Problem::SignIn
+    }
+}
+/// The saved login could not be handed to fx. Another run holding it is a
+/// wait, not a sign-in problem; a missing or unreadable file needs a sign-in.
+fn login_unavailable(error: anyhow::Error, detail: String) -> anyhow::Error {
+    let busy = matches!(
+        error.downcast_ref::<hx_jobs::Deferred>(),
+        Some(hx_jobs::Deferred::ProviderBusy)
+    );
+    if busy {
+        error.context(detail)
+    } else {
+        error
+            .context(crate::run_log::Problem::SignIn)
+            .context(detail)
+    }
 }
 
 // Share fx's own advisory lock name so refreshed subscription credentials survive
@@ -610,7 +662,7 @@ pub async fn run(config: &Config, broker: &Broker, instruction: &str) -> Result<
         ),
     )
     .await
-    .context("fx run timeout")?
+    .map_err(|_| crate::run_log::Problem::Timeout.error("fx run timeout"))?
 }
 async fn run_limited(
     config: &Config,
@@ -642,10 +694,13 @@ async fn run_limited(
                 &credential_path(config, &selection.provider),
                 profile.join(name),
             )
-            .with_context(|| {
-                format!(
-                    "fx {} credential unavailable; check HX_FX_CREDENTIAL or run fx login {}",
-                    selection.provider, selection.provider
+            .map_err(|error| {
+                login_unavailable(
+                    error,
+                    format!(
+                        "fx {} credential unavailable; check HX_FX_CREDENTIAL or run fx login {}",
+                        selection.provider, selection.provider
+                    ),
                 )
             })
         })
@@ -656,12 +711,13 @@ async fn run_limited(
             return Err(anyhow::Error::new(hx_jobs::Deferred::Until(
                 chrono::Utc::now() + chrono::Duration::minutes(5),
             )))
+            .context(crate::run_log::Problem::Key)
             .context("fx gateway login requires a nonempty AI_GATEWAY_API_KEY");
         }
-        ensure!(
-            !key.trim().is_empty() && !key.chars().any(char::is_control),
-            "fx gateway login requires a nonempty AI_GATEWAY_API_KEY"
-        );
+        if key.chars().any(char::is_control) {
+            return Err(crate::run_log::Problem::Key
+                .error("fx gateway login requires a nonempty AI_GATEWAY_API_KEY"));
+        }
         Some(key)
     } else {
         None
@@ -762,16 +818,12 @@ async fn run_limited(
     let value: Value = match serde_json::from_slice(&response.stdout) {
         Ok(value) => value,
         Err(error) => {
-            if let Some(kind) = crate::run_log::provider_failure(
-                &String::from_utf8_lossy(&response.stderr),
-                &selection.provider,
-            ) {
-                anyhow::bail!("fx {} {kind}", selection.provider);
-            }
-            return Err(anyhow::Error::new(error).context(format!(
-                "invalid fx response; check the {} login and selected model",
-                selection.provider
-            )));
+            return Err(anyhow::Error::new(error)
+                .context(crate::run_log::Problem::Output)
+                .context(format!(
+                    "invalid fx response; check the {} login and selected model",
+                    selection.provider
+                )));
         }
     };
     let value = broker
@@ -779,18 +831,18 @@ async fn run_limited(
         .await?
         .scrub_json(&filter.scrub_json(&value));
     if response.status.success() && value["exit_code"] == 0 {
-        ensure!(value["model"] == selection.model, "fx model mismatch");
-        ensure!(
-            value["steps"].as_u64().is_some_and(|n| n < steps),
-            "fx turn budget exhausted"
-        );
+        if value["model"] != selection.model {
+            return Err(crate::run_log::Problem::Model.error("fx model mismatch"));
+        }
+        if !value["steps"].as_u64().is_some_and(|n| n < steps) {
+            return Err(crate::run_log::Problem::TooLong.error("fx turn budget exhausted"));
+        }
         let calls = value["tool_calls"]
             .as_array()
             .context("missing fx tool log")?;
-        ensure!(
-            calls.len() <= crate::mcp::MAX_CALLS,
-            "fx tool budget exhausted"
-        );
+        if calls.len() > crate::mcp::MAX_CALLS {
+            return Err(crate::run_log::Problem::TooLong.error("fx tool budget exhausted"));
+        }
         // A denied built-in call is harmless, but never accept a successful one.
         ensure!(
             calls.iter().all(|c| c["status"] != "success"
@@ -800,32 +852,28 @@ async fn run_limited(
                         || matches!(s, "capability_search" | "mcp_select_tool"))),
             "unexpected successful fx built-in tool"
         );
-        ensure!(
-            value["final_output"]
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty()),
-            "missing fx final output"
-        );
+        if !value["final_output"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(crate::run_log::Problem::Output.error("missing fx final output"));
+        }
         return Ok(value);
     }
+    // fx's typed sign-in refusal comes first; its words can mention a status code.
+    if auth_refused(&value) {
+        return Err(auth_problem(&selection.provider).error(format!(
+            "fx {} refused the saved login or key",
+            selection.provider
+        )));
+    }
     let rate_limited = value["error"].to_string().to_lowercase();
-    if rate_limited.contains("rate limit")
+    if rate_limit_named(&value)
+        || rate_limited.contains("rate limit")
         || rate_limited.contains("429")
         || rate_limited.contains("usage limit")
     {
         return Err(hx_jobs::Deferred::RateLimited.into());
-    }
-    if let Some(kind) = crate::run_log::provider_failure(
-        &format!(
-            "{rate_limited} {}",
-            String::from_utf8_lossy(&response.stderr)
-        ),
-        &selection.provider,
-    ) {
-        anyhow::bail!(
-            "fx {} {kind}; sign in again or check the model",
-            selection.provider
-        );
     }
     anyhow::bail!(
         "fx {} provider failed; check the selected model and {} login",
@@ -949,7 +997,7 @@ pub(crate) async fn interpret_window_with_settle(
         remaining.timeout = config
             .timeout
             .checked_sub(started.elapsed())
-            .context("fx run timeout")?;
+            .ok_or_else(|| crate::run_log::Problem::Timeout.error("fx run timeout"))?;
         let used: u64 = responses
             .iter()
             .filter_map(|v: &Value| v["steps"].as_u64())
@@ -958,7 +1006,7 @@ pub(crate) async fn interpret_window_with_settle(
             .max_steps
             .checked_sub(used)
             .filter(|n| *n > 0)
-            .context("fx turn budget exhausted")?;
+            .ok_or_else(|| crate::run_log::Problem::TooLong.error("fx turn budget exhausted"))?;
         let result = match tokio::time::timeout(
             remaining.timeout,
             run_limited(&remaining, &selection, &broker, &instruction, steps),
@@ -966,7 +1014,7 @@ pub(crate) async fn interpret_window_with_settle(
         .await
         {
             Ok(result) => result,
-            Err(_) => Err(anyhow::anyhow!("fx run timeout")),
+            Err(_) => Err(crate::run_log::Problem::Timeout.error("fx run timeout")),
         };
         let response = match result {
             Ok(response) => response,
@@ -979,11 +1027,13 @@ pub(crate) async fn interpret_window_with_settle(
         };
         let text = response["final_output"]
             .as_str()
-            .context("fx final output")?
+            .ok_or_else(|| crate::run_log::Problem::Output.error("fx final output"))?
             .to_owned();
         responses.push(response);
         let audit = broker.audit.lock().await;
-        ensure!(!audit.exhausted, "MCP budget exhausted");
+        if audit.exhausted {
+            return Err(crate::run_log::Problem::TooLong.error("MCP budget exhausted"));
+        }
         let mut cited = audit.digest_evidence.clone();
         cited.extend(audit.evidence.clone());
         let evidence: Vec<_> = cited.into_values().collect();
@@ -1248,14 +1298,17 @@ pub(crate) async fn interpret_window_with_settle(
     }
     // A paid result exists from here on: writer contention must not cost it.
     hx_store::retry_busy("check generation", |_| broker.check_generation()).await?;
-    let interpretation = best.context("invalid fx interpretation")?;
-    ensure!(
-        crate::disclosure::current(store).await?.digest() == policy.digest()
-            && SensitiveEgress::from_env() == sensitive,
-        "disclosure policy changed during run"
-    );
+    let interpretation =
+        best.ok_or_else(|| crate::run_log::Problem::Output.error("invalid fx interpretation"))?;
+    if crate::disclosure::current(store).await?.digest() != policy.digest()
+        || SensitiveEgress::from_env() != sensitive
+    {
+        return Err(crate::run_log::Problem::Superseded.error("disclosure policy changed during run"));
+    }
     let audit = broker.audit.lock().await;
-    ensure!(!audit.exhausted, "MCP budget exhausted");
+    if audit.exhausted {
+        return Err(crate::run_log::Problem::TooLong.error("MCP budget exhausted"));
+    }
     let namespaces: Vec<String> = audit.input_namespaces.iter().cloned().collect();
     let mut value = serde_json::to_value(interpretation)?;
     let timeline_hash = hx_store::retry_busy("read timeline hash", |_| {
@@ -1268,7 +1321,9 @@ pub(crate) async fn interpret_window_with_settle(
         value["input_manifest"]["prior_revision_ids"] = json!(prior.prior_revision_ids);
     }
     let source_addons = json!(audit.source_addons.values().flatten().collect::<Vec<_>>());
-    ensure!(source_addons == serde_json::to_value(crate::setup::active_addons(store, &namespaces).await?)?, "source add-ons changed during run");
+    if source_addons != serde_json::to_value(crate::setup::active_addons(store, &namespaces).await?)? {
+        return Err(crate::run_log::Problem::Superseded.error("source add-ons changed during run"));
+    }
     value["input_manifest"]["source_addons"] = source_addons;
     value["agent_run"] = json!({"digest":digest,"fx_version":FX_VERSION,"model":selection.model,"effort":selection.effort,"fast":false,"prompt_version":PROMPT_VERSION,"calls":audit.calls,"evidence":audit.evidence,"responses":responses});
     let value = broker.secret_filter().await?.scrub_json(&value);

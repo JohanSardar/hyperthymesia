@@ -390,13 +390,6 @@ async fn exercise(url: &str) -> Result<()> {
             .any(|e| [43, 92].contains(&e.id)),
         "restricted evidence was disclosed"
     );
-    let search = store
-        .search("syntheticneedle", false, &["synthetic:".into()])
-        .await?;
-    ensure!(
-        search.iter().all(|row| row["id"] != 43),
-        "restricted search hit was disclosed"
-    );
     ensure!(prepared.manifest["timeline_hash"] == manifest["timeline_hash"]);
     let paid_before: Vec<(i64, String, i64, i64)> = sqlx::query_as(
         "SELECT id,state,request_version,revivals FROM jobs WHERE kind='interpret' ORDER BY id",

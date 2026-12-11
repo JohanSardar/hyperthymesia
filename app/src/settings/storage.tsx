@@ -508,7 +508,7 @@ function DeleteRange({ onDone }: { onDone: () => void }) {
                 </p>
                 {tables.length > 0 && (
                   <p className="row-description">
-                    The agent's own tables are emptied too ({tables.map((t) => `${t.name}: ${t.rows} rows`).join(", ")}). They have no times, so they may hold something from this range. The agent fills them again at its next setup.
+                    The agent's own tables for the connections this range touches are emptied too ({tables.map((t) => `${t.name}: ${t.rows} rows`).join(", ")}). They have no times, so they may hold something from this range. The agent fills them again at its next setup. Tables of other connections stay.
                   </p>
                 )}
               </>

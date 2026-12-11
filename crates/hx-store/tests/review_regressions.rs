@@ -28,13 +28,18 @@ async fn punctuation_only_search_terms_are_ignored() -> Result<()> {
         "orchid \" report",
     ] {
         assert_eq!(
-            store.search(q, false, &["test:".into()]).await?.len(),
+            store.search(q, &["test:".into()], None, 100).await?.len(),
             1,
             "{q}"
         );
     }
     for q in ["-", "& --", "\""] {
-        assert!(store.search(q, false, &["test:".into()]).await?.is_empty());
+        assert!(
+            store
+                .search(q, &["test:".into()], None, 100)
+                .await?
+                .is_empty()
+        );
     }
     Ok(())
 }
@@ -205,7 +210,7 @@ async fn empty_sweep_selection_does_not_take_writer() -> Result<()> {
     let gate = store.begin_write().await?;
     let result = tokio::time::timeout(
         std::time::Duration::from_millis(200),
-        store.schedule_daily_sweep(Utc::now()),
+        store.schedule_catch_up(Utc::now(), None),
     )
     .await;
     gate.rollback().await?;

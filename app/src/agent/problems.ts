@@ -43,7 +43,7 @@ function describeProblem(code: string | null, providerId: ProviderId | null, kin
     case "spending_limit":
       return {
         title: "This month's spending limit is reached",
-        body: "No new runs start until next month, or until you raise or remove the limit. Runs already going finished.",
+        body: "No new write-ups start until next month, or until you raise or remove the limit. Runs already going finished.",
         fix: "limit",
         fixLabel: "Change the limit",
       }
@@ -60,7 +60,7 @@ function describeProblem(code: string | null, providerId: ProviderId | null, kin
     case "waiting":
       return { title: "Waiting for the window to settle", body: "It runs once the last few minutes of recording are in.", fix: null }
     default:
-      return { title: "Something went wrong", body: `${nothing} The server log has the details.`, fix: "rerun", fixLabel: "Run again" }
+      return { title: "Something went wrong", body: `${name} didn't complete it. ${nothing} Check the model and effort you chose, then run it again. The server log has the details.`, fix: "rerun", fixLabel: "Run again" }
   }
 }
 
