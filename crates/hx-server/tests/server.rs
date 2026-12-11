@@ -2374,6 +2374,20 @@ if mode=='round-two-absent-tool-target':
  good=answer['episodes'][0]
  good.update(intervals=[{'start':start,'end':start}],evidence=[current['id']],continues_episode_id='earlier')
  good['claims'][0].update(basis='inferred',evidence=[current['id']])
+if mode=='review-superseded-join':
+ good=answer['episodes'][0]
+ current=next(item for item in data['evidence'] if item['at']==start)
+ good.update(intervals=[{'start':start,'end':start}],evidence=[current['id']])
+ good['claims'][0].update(basis='inferred',evidence=[current['id']])
+ if repair:
+  changes=json.loads(instr.split('<changes_made_by_the_checks>')[1].split('</changes_made_by_the_checks>')[0])
+  assert any(c['item']=='synthetic-losing-join' and 'earlier' in c['what_happened'] for c in changes)
+ else:
+  result=rpc('tools/call',{'name':'continue_episode','arguments':{'prior_episode_id':'earlier','episode_id':good['id'],'starts_at':start,'ends_at':start,'title':'Revisited the synthetic nebula','description':'Read the synthetic nebula twice.'}})
+  assert json.loads(result['content'][0]['text'])['continued'] is True
+  second=json.loads(json.dumps(good))
+  second.update(id='synthetic-losing-join',continues_episode_id='earlier')
+  answer['episodes'].append(second)
 if mode=='invalid': answer='this is not JSON'
 if mode=='empty-repair':
  counter=pathlib.Path('COUNTER')
@@ -5793,6 +5807,254 @@ async fn round_two_missing_tool_episode_does_not_displace_verified_default() {
             record["episode_id"] == "synthetic-episode" && record["outcome"] == "defaulted"
         }),
         "{audit:?}"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn issue_103_review_search_cursor_advances_with_equal_timestamps() {
+    use hx_server::{mcp::Broker, processing::SensitiveEgress};
+
+    let f = Fixture::new().await;
+    let records: Vec<_> = (0..90)
+        .map(|i| event(&format!("same-time-{i:03}"), 1))
+        .collect();
+    let window = hx_store::window_at(records[0].time.observed_at);
+    let ack = ingest(&f.store, records).await;
+    assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+    let broker = Broker::new(
+        f.store.clone(),
+        DisclosurePolicy::default(),
+        SensitiveEgress::Full,
+        window,
+    );
+    let args = json!({"query":"synthetic nebula"});
+    let first = broker.call("search", args.clone()).await.unwrap();
+    assert_eq!(first["truncated"], true);
+    let mut next_args = args;
+    next_args["from"] = first["next_from"].clone();
+    let second = broker.call("search", next_args).await.unwrap();
+    assert_ne!(
+        first["evidence"][0]["id"], second["evidence"][0]["id"],
+        "following next_from returned the first record again"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn issue_103_review_read_evidence_offset_preserves_multibyte_text() {
+    use hx_server::{mcp::Broker, processing::SensitiveEgress};
+
+    let f = Fixture::new().await;
+    let mut snapshot = event("review-long-screen-text", 1);
+    let window = hx_store::window_at(snapshot.time.observed_at);
+    snapshot.kind = Kind::new("text.snapshot");
+    let expected = format!("{}end", "\u{1f680}".repeat(6000));
+    snapshot.payload = json!({
+        "surface":"example.editor","source":"accessibility","text":expected,
+        "text_sha256":"a".repeat(64),"completeness":"partial"
+    });
+    let ack = ingest(&f.store, vec![snapshot]).await;
+    assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+    let broker = Broker::new(
+        f.store.clone(),
+        DisclosurePolicy::default(),
+        SensitiveEgress::Full,
+        window,
+    );
+    let first = broker.call("timeline", json!({})).await.unwrap();
+    let evidence = &first["evidence"][0];
+    let preview: Value = serde_json::from_str(evidence["text"].as_str().unwrap()).unwrap();
+    assert!(
+        preview["next_offset"].is_number() || preview["full_text_tool"] == "read_evidence",
+        "a {}-character snapshot returned an excerpt with no continuation",
+        expected.chars().count()
+    );
+    let mut combined = String::new();
+    let mut offset = json!(0);
+    while !offset.is_null() {
+        let result = broker
+            .call(
+                "read_evidence",
+                json!({"id":evidence["id"],"offset":offset}),
+            )
+            .await
+            .unwrap();
+        let page: Value =
+            serde_json::from_str(result["evidence"][0]["text"].as_str().unwrap()).unwrap();
+        combined.push_str(page["text"].as_str().unwrap());
+        offset = page["next_offset"].clone();
+    }
+    assert_eq!(combined, expected);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn issue_103_review_prior_context_byte_cut_does_not_charge_a_call() {
+    use hx_server::{mcp::Broker, processing::SensitiveEgress};
+
+    let f = Fixture::new().await;
+    let policy = DisclosurePolicy::default();
+    let sensitive = SensitiveEgress::Full;
+    let mut window = hx_store::window_at(event("review-prior", 1).time.observed_at);
+    for _ in 0..2 {
+        let generation = f.store.generation(window).await.unwrap();
+        let revision = json!({
+            "input_manifest":{"disclosure_policy":{"digest":policy.digest()},"sensitive_egress":sensitive},
+            "episodes":[],"tasks":[],"summary":"A synthetic earlier page. ".repeat(590)
+        });
+        f.store
+            .publish_revision(window, generation, revision)
+            .await
+            .unwrap();
+        window = hx_store::window_at(window.end);
+    }
+    let broker = Broker::new(f.store.clone(), policy, sensitive, window);
+    let result = broker.call("prior_context", json!({})).await.unwrap();
+    assert_eq!(result["revisions"].as_array().unwrap().len(), 1);
+    assert!(result["next_before"].is_string());
+    assert_eq!(
+        broker.audit.lock().await.total_calls,
+        0,
+        "the byte budget cut off a revision and the partial answer was charged"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn issue_103_review_empty_search_does_not_charge_a_call() {
+    use hx_server::{mcp::Broker, processing::SensitiveEgress};
+
+    let f = Fixture::new().await;
+    let visit = event("review-missed-search", 1);
+    let window = hx_store::window_at(visit.time.observed_at);
+    ingest(&f.store, vec![visit]).await;
+    let broker = Broker::new(
+        f.store.clone(),
+        DisclosurePolicy::default(),
+        SensitiveEgress::Full,
+        window,
+    );
+    let result = broker
+        .call("search", json!({"query":"not on this screen"}))
+        .await
+        .unwrap();
+    assert_eq!(result["evidence"], json!([]));
+    assert_eq!(
+        broker.audit.lock().await.total_calls,
+        0,
+        "empty search was charged"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn issue_103_review_existing_continuation_root_survives_50_windows() {
+    use hx_server::{mcp::Broker, processing::SensitiveEgress};
+
+    let f = Fixture::new().await;
+    let policy = DisclosurePolicy::default();
+    let sensitive = SensitiveEgress::Full;
+    let mut window = hx_store::window_at(event("review-long-chain", 1).time.observed_at);
+    let mut prior_revision = None;
+    for i in 0..50 {
+        let id = format!("orchid-{i}");
+        ingest(&f.store, vec![review_focus(&id, window, "Orchid project")]).await;
+        f.store.normalize_window(window).await.unwrap();
+        let evidence = f.store.observations(window, true).await.unwrap()[0].id;
+        let mut episode = json!({
+            "id":id,"intervals":[window],"title":"Worked on Orchid",
+            "description":"Worked on Orchid in the editor.","evidence":[evidence],"confidence":0.9,
+            "claims":[{"actor":"owner","action":"edited","object":"Orchid","outcome":"unknown","basis":"inferred","evidence":[evidence]}]
+        });
+        if let Some(previous) = prior_revision {
+            episode["continues_episode_id"] = json!("orchid-0");
+            episode["continues_revision_id"] = json!(previous);
+            episode["continues_source_episode_id"] = json!(format!("orchid-{}", i - 1));
+        }
+        let generation = f.store.generation(window).await.unwrap();
+        let revision = json!({
+            "window":window,"episodes":[episode],"tasks":[],"summary":"",
+            "check_failures":[],
+            "provenance":{"model":"synthetic","prompt_version":"synthetic","compiler_version":"synthetic","input_digest":"synthetic","created_at":window.end},
+            "input_manifest":{"disclosure_policy":{"digest":policy.digest()},"sensitive_egress":sensitive}
+        });
+        let (revision, saved) = f
+            .store
+            .publish_revision(window, generation, revision)
+            .await
+            .unwrap();
+        assert!(saved);
+        prior_revision = Some(revision);
+        window = hx_store::window_at(window.end);
+    }
+    let broker = Broker::new(f.store.clone(), policy, sensitive, window);
+    let context = broker
+        .continuable_prior_context(window.start)
+        .await
+        .unwrap();
+    assert_eq!(context.continuable_episodes[0].id, "orchid-0");
+    assert_eq!(context.prior_revision_ids.len(), 50);
+    f.close().await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn issue_103_review_superseded_join_is_reported_to_the_model() {
+    let f = Fixture::new().await;
+    let window = review_seed_fx_continuation(&f.store).await;
+    let scratch = tempfile::tempdir().unwrap();
+    select_test_model(&f.store).await;
+    let config = fake_fx(scratch.path(), "review-superseded-join");
+    assert!(
+        hx_server::fx::interpret_window(&f.store, window, "review-superseded-join", &config)
+            .await
+            .unwrap()
+    );
+    let id = f
+        .store
+        .required_canonical_revision_at(window.start)
+        .await
+        .unwrap();
+    let row = f.store.revision_contents(id).await.unwrap();
+    let run: Value = row.get("agent_run");
+    assert_eq!(
+        run["responses"].as_array().unwrap().len(),
+        2,
+        "a join was stripped and the model received no repair turn naming it"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn issue_103_review_search_finds_text_after_the_preview() {
+    use hx_server::{mcp::Broker, processing::SensitiveEgress};
+
+    let f = Fixture::new().await;
+    let mut snapshot = event("review-search-long-screen-text", 1);
+    let window = hx_store::window_at(snapshot.time.observed_at);
+    snapshot.kind = Kind::new("text.snapshot");
+    snapshot.payload = json!({
+        "surface":"example.editor","source":"accessibility",
+        "text":format!("{}search-needle{}", "a".repeat(5000), "b".repeat(9000)),
+        "text_sha256":"a".repeat(64),"completeness":"partial"
+    });
+    let ack = ingest(&f.store, vec![snapshot]).await;
+    assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+    let broker = Broker::new(
+        f.store.clone(),
+        DisclosurePolicy::default(),
+        SensitiveEgress::Full,
+        window,
+    );
+    let result = broker
+        .call("search", json!({"query":"search-needle"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        result["evidence"].as_array().unwrap().len(),
+        1,
+        "the recorded match was outside the returned preview"
     );
     f.close().await;
 }

@@ -941,19 +941,26 @@ pub(crate) async fn interpret_window_with_settle(
     for attempt in 0..REPAIR_ATTEMPTS + 1 {
         run.note(if attempt == 0 { format!("Asked {} to write the day page", selection.model) } else { "Told it what the checks changed and asked it to fix those entries itself".to_owned() }).await;
         let mut remaining = config.clone();
-        remaining.timeout = config
-            .timeout
-            .checked_sub(started.elapsed())
-            .context("fx run timeout")?;
         let used: u64 = responses
             .iter()
             .filter_map(|v: &Value| v["steps"].as_u64())
             .sum();
-        let steps = config
-            .max_steps
-            .checked_sub(used)
-            .filter(|n| *n > 0)
-            .context("fx turn budget exhausted")?;
+        let left = config
+            .timeout
+            .checked_sub(started.elapsed())
+            .zip(config.max_steps.checked_sub(used).filter(|n| *n > 0));
+        let Some((timeout, steps)) = left else {
+            // Nothing is left for a correction round: the answer already
+            // checked is the page.
+            if best.is_some() {
+                break;
+            }
+            if config.timeout.checked_sub(started.elapsed()).is_none() {
+                anyhow::bail!("fx run timeout");
+            }
+            anyhow::bail!("fx turn budget exhausted");
+        };
+        remaining.timeout = timeout;
         let result = match tokio::time::timeout(
             remaining.timeout,
             run_limited(&remaining, &selection, &broker, &instruction, steps),
@@ -1158,6 +1165,14 @@ pub(crate) async fn interpret_window_with_settle(
                         })
                         .collect();
                     if fallen.is_empty() {
+                        failures.extend(superseded.iter().map(|c| hx_interpret::CheckFailure {
+                            item: c.episode_id.clone(),
+                            reason: format!(
+                                "not joined to earlier episode {}: {}. Each earlier episode is carried on by one episode; the episode stands on its own.",
+                                c.prior_episode_id,
+                                c.reason.as_deref().unwrap_or("another episode carries it on")
+                            ),
+                        }));
                         repaired.continuations.extend(superseded);
                         break (failures, repaired);
                     }
