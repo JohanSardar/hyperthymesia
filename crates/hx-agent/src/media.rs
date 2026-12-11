@@ -28,7 +28,18 @@ impl CaptureSwitch {
 struct Session {
     stream: ScreenStream,
     focus: Focus,
+    /// Where the window was when the stream started; kept only for a window
+    /// without a title, which nothing else tells apart from its siblings.
+    frame: Option<[i64; 4]>,
     stills: StillFrames<Frame>,
+}
+impl Session {
+    /// Whether `now` is still the window this stream was started on.
+    fn shows(&self, now: Option<&Focus>) -> bool {
+        now == Some(&self.focus)
+            && (self.focus.title.is_some()
+                || now.and_then(hx_macos_sys::window_frame) == self.frame)
+    }
 }
 /// The interval owns the latest approved sample independently of SCK arrivals.
 struct StillFrames<T> {
@@ -161,9 +172,7 @@ fn run_inner(
                 session.as_ref().map_or(0, |s| s.stream.dropped()),
             )?;
         }
-        let changed = session
-            .as_ref()
-            .is_some_and(|s| focus.as_ref() != Some(&s.focus));
+        let changed = session.as_ref().is_some_and(|s| !s.shows(focus.as_ref()));
         if !allowed || changed {
             session = None;
         }
@@ -175,12 +184,24 @@ fn run_inner(
                         session = Some(Session {
                             stream,
                             focus: f.clone(),
+                            frame: f
+                                .title
+                                .is_none()
+                                .then(|| hx_macos_sys::window_frame(f))
+                                .flatten(),
                             stills: StillFrames::new(),
                         });
                         unreadable = None;
                         last_hash.clear();
                     }
-                    Err(_) if f.title.is_none() => {
+                    Err(error)
+                        if f.title.is_none()
+                            && [
+                                hx_macos_sys::NO_WINDOW_BOUNDS,
+                                hx_macos_sys::NO_MATCHING_WINDOW,
+                            ]
+                            .contains(&error.as_str()) =>
+                    {
                         if unreadable.is_none() {
                             send_health(
                                 &mut producer,
@@ -216,7 +237,7 @@ fn run_inner(
                     // The page address comes from the main loop; compare the rest.
                     f.url.clone_from(&s.focus.url);
                 }
-                if now.as_ref() != Some(&s.focus)
+                if !s.shows(now.as_ref())
                     || control.is_paused()
                     || hx_macos_sys::secure_input()
                     || !screen_showing(
@@ -241,7 +262,7 @@ fn run_inner(
                 // The page address comes from the main loop; compare the rest.
                 f.url.clone_from(&s.focus.url);
             }
-            if now.as_ref() != Some(&s.focus)
+            if !s.shows(now.as_ref())
                 || control.is_paused()
                 || hx_macos_sys::secure_input()
                 || !hx_macos_sys::permissions().screen
@@ -278,7 +299,7 @@ fn run_inner(
                     // The page address comes from the main loop; compare the rest.
                     f.url.clone_from(&s.focus.url);
                 }
-                if now.as_ref() != Some(&s.focus)
+                if !s.shows(now.as_ref())
                     || control.is_paused()
                     || hx_macos_sys::secure_input()
                     || !hx_macos_sys::permissions().screen

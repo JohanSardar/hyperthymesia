@@ -337,12 +337,17 @@ pub async fn sync(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut turn = 0u64;
     let mut unreachable = false;
+    // Whether the server has answered with its Recording switch in this run.
+    let mut heard = false;
     loop {
         tick.tick().await;
         turn += 1;
         let (pause, never) = controls.unsent();
         // Changes made here go out within a second; otherwise check every 5 s.
-        if (unreachable || (pause.is_none() && never.is_none())) && !turn.is_multiple_of(5) {
+        if turn > 1
+            && (unreachable || (pause.is_none() && never.is_none()))
+            && !turn.is_multiple_of(5)
+        {
             continue;
         }
         let config = crate::config::Config::load_at(&dir).unwrap_or_else(|_| fallback.clone());
@@ -367,8 +372,14 @@ pub async fn sync(
         }
         let answer = client.get(&base).bearer_auth(&config.token).send().await;
         unreachable = answer.is_err() || unreachable && controls.unsent() != (None, None);
-        if let Ok(response) = answer
-            && response.status().is_success()
+        let Ok(response) = answer else {
+            // The server cannot be reached: go by what its switch last said.
+            if !heard {
+                recording.store(controls.last_enabled(), Ordering::Relaxed);
+            }
+            continue;
+        };
+        if response.status().is_success()
             && let Ok(value) = response.json::<serde_json::Value>().await
         {
             // An older server sends no profile: keep the Mac's own choice.
@@ -377,6 +388,7 @@ pub async fn sync(
                 controls.permission_notices.store(off, Ordering::Relaxed);
             }
             if let Some(enabled) = value["enabled"].as_bool() {
+                heard = true;
                 recording.store(enabled, Ordering::Relaxed);
                 controls.with(|s| s.enabled = Some(enabled));
                 controls

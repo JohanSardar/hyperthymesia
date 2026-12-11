@@ -290,7 +290,11 @@ impl Outbox {
                 let Some(reason) = error.downcast_ref::<BudgetRejected>() else {
                     return Err(error);
                 };
-                self.record_capture_loss(envelope, reason.0)?;
+                // A ping that does not fit is not activity: it takes none of
+                // the space kept for reporting lost activity.
+                if reason.0 != "health_budget" {
+                    self.record_capture_loss(envelope, reason.0)?;
+                }
                 Ok(false)
             }
         }
@@ -744,6 +748,61 @@ mod migration_tests {
     const LEGACY_SCHEMA: &str = r#"CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, identity TEXT UNIQUE NOT NULL, json BLOB NOT NULL, bytes INTEGER NOT NULL, created INTEGER NOT NULL DEFAULT (unixepoch())); CREATE TABLE IF NOT EXISTS blobs (sha TEXT PRIMARY KEY, media_type TEXT NOT NULL, data BLOB NOT NULL, bytes INTEGER NOT NULL, created INTEGER NOT NULL DEFAULT(unixepoch())); CREATE TABLE IF NOT EXISTS refs (event INTEGER NOT NULL, sha TEXT NOT NULL, PRIMARY KEY(event,sha)); CREATE TABLE IF NOT EXISTS pending (singleton INTEGER PRIMARY KEY CHECK(singleton=1), json BLOB NOT NULL); CREATE TABLE IF NOT EXISTS losses (id INTEGER PRIMARY KEY, sha TEXT NOT NULL, bytes INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS sequences (connector TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS reserved_events (identity TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS open_intervals (connector TEXT NOT NULL, source_key TEXT NOT NULL, json BLOB NOT NULL, PRIMARY KEY(connector,source_key)); CREATE TABLE IF NOT EXISTS observed (connector TEXT PRIMARY KEY, json BLOB NOT NULL); CREATE TABLE IF NOT EXISTS checkpoint_version (version INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS dead_letters (identity TEXT PRIMARY KEY, batch_id TEXT NOT NULL, json BLOB NOT NULL, reason TEXT NOT NULL, rejected_at INTEGER NOT NULL DEFAULT(unixepoch())); CREATE TABLE IF NOT EXISTS dead_letter_refs (identity TEXT NOT NULL, sha TEXT NOT NULL, PRIMARY KEY(identity,sha));"#;
+
+    #[test]
+    fn health_overflow_cannot_stop_capture_when_recovery_reserve_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut outbox = Outbox::open(&dir.path().join("outbox.sqlite"), 4_000, 8).unwrap();
+        let mut producer = crate::envelope::Producer::new("synthetic".into()).unwrap();
+        // The reserve can be occupied by restart closures and interruption gaps
+        // after repeated recorder restarts while the server is unreachable.
+        for i in 0..128 {
+            let mut gap = producer.calibration();
+            gap.source_key = SourceKey::new(format!("interruption:{i:03}"));
+            gap.kind = Kind::new("policy.gap");
+            gap.payload = serde_json::json!({"reason":"capture_interrupted","open":false});
+            gap.coverage = Some(Coverage {
+                scope: "capture_interrupted".into(),
+                completeness: Completeness::Unknown,
+            });
+            let tx = outbox.db.transaction().unwrap();
+            match insert_reserved(&tx, &mut gap) {
+                Ok(()) => tx.commit().unwrap(),
+                Err(e) if e.to_string() == "durable recovery reserve exhausted" => break,
+                Err(e) => panic!("could not seed a recovery gap: {e}"),
+            }
+        }
+        let mut ping = |i| {
+            producer.core(
+                format!("health:{i:03}"),
+                "0",
+                Operation::Observe,
+                CorePayload::CollectorHealth(CollectorHealth {
+                    collector: "media".into(),
+                    status: CollectorStatus::Running,
+                    last_sequence: None,
+                    last_observed_at: None,
+                    queue_age_ms: None,
+                    dropped: 0,
+                    detail: None,
+                }),
+            )
+        };
+        let rejected = (0..32)
+            .map(&mut ping)
+            .find(|event| match outbox.enqueue(event, &[]) {
+                Ok(_) => false,
+                Err(e) if e.to_string() == "health_budget" => true,
+                Err(e) => panic!("could not fill the health queue: {e}"),
+            })
+            .expect("health budget should fill");
+        let result = outbox.capture(&rejected, &[]);
+        assert!(
+            matches!(result, Ok(false)),
+            "health overflow should leave capture running, got {result:?}"
+        );
+        assert!(outbox.capture(&producer.calibration(), &[]).unwrap());
+    }
 
     #[test]
     fn pre_device_ocr_outbox_migration_keeps_every_existing_row() {

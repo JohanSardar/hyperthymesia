@@ -284,6 +284,17 @@ fn window_bounds(focus: &Focus) -> Option<CGRect> {
     }
     Some(CGRect::new(point, dimensions))
 }
+/// Where the focused window is and how large, as whole points: the only thing
+/// that tells two windows of one app apart when neither has a title.
+pub fn window_frame(focus: &Focus) -> Option<[i64; 4]> {
+    let b = window_bounds(focus)?;
+    Some([
+        b.origin.x.round() as i64,
+        b.origin.y.round() as i64,
+        b.size.width.round() as i64,
+        b.size.height.round() as i64,
+    ])
+}
 pub fn window_title(focus: &Focus) -> Option<String> {
     enable_accessibility(focus);
     string_attr(&*focused_window(focus.pid)?, "AXTitle")
@@ -775,7 +786,7 @@ impl Drop for AxObserver {
 mod media;
 mod text_walk;
 mod window_match;
-pub use media::{Frame, ScreenStream};
+pub use media::{Frame, NO_MATCHING_WINDOW, NO_WINDOW_BOUNDS, ScreenStream};
 
 pub fn session_locked() -> Option<bool> {
     let dictionary = CGSessionCopyCurrentDictionary()?;
