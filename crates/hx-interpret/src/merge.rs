@@ -676,7 +676,6 @@ pub fn continuable_prior_episodes(
             let claim_summaries = ep
                 .claims
                 .iter()
-                .take(8)
                 .map(|c| format!("{} {} {} ({})", c.actor, c.action, c.object, c.outcome))
                 .collect();
             let revision_id = ep.sources.last().map(|s| s.revision_id).unwrap_or_default();
