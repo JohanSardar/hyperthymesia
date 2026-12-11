@@ -502,8 +502,10 @@ du -sh "$NEW_STATE"
 - The Mac app's queue drains, and no new loss events appear after that.
 - Disk grows steadily, because nothing deletes blobs.
 
-**Spending doesn't stop because you moved.** Recent windows and the daily sweep still buy
-what the old server would have bought, and it starts again as soon as the server does.
+**Spending doesn't stop because you moved.** Recent windows are written up as before, and
+every older window with activity and no current page is caught up, starting as soon as the
+server does. After a long stop that can be many runs; set `catch_up_runs_per_day` or a
+monthly spending limit first if you want to bound it.
 Queued `revision24` jobs stay ready and will run when due. To see how many:
 
 ```sh

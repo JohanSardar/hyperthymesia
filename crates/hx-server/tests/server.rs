@@ -304,15 +304,7 @@ async fn search_filters_restricted_sensitive_and_foreign_namespaces() {
     }
     assert_eq!(
         f.store
-            .search("nebula", false, &token().prefixes)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        f.store
-            .search("nebula", true, &token().prefixes)
+            .search("nebula", &token().prefixes, None, 100)
             .await
             .unwrap()
             .len(),
@@ -805,7 +797,7 @@ async fn canonical_revision_checks_transitive_namespace_lineage() {
     f.close().await;
 }
 #[tokio::test]
-async fn api_withholds_canonical_revisions_citing_restricted_evidence() {
+async fn api_withholds_the_part_of_a_page_citing_restricted_evidence() {
     let f = Fixture::new().await;
     let at = (Utc::now() - Duration::minutes(1))
         .with_nanosecond(0)
@@ -872,8 +864,16 @@ async fn api_withholds_canonical_revisions_citing_restricted_evidence() {
                 assert!(value["coverage"].is_array());
                 assert_eq!(value["observed_through"], json!(at));
                 if hidden {
-                    assert_eq!(value["revisions"], json!([]), "{path}");
-                    assert!(value["interpreted_through"].is_null(), "{path}");
+                    // The page stays; what rests on the hidden record is left out.
+                    let page = &value["revisions"][0]["interpretation"];
+                    assert_eq!(value["revisions"][0]["revision_id"], revision, "{path}");
+                    assert_eq!(page["episodes"], json!([]), "{path}");
+                    assert_eq!(page["summary"], "", "{path}");
+                    assert_eq!(
+                        page["withheld"],
+                        json!({"episodes":1,"tasks":0,"summary":true}),
+                        "{path}"
+                    );
                 } else {
                     assert_eq!(value["revisions"].as_array().unwrap().len(), 1, "{path}");
                     assert_eq!(value["revisions"][0]["revision_id"], revision);
@@ -1105,15 +1105,15 @@ async fn synthetic_burst(browser_points: bool, recent: bool) {
     assert_eq!(
         canonical,
         if recent { 48 } else { 0 },
-        "each recent closed window gets a revision; historical data waits for the sweep"
+        "each recent closed window gets a revision; historical data waits for the catch-up"
     );
     hx_server::processing::schedule(&f.store).await.unwrap();
     while hx_jobs::run_one(&f.store, &runner).await.unwrap() {}
     let canonical: i64 = f.store.served_window_count().await.unwrap();
-    assert_eq!(canonical, if recent { 48 } else { 1 });
+    assert_eq!(canonical, 48, "old windows are written up too");
     assert_eq!(
         f.store.sweep_reservations().await.unwrap().len(),
-        usize::from(!recent),
+        if recent { 0 } else { 48 },
         "the recent burst must need zero sweeps"
     );
     let tail = hx_store::window_at(base + Duration::days(1));
@@ -1448,7 +1448,7 @@ async fn ocr_backfill_exact_cache_lineage_packet_and_dashboard() {
     assert_eq!(ocr[0].at, source_time);
     assert!(ocr[0].text.contains("ORCHID"));
     assert!(ocr[0].text.len() <= hx_interpret::PacketBudget::default().max_item_chars);
-    let value = hx_server::authorized_evidence(&f.store, &token(), derived_id)
+    let value = hx_server::authorized_evidence(&f.store, &token(), &Default::default(), derived_id)
         .await
         .unwrap();
     assert_eq!(value["source_event_id"], source_id);
@@ -1457,7 +1457,7 @@ async fn ocr_backfill_exact_cache_lineage_packet_and_dashboard() {
         scopes: vec!["read_raw".into()],
     };
     assert!(
-        hx_server::authorized_evidence(&f.store, &denied, derived_id)
+        hx_server::authorized_evidence(&f.store, &denied, &Default::default(), derived_id)
             .await
             .is_err()
     );
@@ -2960,7 +2960,7 @@ async fn interpretation_storm_coalesces_and_late_data_waits_for_rerun_policy() {
         slots, 0,
         "historical generations cannot buy primary or 24h slots"
     );
-    f.store.schedule_daily_sweep(Utc::now()).await.unwrap();
+    f.store.schedule_catch_up(Utc::now(), None).await.unwrap();
     let g = f.store.generation(w).await.unwrap();
     let generations: Vec<i64> = f.store.interpretation_generations().await.unwrap();
     assert_eq!(generations, vec![g], "the sweep coalesces to one paid slot");
@@ -3126,7 +3126,7 @@ async fn interpretation_cadences_wait_for_window_end_and_day_boundary() {
 // multithreaded test runner's environment or opening a real credential.
 #[tokio::test]
 #[cfg(unix)]
-async fn close_launched_fx_errors_spend_paid_budgets() {
+async fn launched_fx_errors_spend_tries_and_rate_limits_do_not() {
     const CASE_ENV: &str = "HX_SYNTHETIC_PAID_CASE";
     let Ok(case) = std::env::var(CASE_ENV) else {
         let mut failures = vec![];
@@ -3137,7 +3137,7 @@ async fn close_launched_fx_errors_spend_paid_budgets() {
                 let status = tokio::process::Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
-                        "close_launched_fx_errors_spend_paid_budgets",
+                        "launched_fx_errors_spend_tries_and_rate_limits_do_not",
                         "--nocapture",
                     ])
                     .env(CASE_ENV, format!("{cadence}:{mode}"))
@@ -3196,7 +3196,7 @@ async fn close_launched_fx_errors_spend_paid_budgets() {
         .unwrap();
     f.store.finish_all_jobs().await.unwrap();
     if cadence == "sweep" {
-        f.store.schedule_daily_sweep(Utc::now()).await.unwrap();
+        f.store.schedule_catch_up(Utc::now(), None).await.unwrap();
     } else {
         f.store
             .request_interpretation(w, g, cadence == "24h")
@@ -3225,37 +3225,30 @@ async fn close_launched_fx_errors_spend_paid_budgets() {
                 .into_iter()
                 .find(|j| j.kind == "interpret")
                 .unwrap();
-            assert_eq!(job.attempts, 1, "launched fx spends the attempt for {case}");
-            if cadence == "sweep" {
-                assert!(
-                    f.store.sweep_reservations().await.unwrap()[0].2,
-                    "a launched fx error keeps the sweep start spent"
-                );
-            }
+            assert_eq!(
+                job.attempts,
+                i32::from(mode == "generate"),
+                "a rate limit keeps the try, any other launched failure spends it: {case}"
+            );
         }
     }
     let calls = std::fs::read_to_string(calls_path).unwrap().lines().count();
     assert_eq!(
         calls,
-        if cadence == "sweep" { 1 } else { 5 },
-        "fx launches for {case}"
+        if mode == "generate" { 5 } else { 6 },
+        "a failing window stops after its tries, a rate-limited one keeps waiting: {case}"
     );
     if cadence == "sweep" {
         f.store.finish_all_jobs().await.unwrap();
         f.store
-            .schedule_daily_sweep(Utc::now() + Duration::days(1))
+            .schedule_catch_up(Utc::now() + Duration::days(8), None)
             .await
             .unwrap();
         assert_eq!(
             f.store.sweep_reservations().await.unwrap().len(),
             1,
-            "seven-day cooldown"
+            "the same data is not asked for again"
         );
-        f.store
-            .schedule_daily_sweep(Utc::now() + Duration::days(7))
-            .await
-            .unwrap();
-        assert_eq!(f.store.sweep_reservations().await.unwrap().len(), 2);
     }
     f.close().await;
 }
@@ -3517,7 +3510,7 @@ async fn device_ocr_matches_server_evidence_broker_dashboard_and_disclosure() {
             scopes: vec!["read_l3".into()],
         };
         assert!(
-            hx_server::authorized_evidence(&f.store, &reader, id)
+            hx_server::authorized_evidence(&f.store, &reader, &Default::default(), id)
                 .await
                 .is_err()
         );

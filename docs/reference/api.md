@@ -35,14 +35,26 @@ Do not put tokens in URLs, browser links, logs or issue reports.
 | PUT `/v1/ocr/{sha}` | `ingest`; paired image namespace; OCR result JSON, 1 MiB limit | 200 receipt; 409 when server OCR is selected or there is no authorized still; lineage is validated |
 | GET `/v1/timeline` | `from`, `to` RFC3339; positive range ≤31 days; `level=raw|lanes|episodes|tasks` (default episodes) | Coverage, watermarks, revisions; raw observations or compiled lanes for those levels |
 | GET `/v1/now` | `read_l3` (or raw) | Last four hours of episode-level timeline |
-| GET `/v1/search` | `q`; `read_l3` (or raw) | `results`; namespace/sensitivity filtered FTS |
-| GET `/v1/evidence/{id}` | `read_l3`; raw required for non-normal sensitivity | Envelope/evidence; unauthorized namespaces are not found |
+| GET `/v1/search` | `q`, optional `before`; `read_l3` (or raw) | `results` (up to 100, newest first) and `next`; pass `next` back as `before` to read on, null at the end. Filtered by namespace and privacy class |
+| GET `/v1/evidence/{id}` | `read_l3`; raw required unless the record's privacy class is normal | Envelope/evidence; unauthorized namespaces are not found |
 | GET `/v1/entities` | `read_l3` (or raw) | `entities`, filtered by namespace and sensitivity |
 
-Raw/lanes timeline levels require `read_raw`. For other levels, non-raw readers
-cannot see a revision unless its entire transitive evidence/namespace lineage
-is authorized and permitted by current disclosure. Raw-reader access is the
-owner's explicit exception, not model-provider disclosure permission.
+Raw/lanes timeline levels require `read_raw`. What a non-raw reader gets of the
+stored records is decided by the privacy classes the AI's own filter uses
+([disclosure.rs](../../crates/hx-server/src/disclosure.rs)), not by the
+sensitivity a recorder stamped on the record: types classed normal (untitled
+focus, presence, input counts, clock and health records) are readable; types
+classed sensitive (window titles, clicks, screen text, images, companion and
+connected-source records) and restricted ones need `read_raw`. Search text is
+all of sensitive types, so a non-raw search returns no records today.
+
+A non-raw reader sees a revision only when every input namespace is authorized
+and it was written under the current privacy settings, sensitive-text setting
+and source grants. When a record it cites is hidden or gone, the revision stays
+and loses what rests on that record: the episodes citing it, the tasks built on
+those episodes, and the window summary; `withheld` on the interpretation counts
+what was left out. Raw-reader access is the owner's explicit exception, not
+model-provider disclosure permission.
 
 The canonical transport types are in
 [hx-schema protocol](../../crates/hx-schema/src/protocol.rs),

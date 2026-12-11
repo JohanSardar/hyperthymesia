@@ -32,6 +32,9 @@ pub struct Preferences {
     pub setup: Option<SetupProgress>,
     /// Monthly spending limit in US dollars; none by default.
     pub spend_limit_usd: Option<f64>,
+    /// The most old windows queued for a write-up per UTC day when catching
+    /// up; none (the default) means every old window that needs one is queued.
+    pub catch_up_runs_per_day: Option<u32>,
     /// `balanced` lets the Mac pick its pace from power and heat; `saver`
     /// keeps it at its slowest pace all the time.
     pub recording_profile: String,
@@ -76,6 +79,7 @@ impl Default for Preferences {
             appearance: "dark".into(),
             setup: None,
             spend_limit_usd: None,
+            catch_up_runs_per_day: None,
             recording_profile: "balanced".into(),
             retention: Default::default(),
             notifications: Notifications::default(),

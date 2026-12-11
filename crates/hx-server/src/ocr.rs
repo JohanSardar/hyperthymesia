@@ -93,9 +93,6 @@ pub async fn derived_evidence_for_sources(
             .map(|l| l.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        // PacketBudget applies the final per-item and total serialized byte caps.
-        let cap = hx_interpret::PacketBudget::default().max_item_chars;
-        let text: String = text.chars().take(cap).collect();
         out.push(EvidenceItem {
             effective_class: source.effective_class,
             id: row.id, at: source.at,

@@ -43,7 +43,7 @@ function describeProblem(code: string | null, providerId: ProviderId | null, kin
     case "spending_limit":
       return {
         title: "This month's spending limit is reached",
-        body: "No new runs start until next month, or until you raise or remove the limit. Runs already going finished.",
+        body: "No new write-ups start until next month, or until you raise or remove the limit. Runs already going finished.",
         fix: "limit",
         fixLabel: "Change the limit",
       }

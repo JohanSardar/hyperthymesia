@@ -593,16 +593,11 @@ impl<P: Provider> Handler for Runner<P> {
                 if ready_at > Utc::now() {
                     return Err(Deferred::Until(ready_at).into());
                 }
-                let sweep_day = job
-                    .payload
-                    .get("sweep_day")
-                    .cloned()
-                    .map(serde_json::from_value::<chrono::NaiveDate>)
-                    .transpose()?;
+                // An old window queued by the catch-up (`Store::schedule_catch_up`).
+                let catch_up = job.payload.get("sweep_day").is_some();
                 if !admit_visible_window(&self.store, w).await? {
-                    if let Some(day) = sweep_day {
-                        self.store.skip_empty_daily_sweep(w, day).await?;
-                        self.store.schedule_daily_sweep(Utc::now()).await?;
+                    if catch_up {
+                        self.store.release_catch_up(w).await?;
                     }
                     return Ok(());
                 }
@@ -620,40 +615,22 @@ impl<P: Provider> Handler for Runner<P> {
                         self.store.finish_revision24(w, state.generation).await?;
                         return Ok(());
                     }
-                } else if let Some(day) = sweep_day {
-                    // Rescues without a canonical revision spend the same daily start.
-                    if !self.store.start_daily_sweep(w, day).await? {
-                        return Ok(());
-                    }
-                } else if state.canonical_revision.is_some()
-                    || Utc::now() >= w.end + Duration::hours(24)
+                } else if !catch_up
+                    && (state.canonical_revision.is_some()
+                        || Utc::now() >= w.end + Duration::hours(24))
                 {
-                    // Old first-run jobs, including pre-upgrade retries, cannot
-                    // spend outside the capped sweep. Explicit calls bypass this handler.
+                    // A first-run job left over from the window's first day: the
+                    // catch-up queues old windows itself, once per data version.
                     return Ok(());
                 }
-                let result = interpret_window_key(
+                interpret_window_key(
                     &self.store,
                     w,
                     &self.provider,
                     true,
                     &format!("job:{}:{}", job.id, ulid::Ulid::generate()),
                 )
-                .await;
-                if let (Some(day), Err(error)) = (sweep_day, &result)
-                    && matches!(
-                        error.downcast_ref::<Deferred>(),
-                        Some(
-                            Deferred::ProviderBusy
-                                | Deferred::Until(_)
-                                | Deferred::SpendingLimit(_)
-                                | Deferred::NormalizationPending
-                        )
-                    )
-                {
-                    self.store.release_daily_sweep(w, day).await?;
-                }
-                result?;
+                .await?;
                 if self.store.generation(w).await? != state.generation {
                     return Err(Deferred::InputChanged.into());
                 }
@@ -674,7 +651,8 @@ pub async fn schedule(store: &Store) -> Result<()> {
     let current = hx_store::window_at(Utc::now() - hx_store::WINDOW_DURATION);
     store.generation(current).await?;
     store.schedule_compilations().await?;
-    store.schedule_daily_sweep(Utc::now()).await?;
+    let per_day = crate::preferences::load(store).await?.catch_up_runs_per_day;
+    store.schedule_catch_up(Utc::now(), per_day).await?;
     crate::pull::schedule(store, Utc::now()).await?;
     Ok(())
 }

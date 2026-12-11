@@ -25,6 +25,15 @@ pub struct InterpretationState {
     pub timeline_changed: bool,
 }
 
+/// One full-text hit with the record it came from.
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub id: i64,
+    pub text: String,
+    pub at: DateTime<Utc>,
+    pub envelope: Value,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Token {
     pub prefixes: Vec<String>,
@@ -290,6 +299,7 @@ impl Store {
                     e.payload["url"].as_str().unwrap_or("")
                 ),
                 kind if kind.starts_with("source.") => sources::search_text(&e.payload),
+                "focus.span" => e.payload["window_title"].as_str().unwrap_or("").to_owned(),
                 _ => String::new(),
             };
             normalized.push(json!({"event_id":id,"payload":e.payload,"search_text":text}));
@@ -395,10 +405,11 @@ impl Store {
         .await?;
         Ok(())
     }
-    /// Reserve only one stale window per UTC day, including across scheduler restarts.
-    /// Unchanged failed/deferred input cools down for seven UTC days.
-    /// Historical first runs and exhausted 24h passes share this same cap.
-    pub async fn schedule_daily_sweep(&self, now: DateTime<Utc>) -> Result<()> {
+    /// Queue every old window that has recorded activity and no write-up, or a
+    /// write-up older than its data. One request per data version: a window whose
+    /// tries are used up waits for new data. `per_day` is the owner's optional
+    /// limit on how many are queued per UTC day; unset means no limit.
+    pub async fn schedule_catch_up(&self, now: DateTime<Utc>, per_day: Option<u32>) -> Result<()> {
         let candidate_sql =
             "SELECT w.start_at,w.end_at,w.generation
              FROM windows w LEFT JOIN revisions r ON r.id=w.canonical_revision
@@ -421,9 +432,10 @@ impl Store {
                  ))
                )
                AND NOT EXISTS (
-                 SELECT 1 FROM daily_sweeps spent
-                 WHERE spent.start_at=w.start_at AND spent.generation=w.generation
-                   AND spent.day > $2
+                 SELECT 1 FROM jobs asked WHERE asked.kind='interpret'
+                   AND asked.window_start=w.start_at
+                   AND asked.generation=w.generation
+                   AND json_type(asked.payload,'$.catch_up') IS NOT NULL
                )
                AND NOT EXISTS (
                  SELECT 1 FROM jobs j WHERE j.kind='interpret'
@@ -435,69 +447,54 @@ impl Store {
                      AND NOT (json_type(j.payload,'$.sweep_day') IS NOT NULL)
                    ))
                )
-             ORDER BY w.end_at DESC LIMIT 1";
-        let candidate = sqlx::query(candidate_sql)
+             ORDER BY w.end_at DESC LIMIT $2";
+        let day = now.date_naive();
+        // Nothing to ask for is the usual case; find that out without the writer.
+        if sqlx::query(candidate_sql)
             .bind(Ts::from(now))
-            .bind((now.date_naive() - Duration::days(7)).to_string())
+            .bind(1_i64)
             .fetch_optional(&self.pool)
-            .await?;
-        let Some(selected) = candidate else {
+            .await?
+            .is_none()
+        {
             return Ok(());
-        };
-        let start: Ts = selected.get("start_at");
+        }
         let mut tx = self.begin_write().await?;
-        // Recheck just the selected primary key under the writer. Reservations
-        // still arbitrate the global daily cap across concurrent schedulers.
-        let recheck = candidate_sql.replace(
-            "WHERE w.empty_generation",
-            "WHERE w.start_at=$3 AND w.empty_generation",
-        );
-        let candidate = sqlx::query(sqlx::AssertSqlSafe(recheck))
+        let room: i64 = match per_day {
+            Some(limit) => {
+                let asked: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE kind='interpret' AND json_type(payload,'$.catch_up') IS NOT NULL AND payload->>'sweep_day'=$1")
+                    .bind(day.to_string()).fetch_one(&mut *tx).await?;
+                (i64::from(limit) - asked).max(0)
+            }
+            // SQLite reads a negative LIMIT as none.
+            None => -1,
+        };
+        let rows = sqlx::query(candidate_sql)
             .bind(Ts::from(now))
-            .bind((now.date_naive() - Duration::days(7)).to_string())
-            .bind(start)
-            .fetch_optional(&mut *tx)
+            .bind(room)
+            .fetch_all(&mut *tx)
             .await?;
-        if let Some(row) = candidate {
+        for row in rows {
             let w = Interval {
                 start: DateTime::<Utc>::from(row.get::<Ts, _>("start_at")),
                 end: DateTime::<Utc>::from(row.get::<Ts, _>("end_at")),
             };
             let generation: i64 = row.get("generation");
-            let reserved: Option<String> = sqlx::query_scalar("INSERT INTO daily_sweeps(day,start_at,generation) VALUES($1,$2,$3) ON CONFLICT DO NOTHING RETURNING day")
-                .bind(now.date_naive().to_string()).bind(Ts::from(w.start)).bind(generation).fetch_optional(&mut *tx).await?;
-            if reserved.is_some() {
-                // Reservation takes over the one automatic catch-up opportunity.
-                // Retire it under the window lock, before any provider work or
-                // concurrent generation change can expose a fresh 24h slot.
-                sqlx::query("UPDATE windows SET revision24_finished=true WHERE start_at=$1")
-                    .bind(Ts::from(w.start))
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query("INSERT INTO jobs(output_key,kind,payload,queue,available_at,window_start,generation) VALUES($1,'interpret',$2,'backfill',$3,$4,$5) ON CONFLICT(output_key) DO UPDATE SET payload=EXCLUDED.payload,revivals=jobs.revivals,request_version=jobs.request_version+1,state='ready',attempts=0,available_at=EXCLUDED.available_at,window_start=EXCLUDED.window_start,generation=EXCLUDED.generation,last_error=NULL WHERE jobs.state IN ('done','failed')")
-                    .bind(format!("interpret:{}", w.start)).bind(json!({"window":w,"generation":generation,"sweep_day":now.date_naive()})).bind(Ts::now()).bind(Ts::from(w.start)).bind(generation).execute(&mut *tx).await?;
-            }
+            // The catch-up takes over the next-day second look for this window.
+            sqlx::query("UPDATE windows SET revision24_finished=true WHERE start_at=$1")
+                .bind(Ts::from(w.start))
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("INSERT INTO jobs(output_key,kind,payload,queue,available_at,window_start,generation) VALUES($1,'interpret',$2,'backfill',$3,$4,$5) ON CONFLICT(output_key) DO UPDATE SET payload=EXCLUDED.payload,revivals=jobs.revivals,request_version=jobs.request_version+1,state='ready',attempts=0,available_at=EXCLUDED.available_at,window_start=EXCLUDED.window_start,generation=EXCLUDED.generation,last_error=NULL WHERE jobs.state IN ('done','failed')")
+                .bind(format!("interpret:{}", w.start)).bind(json!({"window":w,"generation":generation,"sweep_day":day,"catch_up":true})).bind(Ts::now()).bind(Ts::from(w.start)).bind(generation).execute(&mut *tx).await?;
         }
         tx.commit().await?;
         Ok(())
     }
-    pub async fn start_daily_sweep(&self, w: Interval, day: chrono::NaiveDate) -> Result<bool> {
-        // A crash or failure after admission cannot purchase another run that day.
-        Ok(sqlx::query("UPDATE daily_sweeps SET started=true WHERE day=$1 AND start_at=$2 AND NOT started AND day=$3")
-            .bind(day.to_string()).bind(Ts::from(w.start)).bind(Utc::now().date_naive().to_string()).execute(&self.pool).await?.rows_affected()==1)
-    }
-    pub async fn release_daily_sweep(&self, w: Interval, day: chrono::NaiveDate) -> Result<()> {
-        sqlx::query("UPDATE daily_sweeps SET started=false WHERE day=$1 AND start_at=$2")
-            .bind(day.to_string())
-            .bind(Ts::from(w.start))
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-    /// Empty admission did no provider work; let the next candidate use this day.
-    pub async fn skip_empty_daily_sweep(&self, w: Interval, day: chrono::NaiveDate) -> Result<()> {
-        sqlx::query("DELETE FROM daily_sweeps WHERE day=$1 AND start_at=$2 AND NOT started")
-            .bind(day.to_string())
+    /// A window that turned out empty started no run; give its place in the
+    /// day's limit back.
+    pub async fn release_catch_up(&self, w: Interval) -> Result<()> {
+        sqlx::query("UPDATE jobs SET payload=json_remove(payload,'$.sweep_day') WHERE kind='interpret' AND window_start=$1 AND json_type(payload,'$.catch_up') IS NOT NULL")
             .bind(Ts::from(w.start))
             .execute(&self.pool)
             .await?;
@@ -673,10 +670,19 @@ impl Store {
         tx.commit().await?;
         Ok((id, publish))
     }
-    pub async fn search(&self, q: &str, raw: bool, prefixes: &[String]) -> Result<Vec<Value>> {
+    /// Full-text hits, newest first, inside the token's namespaces. `before` is
+    /// the `(at, id)` of the last hit already seen; pass it to read on from there.
+    /// Who may see which hit is the caller's to decide from each envelope.
+    pub async fn search(
+        &self,
+        q: &str,
+        prefixes: &[String],
+        before: Option<(DateTime<Utc>, i64)>,
+        limit: u32,
+    ) -> Result<Vec<SearchHit>> {
         let query = sqlite::search_query(q);
         // Small posting lists are cheaper to sort; common terms should walk the
-        // time index and stop at 100 permitted hits instead of sorting history.
+        // time index and stop at the limit instead of sorting history.
         let hits: Vec<i64> = sqlx::query_scalar(
             "SELECT rowid FROM normalized_fts WHERE normalized_fts MATCH $1 LIMIT 1001",
         )
@@ -686,14 +692,23 @@ impl Store {
         if hits.is_empty() {
             return Ok(Vec::new());
         }
+        let (at, id) = before.map_or((None, None), |(at, id)| (Some(Ts::from(at)), Some(id)));
         let rows = if hits.len() <= 1000 {
-            sqlx::query("SELECT e.id,n.search_text,e.source_start FROM events e JOIN normalized n ON n.event_id=e.id WHERE e.id IN (SELECT value FROM json_each($1)) AND ($2 OR e.sensitivity='normal') AND EXISTS(SELECT 1 FROM json_each($3) p WHERE substr(e.connector_instance,1,length(p.value))=p.value) ORDER BY e.source_start DESC LIMIT 100")
-                .bind(sqlx::types::Json(&hits)).bind(raw).bind(sqlx::types::Json(prefixes)).fetch_all(&self.pool).await?
+            sqlx::query("SELECT e.id,n.search_text,e.source_start,e.envelope FROM events e JOIN normalized n ON n.event_id=e.id WHERE e.id IN (SELECT value FROM json_each($1)) AND ($2 IS NULL OR e.source_start<$2 OR (e.source_start=$2 AND e.id<$3)) AND EXISTS(SELECT 1 FROM json_each($4) p WHERE substr(e.connector_instance,1,length(p.value))=p.value) ORDER BY e.source_start DESC,e.id DESC LIMIT $5")
+                .bind(sqlx::types::Json(&hits)).bind(at).bind(id).bind(sqlx::types::Json(prefixes)).bind(i64::from(limit)).fetch_all(&self.pool).await?
         } else {
-            sqlx::query("SELECT e.id,n.search_text,e.source_start FROM events e INDEXED BY events_time CROSS JOIN normalized n ON n.event_id=e.id WHERE ($2 OR e.sensitivity='normal') AND EXISTS(SELECT 1 FROM json_each($3) p WHERE substr(e.connector_instance,1,length(p.value))=p.value) AND EXISTS(SELECT 1 FROM normalized_fts WHERE normalized_fts MATCH $1 AND rowid=e.id) ORDER BY e.source_start DESC LIMIT 100")
-                .bind(query).bind(raw).bind(sqlx::types::Json(prefixes)).fetch_all(&self.pool).await?
+            sqlx::query("SELECT e.id,n.search_text,e.source_start,e.envelope FROM events e INDEXED BY events_time CROSS JOIN normalized n ON n.event_id=e.id WHERE ($2 IS NULL OR e.source_start<$2 OR (e.source_start=$2 AND e.id<$3)) AND EXISTS(SELECT 1 FROM json_each($4) p WHERE substr(e.connector_instance,1,length(p.value))=p.value) AND EXISTS(SELECT 1 FROM normalized_fts WHERE normalized_fts MATCH $1 AND rowid=e.id) ORDER BY e.source_start DESC,e.id DESC LIMIT $5")
+                .bind(query).bind(at).bind(id).bind(sqlx::types::Json(prefixes)).bind(i64::from(limit)).fetch_all(&self.pool).await?
         };
-        Ok(rows.into_iter().map(|r| json!({"id":r.get::<i64,_>("id"),"text":r.get::<String,_>("search_text"),"at":DateTime::<Utc>::from(r.get::<Ts, _>("source_start"))})).collect())
+        Ok(rows
+            .into_iter()
+            .map(|r| SearchHit {
+                id: r.get("id"),
+                text: r.get("search_text"),
+                at: DateTime::<Utc>::from(r.get::<Ts, _>("source_start")),
+                envelope: r.get::<sqlx::types::Json<Value>, _>("envelope").0,
+            })
+            .collect())
     }
     pub fn blob_path(&self, sha: &str) -> Result<PathBuf> {
         if !valid_hash(sha) {

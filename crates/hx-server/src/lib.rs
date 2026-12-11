@@ -376,6 +376,75 @@ impl Range {
         })
     }
 }
+/// The privacy classes in force now, with the owner's current source grants.
+pub(crate) async fn reading_policy(
+    store: &Store,
+    policy: &DisclosurePolicy,
+) -> ApiResult<DisclosurePolicy> {
+    let mut policy = policy.clone();
+    policy.source_grants = store.source_grants().await?;
+    Ok(policy)
+}
+/// Whether this token may read one stored record. The raw permission is the
+/// owner's and reads everything in its namespaces. The ordinary read permission
+/// reads the types the privacy classes call "normal"; the stamp a recorder put
+/// on the record does not decide.
+pub(crate) fn may_read(
+    token: &Token,
+    policy: &DisclosurePolicy,
+    envelope: &hx_schema::Envelope,
+) -> bool {
+    token.allows(envelope.connector_instance.as_str())
+        && (token.has("read_raw")
+            || policy.effective_class(envelope) == hx_schema::Sensitivity::Normal)
+}
+/// How many hits one search answer carries; `next` reads on from there.
+pub(crate) const SEARCH_PAGE: usize = 100;
+/// One page of full-text hits this token may read, newest first, and where to
+/// read on from when there are more.
+pub(crate) async fn search_page(
+    store: &Store,
+    token: &Token,
+    policy: &DisclosurePolicy,
+    q: &str,
+    before: Option<&str>,
+) -> ApiResult<(Vec<hx_store::SearchHit>, Option<String>)> {
+    let mut cursor = match before {
+        None => None,
+        Some(text) => Some(
+            text.split_once(':')
+                .and_then(|(at, id)| {
+                    Some((
+                        DateTime::<Utc>::from_timestamp_micros(at.parse().ok()?)?,
+                        id.parse::<i64>().ok()?,
+                    ))
+                })
+                .ok_or_else(|| bad("before must be a `next` value from an earlier answer"))?,
+        ),
+    };
+    let batch = SEARCH_PAGE as u32 + 1;
+    let mut out = Vec::new();
+    loop {
+        let hits = store.search(q, &token.prefixes, cursor, batch).await?;
+        let last_batch = hits.len() < batch as usize;
+        for hit in hits {
+            if out.len() == SEARCH_PAGE {
+                // More hits lie past this page; the next answer starts with them.
+                let next = cursor.map(|(at, id)| format!("{}:{id}", at.timestamp_micros()));
+                return Ok((out, next));
+            }
+            cursor = Some((hit.at, hit.id));
+            if serde_json::from_value::<hx_schema::Envelope>(hit.envelope.clone())
+                .is_ok_and(|envelope| may_read(token, policy, &envelope))
+            {
+                out.push(hit);
+            }
+        }
+        if last_batch {
+            return Ok((out, None));
+        }
+    }
+}
 /// Merge authorized immutable revisions into canonical merged episodes and tasks,
 /// verifying boundary continuity against `timeline` when provided.
 pub(crate) fn merge_revision_values(
@@ -482,13 +551,18 @@ pub(crate) async fn merge_revisions_with_chain(
         {
             break;
         }
-        if let Some((policy, sensitive)) = disclosure_check
-            && !disclosure::revision_disclosable(store, &row.interpretation, policy, sensitive)
-                .await?
-        {
-            break;
-        }
-        if !continues_any_of(first_interp, row.id, &row.interpretation) {
+        let interpretation = match disclosure_check {
+            None => row.interpretation,
+            Some((policy, sensitive)) => {
+                match disclosure::revision_view(store, &row.interpretation, policy, sensitive)
+                    .await?
+                {
+                    Some(view) => view,
+                    None => break,
+                }
+            }
+        };
+        if !continues_any_of(first_interp, row.id, &interpretation) {
             break;
         }
         chain_namespaces.extend(row.input_namespaces.iter().cloned());
@@ -500,7 +574,7 @@ pub(crate) async fn merge_revisions_with_chain(
                     start: row.start_at,
                     end: row.end_at,
                 },
-                row.interpretation,
+                interpretation,
             ),
         );
     }
@@ -522,13 +596,18 @@ pub(crate) async fn merge_revisions_with_chain(
         {
             break;
         }
-        if let Some((policy, sensitive)) = disclosure_check
-            && !disclosure::revision_disclosable(store, &row.interpretation, policy, sensitive)
-                .await?
-        {
-            break;
-        }
-        if !continues_any_of(&row.interpretation, *last_id, last_interp) {
+        let interpretation = match disclosure_check {
+            None => row.interpretation,
+            Some((policy, sensitive)) => {
+                match disclosure::revision_view(store, &row.interpretation, policy, sensitive)
+                    .await?
+                {
+                    Some(view) => view,
+                    None => break,
+                }
+            }
+        };
+        if !continues_any_of(&interpretation, *last_id, last_interp) {
             break;
         }
         chain_namespaces.extend(row.input_namespaces.iter().cloned());
@@ -538,7 +617,7 @@ pub(crate) async fn merge_revisions_with_chain(
                 start: row.start_at,
                 end: row.end_at,
             },
-            row.interpretation,
+            interpretation,
         ));
     }
 
@@ -593,6 +672,7 @@ pub async fn timeline_value(
     if ["raw", "lanes"].contains(&level) && !token.has("read_raw") {
         return Err(ApiError(StatusCode::FORBIDDEN, "read_raw required".into()));
     }
+    let policy = reading_policy(store, policy).await?;
     let observations: Vec<_> = store
         .observations(w, level != "raw")
         .await?
@@ -605,11 +685,7 @@ pub async fn timeline_value(
         .max();
     let visible: Vec<_> = observations
         .iter()
-        .filter(|o| {
-            token.has("read_raw")
-                || (o.envelope.sensitivity == hx_schema::Sensitivity::Normal
-                    && hx_schema::kinds::is_core(o.envelope.kind.as_str()))
-        })
+        .filter(|o| may_read(token, &policy, &o.envelope))
         .cloned()
         .collect();
     let compiled = hx_compile::compile(&visible, w);
@@ -618,13 +694,12 @@ pub async fn timeline_value(
     } else {
         Some(hx_compile::compile(&observations, w))
     };
-    // Prose cannot be selectively redacted: require every namespace and cited
-    // record to be visible. The owner's read_raw scope deliberately bypasses disclosure.
+    // A page needs every input namespace and the privacy settings it was
+    // written under; a cited record that is hidden takes only its part of the
+    // page with it. The owner's read_raw scope deliberately bypasses disclosure.
     let rows = store
         .canonical_revisions(w.start, w.end, &token.prefixes)
         .await?;
-    let mut policy = policy.clone();
-    policy.source_grants = store.source_grants().await?;
     let mut revisions = vec![];
     let mut merge_inputs = vec![];
     let mut interpreted = None;
@@ -636,18 +711,21 @@ pub async fn timeline_value(
         {
             continue;
         }
-        let interpretation: Value = row.interpretation;
-        if !token.has("read_raw")
-            && !disclosure::revision_disclosable(
+        let interpretation: Value = if token.has("read_raw") {
+            row.interpretation
+        } else {
+            match disclosure::revision_view(
                 store,
-                &interpretation,
+                &row.interpretation,
                 &policy,
                 processing::SensitiveEgress::from_env(),
             )
             .await?
-        {
-            continue;
-        }
+            {
+                Some(view) => view,
+                None => continue,
+            }
+        };
         interpreted = interpreted.max(Some(row.end_at));
         merge_inputs.push((
             row.id,
@@ -712,18 +790,30 @@ async fn timeline(
 #[derive(Deserialize)]
 struct Search {
     q: String,
+    /// The `next` value of an earlier answer, to read on from there.
+    before: Option<String>,
 }
 async fn search(
     State(store): State<Store>,
+    Extension(policy): Extension<DisclosurePolicy>,
     headers: HeaderMap,
     Query(q): Query<Search>,
 ) -> ApiResult<Json<Value>> {
     let token = auth(&store, &headers, "read_l3").await?;
-    Ok(Json(
-        json!({"results":store.search(&q.q,token.has("read_raw"),&token.prefixes).await?}),
-    ))
+    let policy = reading_policy(&store, &policy).await?;
+    let (hits, next) = search_page(&store, &token, &policy, &q.q, q.before.as_deref()).await?;
+    let results: Vec<Value> = hits
+        .into_iter()
+        .map(|hit| json!({"id":hit.id,"text":hit.text,"at":hit.at}))
+        .collect();
+    Ok(Json(json!({"results":results,"next":next})))
 }
-pub async fn authorized_evidence(store: &Store, token: &Token, id: i64) -> ApiResult<Value> {
+pub async fn authorized_evidence(
+    store: &Store,
+    token: &Token,
+    policy: &DisclosurePolicy,
+    id: i64,
+) -> ApiResult<Value> {
     let v = store
         .evidence(id)
         .await?
@@ -731,18 +821,26 @@ pub async fn authorized_evidence(store: &Store, token: &Token, id: i64) -> ApiRe
     if !token.allows(v["envelope"]["connector_instance"].as_str().unwrap_or("")) {
         return Err(ApiError(StatusCode::NOT_FOUND, "evidence not found".into()));
     }
-    if v["sensitivity"] != "normal" && !token.has("read_raw") {
-        return Err(ApiError(StatusCode::FORBIDDEN, "read_raw required".into()));
+    if !token.has("read_raw") {
+        let policy = reading_policy(store, policy).await?;
+        let readable = serde_json::from_value::<hx_schema::Envelope>(v["envelope"].clone())
+            .is_ok_and(|envelope| may_read(token, &policy, &envelope));
+        if !readable {
+            return Err(ApiError(StatusCode::FORBIDDEN, "read_raw required".into()));
+        }
     }
     Ok(v)
 }
 async fn evidence(
     State(store): State<Store>,
+    Extension(policy): Extension<DisclosurePolicy>,
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     let token = auth(&store, &headers, "read_l3").await?;
-    Ok(Json(authorized_evidence(&store, &token, id).await?))
+    Ok(Json(
+        authorized_evidence(&store, &token, &policy, id).await?,
+    ))
 }
 async fn entities(State(store): State<Store>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let token = auth(&store, &headers, "read_l3").await?;

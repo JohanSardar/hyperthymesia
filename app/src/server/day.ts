@@ -183,13 +183,18 @@ type EntryHit = {
   evidence?: number[] | null
 }
 type RecordHit = { id: number; at: string; kind: string | null; connector_instance: string | null; app: string | null; title: string | null; snippet: string }
-type FindResponse = { entries: EntryHit[]; records: RecordHit[] }
+/** `next` says where each list goes on; null when it has been read to the end. */
+type FindResponse = { entries: EntryHit[]; records: RecordHit[]; next: { entries: number | null; records: string | null } }
 
 const dayApi = {
   days: loadDays,
   day: (from: Date, to: Date) => request<DayResponse>(`/v1/day?from=${encodeURIComponent(from.toISOString())}&to=${encodeURIComponent(to.toISOString())}`),
   cite: (id: number, revision?: number) => request<CiteResponse>(`/v1/cite/${id}${revision ? `?revision=${revision}` : ""}`),
-  find: (q: string) => request<FindResponse>(`/v1/find?q=${encodeURIComponent(q)}`),
+  /** With `more`, reads on in that one list from where an earlier answer stopped. */
+  find: (q: string, more?: { entries: number } | { records: string }) =>
+    request<FindResponse>(
+      `/v1/find?q=${encodeURIComponent(q)}${!more ? "" : "entries" in more ? `&entries_from=${more.entries}` : `&records_before=${encodeURIComponent(more.records)}`}`,
+    ),
 }
 
 // Days already loaded this visit. A past day doesn't change; today is reloaded.

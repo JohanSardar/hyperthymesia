@@ -44,9 +44,7 @@ function ConnectDialog({ entry, open, onOpenChange }: { entry: CatalogEntry; ope
     setBusy(true)
     setError(null)
     const base = { key: needsKey ? key.trim() : undefined, history_days: Number(history) }
-    const body: ConnectBody = entry.id.startsWith("x-")
-      ? { ...base, name: entry.name, description: entry.description, connection: entry.connection }
-      : { ...base, catalog_id: entry.id, variables: entry.variables.length ? variables : undefined }
+    const body: ConnectBody = { ...base, catalog_id: entry.id, variables: entry.variables.length ? variables : undefined }
     try {
       await connect(body, entry.name)
     } catch (e) {
@@ -146,7 +144,7 @@ function CatalogDetailPage() {
     if (!oneClick) return setOpen(true)
     setBusy(true)
     try {
-      await connect(entry.id.startsWith("x-") ? { name: entry.name, description: entry.description, connection: entry.connection } : { catalog_id: entry.id }, entry.name)
+      await connect({ catalog_id: entry.id }, entry.name)
     } catch (e) {
       toast.error(`Couldn't connect ${entry.name}`, { description: e instanceof Error ? e.message : undefined })
       setBusy(false)
@@ -223,7 +221,7 @@ function CatalogDetailPage() {
             </div>
             <div className="aside-item">
               <span className="aside-label">Listed by</span>
-              <span>{entry.id.startsWith("x-") ? "Ready-made template" : "Built in"}</span>
+              <span>Built in</span>
             </div>
             <div className="aside-rule" />
             <div className="aside-item">

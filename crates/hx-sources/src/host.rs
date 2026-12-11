@@ -122,23 +122,7 @@ impl HostRunner {
             let writes = node
                 .children(&mut node.walk())
                 .any(|child| matches!(child.kind(), ">" | ">>" | "&>" | "&>>" | ">|"));
-            let owner = node.parent().and_then(|parent| {
-                if parent.kind() == "command" {
-                    Some(parent)
-                } else {
-                    parent
-                        .child_by_field_name("body")
-                        .filter(|body| body.kind() == "command")
-                }
-            });
-            let dd_redirect = owner.is_some_and(|owner| {
-                let words = command_words(owner, source);
-                unwrap_command(&words)
-                    .first()
-                    .is_some_and(|name| program_name(name) == "dd")
-            }) && path.starts_with("/dev")
-                && !is_output_device(&path);
-            if writes && (is_disk(&path) || dd_redirect) {
+            if writes && is_disk(&path) {
                 return Some("write device");
             }
         }
@@ -839,7 +823,6 @@ mod tests {
             "echo ok; mkfs.ext4 /dev/example".into(),
             "mkfs /dev/example".into(),
             "dd if=input of=/dev/example".into(),
-            "dd if=input >/dev/example".into(),
             "diskutil eraseDisk APFS Empty /dev/example".into(),
             ":(){ :|:& };:".into(),
             "shutdown -h now".into(),

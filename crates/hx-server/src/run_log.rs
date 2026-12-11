@@ -155,15 +155,59 @@ impl RunLog {
     }
 }
 
+/// What went wrong in a run, named by the place that knows it: a missing
+/// login file, the runner's own typed sign-in failure, a timer that fired.
+/// It travels inside the error, so nothing is read back out of error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Problem {
+    /// The saved login is missing, unreadable, or the provider refused it.
+    SignIn,
+    /// The API key is missing or the provider refused it.
+    Key,
+    /// No provider and model are chosen.
+    NoModel,
+    /// The run was answered by a different model than the chosen one.
+    Model,
+    /// The run's time ran out.
+    Timeout,
+    /// The run used up its steps or tool calls.
+    TooLong,
+    /// The answer was not in a shape that can be used.
+    Output,
+    /// The window's input or settings changed while it ran.
+    Superseded,
+}
+impl Problem {
+    /// The stable code the app maps to words and a fix.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::SignIn => "signin",
+            Self::Key => "key",
+            Self::NoModel => "no_model",
+            Self::Model => "model",
+            Self::Timeout => "timeout",
+            Self::TooLong => "too_long",
+            Self::Output => "output",
+            Self::Superseded => "superseded",
+        }
+    }
+    /// An error that carries this problem, with words for the server log.
+    pub fn error(self, detail: impl std::fmt::Display) -> anyhow::Error {
+        anyhow::Error::new(self).context(detail.to_string())
+    }
+}
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code())
+    }
+}
+impl std::error::Error for Problem {}
+
 /// Short, stable codes for what went wrong. The app maps each to words and a fix.
 pub fn problem(error: &anyhow::Error) -> &'static str {
-    let text = format!("{error:#}").to_lowercase();
+    let named = error.downcast_ref::<Problem>().copied();
     // A missing or rejected login can arrive as a retry later; it still needs a sign-in.
-    if text.contains("login rejected")
-        || text.contains("credential unavailable")
-        || text.contains("fx login missing")
-        || text.contains("run fx login")
-    {
+    if named == Some(Problem::SignIn) {
         return "signin";
     }
     if let Some(deferred) = error.downcast_ref::<hx_jobs::Deferred>() {
@@ -175,72 +219,7 @@ pub fn problem(error: &anyhow::Error) -> &'static str {
             hx_jobs::Deferred::NormalizationPending | hx_jobs::Deferred::Until(_) => "waiting",
         };
     }
-    if text.contains("ai_gateway_api_key") || text.contains("key rejected") {
-        "key"
-    } else if text.contains("choose a provider and model") {
-        "no_model"
-    } else if text.contains("model rejected") || text.contains("model mismatch") {
-        "model"
-    } else if text.contains("timeout") {
-        "timeout"
-    } else if text.contains("budget exhausted") {
-        "too_long"
-    } else if text.contains("invalid fx") || text.contains("final output") {
-        "output"
-    } else if text.contains("changed during run") || text.contains("input generation changed") {
-        "superseded"
-    } else {
-        "other"
-    }
-}
-
-/// What a provider's failure text points at, without keeping the text.
-pub fn provider_failure(text: &str, provider: &str) -> Option<&'static str> {
-    let text = text.to_lowercase();
-    let auth = [
-        "401",
-        "403",
-        "unauthorized",
-        "unauthenticated",
-        "invalid_grant",
-        "refresh token",
-        "refresh_token",
-        "token expired",
-        "token_expired",
-        "expired token",
-        "not logged in",
-        "not signed in",
-        "log in",
-        "login",
-        "sign in",
-        "reauth",
-        "authentication",
-        "invalid api key",
-        "invalid_api_key",
-        // fx 0.0.16 when the saved login file can't be read (text and --json forms).
-        "saved credential",
-        "credentialstorageunavailable",
-    ];
-    let model = [
-        "model_not_found",
-        "model not found",
-        "unknown model",
-        "unsupported model",
-        "does not exist",
-        "not a valid model",
-        "invalid model",
-    ];
-    if model.iter().any(|m| text.contains(m)) {
-        Some("model rejected")
-    } else if auth.iter().any(|a| text.contains(a)) {
-        Some(if provider == "gateway" || provider == "vercel" {
-            "key rejected"
-        } else {
-            "login rejected"
-        })
-    } else {
-        None
-    }
+    named.map_or("other", Problem::code)
 }
 
 /// Start of the current calendar month, UTC.
@@ -346,28 +325,5 @@ mod tests {
         assert!((usage.cost_usd - 0.75).abs() < 1e-9);
         assert!(usage.reported);
         assert!(!read_usage(&dir.path().join("missing")).reported);
-    }
-
-    #[test]
-    fn provider_failures_name_the_fix() {
-        assert_eq!(
-            provider_failure("HTTP 401 Unauthorized", "codex"),
-            Some("login rejected")
-        );
-        assert_eq!(
-            provider_failure("refresh_token expired", "grok"),
-            Some("login rejected")
-        );
-        assert_eq!(
-            provider_failure("invalid api key", "gateway"),
-            Some("key rejected")
-        );
-        assert_eq!(
-            provider_failure("model_not_found", "codex"),
-            Some("model rejected")
-        );
-        assert_eq!(provider_failure("connection reset", "codex"), None);
-        let error = anyhow::anyhow!("fx codex login rejected; sign in again");
-        assert_eq!(problem(&error), "signin");
     }
 }

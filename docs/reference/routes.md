@@ -73,8 +73,8 @@ All public route registrations, including dashboard forms. See [API contracts](a
 | POST | `/v1/recipes/{id}/retry` | [connection_api.rs:597](../../crates/hx-server/src/connection_api.rs#L597) |
 | POST | `/v1/connections/oauth` | [connection_api.rs:598](../../crates/hx-server/src/connection_api.rs#L598) |
 | POST | `/v1/connections/oauth/finish` | [connection_api.rs:599](../../crates/hx-server/src/connection_api.rs#L599) |
-| GET | `/v1/days` | [day_api.rs:27](../../crates/hx-server/src/day_api.rs#L27) |
-| GET | `/v1/day` | [day_api.rs:28](../../crates/hx-server/src/day_api.rs#L28) |
-| GET | `/v1/cite/{id}` | [day_api.rs:29](../../crates/hx-server/src/day_api.rs#L29) |
-| GET | `/v1/find` | [day_api.rs:30](../../crates/hx-server/src/day_api.rs#L30) |
+| GET | `/v1/days` | [day_api.rs:34](../../crates/hx-server/src/day_api.rs#L34) |
+| GET | `/v1/day` | [day_api.rs:35](../../crates/hx-server/src/day_api.rs#L35) |
+| GET | `/v1/cite/{id}` | [day_api.rs:36](../../crates/hx-server/src/day_api.rs#L36) |
+| GET | `/v1/find` | [day_api.rs:37](../../crates/hx-server/src/day_api.rs#L37) |
 | POST | `/mcp` | [mcp.rs:1580](../../crates/hx-server/src/mcp.rs#L1580) |

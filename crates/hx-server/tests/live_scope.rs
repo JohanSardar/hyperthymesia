@@ -98,7 +98,7 @@ async fn broker_cannot_read_or_cite_another_runs_live_snapshot() -> Result<()> {
         scopes: vec!["read_raw".into()],
     };
     assert_eq!(
-        hx_server::authorized_evidence(&store, &owner, id)
+        hx_server::authorized_evidence(&store, &owner, &Default::default(), id)
             .await
             .unwrap()
             .get("id"),

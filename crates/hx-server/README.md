@@ -206,10 +206,14 @@ spending an attempt. Stored job errors use fixed categories or SQLSTATE codes,
 never arbitrary provider/database/payload text; detailed errors stay in local logs.
 
 The SQLite core uses one squashed schema; historical backlog repairs belong to
-the separate mover, never server startup. After T+24h, windows without a canonical revision use the capped
-daily sweep; exhausted 24-hour passes are also eligible. The sweep reserves one
-window per UTC day and permits one paid attempt. Failed or deferred unchanged
-input becomes eligible again after seven UTC days, or sooner after input changes.
+the separate mover, never server startup. After T+24h, every window that has
+recorded activity and no canonical revision, or a revision written from an older
+timeline, is queued for a catch-up run, however old it is; exhausted 24-hour
+passes are also eligible. A window is asked for once per input generation: a run
+that keeps failing stops after its attempts and starts again only when new data
+arrives. A window that turns out empty starts no run. `catch_up_runs_per_day` in
+`PUT /v1/settings` limits how many windows are queued per UTC day; it is unset
+by default, so a long stop is caught up as fast as runs finish.
 Generation bumps preserve paid attempt and revival budgets; explicit `hx interpret`
 requests remain available. Housekeeping does not change the paid timeline identity;
 OCR lineage does.
@@ -335,7 +339,7 @@ A run has 120 total model steps across up to three scoped repairs (`HX_FX_MAX_ST
 real four-hour window exhausted the original 24-step budget before producing output. Output streams are capped at 2 MiB each.
 Provider failures and timeouts keep the previous canonical revision. A valid
 repaired response is retained if a later repair fails. Subscription rate limits
-defer jobs for five minutes without consuming attempts. Publication checks the
+defer jobs for thirty minutes without consuming attempts. Publication checks the
 input generation atomically and rejects stale agent runs without storing them.
 
 `revisions.agent_run` stores exact broker arguments/results, evidence projections,

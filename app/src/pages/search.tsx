@@ -6,7 +6,7 @@ import { Highlight, kindInfo } from "../day/record"
 import { clock, dayKey, dayName, timeRange, todayKey } from "../lib/day"
 import { dayApi, type EntryHit, type FindResponse, type RecordHit } from "../server/day"
 import { PageHeader, PageSidebar, SidebarGroup } from "../shell"
-import { Badge, Callout, Empty, Kbd, Page, SearchInput, Segmented, Skeleton } from "../ui"
+import { Badge, Button, Callout, Empty, Kbd, Page, SearchInput, Segmented, Skeleton } from "../ui"
 import "../day/day.css"
 
 type Scope = "all" | "entries" | "records"
@@ -35,6 +35,11 @@ const entryWords: Record<EntryHit["kind"], string> = { task: "Task", episode: "E
 function dayLink(iso: string) {
   const key = dayKey(new Date(iso))
   return key === todayKey() ? "/today" : `/today/${key}`
+}
+
+/** How many are loaded, with a plus while the server has more. */
+function count(loaded: number, next: unknown) {
+  return next == null ? `${loaded}` : `${loaded}+`
 }
 
 function EntryResult({ hit, terms }: { hit: EntryHit; terms: string[] }) {
@@ -93,6 +98,8 @@ function SearchPage() {
   const [text, setText] = useState(q)
   const [scope, setScope] = useState<Scope>("all")
   const [result, setResult] = useState<{ q: string; data?: FindResponse; error?: string }>()
+  // Which list is reading on, and what went wrong the last time one did.
+  const [more, setMore] = useState<{ list?: "entries" | "records"; error?: string }>({})
   const [recent, setRecent] = useState(readRecent)
   const inputRef = useRef<HTMLInputElement>(null)
   const { open, sheet } = useCitations()
@@ -115,6 +122,7 @@ function SearchPage() {
     }
     let alive = true
     setResult({ q })
+    setMore({})
     dayApi.find(q).then(
       (data) => {
         if (!alive) return
@@ -127,6 +135,32 @@ function SearchPage() {
       alive = false
     }
   }, [q])
+
+  const showMore = (list: "entries" | "records") => {
+    const next = result?.data?.next
+    const from = list === "entries" ? next?.entries : next?.records
+    if (from == null || more.list) return
+    setMore({ list })
+    dayApi.find(q, list === "entries" ? { entries: from as number } : { records: from as string }).then(
+      (page) => {
+        setMore({})
+        // A slower answer for an earlier search is dropped.
+        setResult((current) =>
+          current?.q !== q || !current.data
+            ? current
+            : {
+                q,
+                data: {
+                  entries: [...current.data.entries, ...page.entries],
+                  records: [...current.data.records, ...page.records],
+                  next: list === "entries" ? { ...current.data.next, entries: page.next.entries } : { ...current.data.next, records: page.next.records },
+                },
+              },
+        )
+      },
+      (error: Error) => setMore({ error: error.message }),
+    )
+  }
 
   const terms = useMemo(
     () =>
@@ -175,8 +209,8 @@ function SearchPage() {
               onValueChange={(v) => setScope(v as Scope)}
               items={[
                 { value: "all", label: "Everything" },
-                { value: "entries", label: `Day pages${data ? ` ${data.entries.length}` : ""}` },
-                { value: "records", label: `Screen text and records${data ? ` ${data.records.length}` : ""}` },
+                { value: "entries", label: `Day pages${data ? ` ${count(data.entries.length, data.next.entries)}` : ""}` },
+                { value: "records", label: `Screen text and records${data ? ` ${count(data.records.length, data.next.records)}` : ""}` },
               ]}
             />
           </div>
@@ -210,19 +244,26 @@ function SearchPage() {
             {entries.length > 0 && (
               <section className="day-section">
                 <h3 className="day-section-title">
-                  In your day pages <span className="day-section-count">{entries.length}</span>
+                  In your day pages <span className="day-section-count">{count(entries.length, data.next.entries)}</span>
                 </h3>
                 <div className="results">
                   {entries.map((hit) => (
                     <EntryResult key={`${hit.revision_id}:${hit.kind}:${hit.id ?? ""}`} hit={hit} terms={terms} />
                   ))}
                 </div>
+                {data.next.entries != null && (
+                  <div>
+                    <Button variant="ghost" disabled={!!more.list} onClick={() => showMore("entries")}>
+                      {more.list === "entries" ? "Loading…" : "Show more"}
+                    </Button>
+                  </div>
+                )}
               </section>
             )}
             {records.length > 0 && (
               <section className="day-section">
                 <h3 className="day-section-title">
-                  In what was recorded <span className="day-section-count">{records.length === 100 ? "newest 100" : records.length}</span>
+                  In what was recorded <span className="day-section-count">{count(records.length, data.next.records)}</span>
                 </h3>
                 <div className="results">
                   {records.map((hit, i) => (
@@ -242,8 +283,19 @@ function SearchPage() {
                     />
                   ))}
                 </div>
-                {records.length === 100 && <p className="line-meta">Showing the newest 100 matches. Add a word to narrow it down.</p>}
+                {data.next.records != null && (
+                  <div>
+                    <Button variant="ghost" disabled={!!more.list} onClick={() => showMore("records")}>
+                      {more.list === "records" ? "Loading…" : "Show more"}
+                    </Button>
+                  </div>
+                )}
               </section>
+            )}
+            {more.error && (
+              <Callout tone="danger" title="Couldn't load more results">
+                {more.error}
+              </Callout>
             )}
             {scope !== "records" && data.entries.length === 0 && data.records.length > 0 && (
               <p className="line-meta">

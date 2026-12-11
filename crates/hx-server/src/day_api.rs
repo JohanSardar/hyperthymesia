@@ -1,4 +1,9 @@
-//! Owner-only JSON for the app's day page, timeline and search. Read-only.
+//! JSON for the app's day page, timeline and search. Read-only.
+//!
+//! The owner's raw permission reads everything in its namespaces. The ordinary
+//! read permission gets the same answers cut down to what it may read: records
+//! of the types the privacy classes call "normal", and the AI's account under
+//! the same disclosure rules as `/v1/timeline`.
 //!
 //! `/v1/day` is the compiled timeline cut down to what a person reads: every
 //! focus and presence span, attention merged into runs, coverage per collector,
@@ -6,9 +11,11 @@
 //! canonical account. `/v1/cite` opens one cited record with what the AI was
 //! shown for it and the screen text recorded during it. `/v1/find` searches the
 //! accounts' prose and the full stored text of every record.
-use crate::{ApiError, ApiResult, auth, bad};
+use crate::{
+    ApiError, ApiResult, auth, bad, disclosure::DisclosurePolicy, may_read, reading_policy,
+};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::Response,
@@ -39,13 +46,32 @@ pub fn router() -> Router<Store> {
         ))
 }
 
-/// Raw reads are the owner's; namespaces still apply to every record returned.
-async fn owner(store: &Store, headers: &HeaderMap) -> ApiResult<Token> {
-    auth(store, headers, "read_raw").await
+/// Any read permission; namespaces and privacy classes apply to what is returned.
+async fn reader(store: &Store, headers: &HeaderMap) -> ApiResult<Token> {
+    auth(store, headers, "read_l3").await
+}
+/// The AI's account of one window as this token gets it, or `None` when the
+/// token gets none of it. The owner's raw permission bypasses disclosure.
+async fn account(
+    store: &Store,
+    token: &Token,
+    policy: &DisclosurePolicy,
+    interpretation: Value,
+) -> ApiResult<Option<Value>> {
+    if token.has("read_raw") {
+        return Ok(Some(interpretation));
+    }
+    Ok(crate::disclosure::revision_view(
+        store,
+        &interpretation,
+        policy,
+        crate::processing::SensitiveEgress::from_env(),
+    )
+    .await?)
 }
 
 async fn days(State(store): State<Store>, headers: HeaderMap) -> ApiResult<Json<Value>> {
-    let token = owner(&store, &headers).await?;
+    let token = reader(&store, &headers).await?;
     let counts = store.day_counts(&token.prefixes).await?;
     let windows = store
         .window_states(
@@ -140,10 +166,12 @@ fn merged(lane: &Lane) -> Vec<LaneInterval> {
 
 async fn day(
     State(store): State<Store>,
+    Extension(policy): Extension<DisclosurePolicy>,
     headers: HeaderMap,
     Query(q): Query<DayQuery>,
 ) -> ApiResult<Json<Value>> {
-    let token = owner(&store, &headers).await?;
+    let token = reader(&store, &headers).await?;
+    let policy = reading_policy(&store, &policy).await?;
     if q.to <= q.from || q.to - q.from > Duration::hours(50) {
         return Err(bad("range must be positive and at most 50 hours"));
     }
@@ -151,16 +179,20 @@ async fn day(
         start: q.from,
         end: q.to,
     };
-    let observations: Vec<_> = store
+    let recorded: Vec<_> = store
         .observations(w, true)
         .await?
         .into_iter()
         .filter(|o| token.allows(o.envelope.connector_instance.as_str()))
         .collect();
-    let observed_through = observations
-        .iter()
-        .map(|o| o.envelope.time.observed_at)
-        .max();
+    let observed_through = recorded.iter().map(|o| o.envelope.time.observed_at).max();
+    // Episode boundaries are checked against everything recorded; what the
+    // answer shows is compiled from what this token may read.
+    let boundary = (!token.has("read_raw")).then(|| hx_compile::compile(&recorded, w));
+    let observations: Vec<_> = recorded
+        .into_iter()
+        .filter(|o| may_read(&token, &policy, &o.envelope))
+        .collect();
     let timeline = hx_compile::compile(&observations, w);
     // Merged devices show as the one they were merged into, by the owner's name.
     let aliases = crate::admin_api::device_aliases(&store).await?;
@@ -290,35 +322,43 @@ async fn day(
         .collect();
 
     let mut merge_inputs = Vec::new();
-    let revisions: Vec<Value> = store
+    let mut revisions: Vec<Value> = Vec::new();
+    for row in store
         .canonical_revisions(w.start, w.end, &token.prefixes)
         .await?
-        .into_iter()
-        .filter(|row| row.input_namespaces.iter().all(|n| token.allows(n)))
-        .map(|row| {
-            let mut interpretation = row.interpretation;
-            let model = interpretation["input_manifest"]["model"].clone();
-            if let Some(object) = interpretation.as_object_mut() {
-                object.remove("input_manifest");
-            }
-            merge_inputs.push((
-                row.id,
-                Interval {
-                    start: row.start_at,
-                    end: row.end_at,
-                },
-                interpretation.clone(),
-            ));
-            json!({"revision_id":row.id,"has_agent_run":row.has_agent_run,"model":model,"interpretation":interpretation})
-        })
-        .collect();
+    {
+        if !row.input_namespaces.iter().all(|n| token.allows(n)) {
+            continue;
+        }
+        let Some(interpretation) = account(&store, &token, &policy, row.interpretation).await?
+        else {
+            continue;
+        };
+        let model = interpretation["input_manifest"]["model"].clone();
+        // Continuations bind through the manifest; the answer leaves it out.
+        merge_inputs.push((
+            row.id,
+            Interval {
+                start: row.start_at,
+                end: row.end_at,
+            },
+            interpretation.clone(),
+        ));
+        let mut shown = interpretation;
+        if let Some(object) = shown.as_object_mut() {
+            object.remove("input_manifest");
+        }
+        revisions.push(json!({"revision_id":row.id,"has_agent_run":row.has_agent_run,"model":model,"interpretation":shown}));
+    }
+    let disclosure_check = (!token.has("read_raw"))
+        .then_some((&policy, crate::processing::SensitiveEgress::from_env()));
     let (merged, _) = crate::merge_revisions_with_chain(
         &store,
         &merge_inputs,
         w,
         Some(&token),
-        None,
-        Some(&timeline),
+        disclosure_check,
+        Some(boundary.as_ref().unwrap_or(&timeline)),
     )
     .await?;
     let windows = store.window_states(w.start, w.end).await?;
@@ -358,18 +398,25 @@ fn digest_ids(line: &str) -> Vec<i64> {
 
 async fn cite(
     State(store): State<Store>,
+    Extension(policy): Extension<DisclosurePolicy>,
     headers: HeaderMap,
     Path(id): Path<i64>,
     Query(q): Query<CiteQuery>,
 ) -> ApiResult<Json<Value>> {
-    let token = owner(&store, &headers).await?;
-    let record = crate::authorized_evidence(&store, &token, id).await?;
+    let token = reader(&store, &headers).await?;
+    let policy = reading_policy(&store, &policy).await?;
+    let record = crate::authorized_evidence(&store, &token, &policy, id).await?;
     let envelope = &record["envelope"];
     let kind = envelope["kind"].as_str().unwrap_or("");
 
     // What the AI was given for this record, exactly as stored with its run.
     let mut seen = Value::Null;
-    if let Some(revision) = q.revision {
+    if let Some(revision) = q.revision
+        && !token.has("read_raw")
+    {
+        // What the AI was given holds screen text; it stays with the raw permission.
+        seen = json!({"revision": revision, "unavailable": true});
+    } else if let Some(revision) = q.revision {
         match crate::dashboard::authorized_run(&store, &headers, revision).await {
             Ok(run) => {
                 let digest = run["digest"].as_str().unwrap_or("");
@@ -409,6 +456,12 @@ async fn cite(
                 if !connector.is_empty() && !token.allows(connector) {
                     continue;
                 }
+                if !token.has("read_raw")
+                    && !serde_json::from_value::<hx_schema::Envelope>(row.envelope.clone())
+                        .is_ok_and(|envelope| may_read(&token, &policy, &envelope))
+                {
+                    continue;
+                }
                 screen_text_total += 1;
                 screen_text.push(json!({"id": row.id, "envelope": row.envelope}));
             }
@@ -425,7 +478,14 @@ async fn cite(
 #[derive(Deserialize)]
 struct FindQuery {
     q: String,
+    /// `next.entries` of an earlier answer: read on in the entries.
+    entries_from: Option<usize>,
+    /// `next.records` of an earlier answer: read on in the records.
+    records_before: Option<String>,
 }
+
+/// How many entries one answer carries; `next.entries` reads on from there.
+const ENTRY_PAGE: usize = 100;
 
 fn entry_hit(
     revision: i64,
@@ -497,10 +557,12 @@ fn snippet(text: &str, terms: &[String]) -> String {
 
 async fn find(
     State(store): State<Store>,
+    Extension(policy): Extension<DisclosurePolicy>,
     headers: HeaderMap,
     Query(q): Query<FindQuery>,
 ) -> ApiResult<Json<Value>> {
-    let token = owner(&store, &headers).await?;
+    let token = reader(&store, &headers).await?;
+    let policy = reading_policy(&store, &policy).await?;
     let query = q.q.trim();
     if query.is_empty() || query.len() > 500 {
         return Err(bad("q must be 1 to 500 bytes"));
@@ -511,81 +573,104 @@ async fn find(
         .map(|t| t.trim_matches('"').to_owned())
         .filter(|t| !t.is_empty())
         .collect();
+    // An answer that reads on carries only the list it reads on in.
+    let reading_on = q.entries_from.is_some() || q.records_before.is_some();
+    let want_entries = !reading_on || q.entries_from.is_some();
+    let want_records = !reading_on || q.records_before.is_some();
 
     let mut entries = vec![];
-    let rows = store
-        .canonical_revisions(
-            DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_default(),
-            Utc::now() + Duration::days(2),
-            &token.prefixes,
-        )
-        .await?;
-    let allowed_rows: Vec<_> = rows
-        .into_iter()
-        .filter(|row| row.input_namespaces.iter().all(|n| token.allows(n)))
-        .collect();
-    let merge_inputs: Vec<(i64, Value)> = allowed_rows
-        .iter()
-        .map(|row| (row.id, row.interpretation.clone()))
-        .collect();
-    let merged = crate::merge_revision_values(&merge_inputs, None);
-    for task in merged.tasks.iter().rev() {
-        let rev_id = *task.revision_ids.last().unwrap_or(&0);
-        let item = serde_json::to_value(task).unwrap_or_default();
-        let fallback_window = json!({"start": task.start, "end": task.end});
-        if let Some(hit) = entry_hit(rev_id, &fallback_window, "task", &item, &terms) {
-            entries.push(hit);
-        }
-    }
-    for ep in merged.episodes.iter().rev() {
-        let rev_id = *ep.revision_ids.last().unwrap_or(&0);
-        let item = serde_json::to_value(ep).unwrap_or_default();
-        let fallback_window = json!({"start": ep.start, "end": ep.end});
-        if let Some(hit) = entry_hit(rev_id, &fallback_window, "episode", &item, &terms) {
-            entries.push(hit);
-        }
-    }
-    for row in allowed_rows.iter().rev() {
-        let i = &row.interpretation;
-        if let Some(summary) = i["summary"].as_str() {
-            let lower = summary.to_lowercase();
-            if terms.iter().all(|t| lower.contains(t.as_str())) {
-                entries.push(json!({"kind":"summary","revision_id":row.id,"title":summary,"start":i["window"]["start"],"end":i["window"]["end"]}));
+    let mut next_entries = None;
+    if want_entries {
+        let rows = store
+            .canonical_revisions(
+                DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_default(),
+                Utc::now() + Duration::days(2),
+                &token.prefixes,
+            )
+            .await?;
+        let mut allowed_rows = vec![];
+        for row in rows {
+            if !row.input_namespaces.iter().all(|n| token.allows(n)) {
+                continue;
+            }
+            if let Some(interpretation) =
+                account(&store, &token, &policy, row.interpretation).await?
+            {
+                allowed_rows.push((row.id, interpretation));
             }
         }
-        if entries.len() >= 200 {
-            break;
+        let merged = crate::merge_revision_values(&allowed_rows, None);
+        for task in merged.tasks.iter().rev() {
+            let rev_id = *task.revision_ids.last().unwrap_or(&0);
+            let item = serde_json::to_value(task).unwrap_or_default();
+            let fallback_window = json!({"start": task.start, "end": task.end});
+            if let Some(hit) = entry_hit(rev_id, &fallback_window, "task", &item, &terms) {
+                entries.push(hit);
+            }
         }
+        for ep in merged.episodes.iter().rev() {
+            let rev_id = *ep.revision_ids.last().unwrap_or(&0);
+            let item = serde_json::to_value(ep).unwrap_or_default();
+            let fallback_window = json!({"start": ep.start, "end": ep.end});
+            if let Some(hit) = entry_hit(rev_id, &fallback_window, "episode", &item, &terms) {
+                entries.push(hit);
+            }
+        }
+        for (id, i) in allowed_rows.iter().rev() {
+            if let Some(summary) = i["summary"].as_str() {
+                let lower = summary.to_lowercase();
+                if !summary.is_empty() && terms.iter().all(|t| lower.contains(t.as_str())) {
+                    entries.push(json!({"kind":"summary","revision_id":id,"title":summary,"start":i["window"]["start"],"end":i["window"]["end"]}));
+                }
+            }
+        }
+        // Newest first; the revision and kind keep the order the same from one
+        // answer to the next.
+        entries.sort_by(|a, b| {
+            b["start"]
+                .as_str()
+                .cmp(&a["start"].as_str())
+                .then_with(|| b["revision_id"].as_i64().cmp(&a["revision_id"].as_i64()))
+                .then_with(|| a["kind"].as_str().cmp(&b["kind"].as_str()))
+        });
+        let from = q.entries_from.unwrap_or(0).min(entries.len());
+        let to = (from + ENTRY_PAGE).min(entries.len());
+        next_entries = (to < entries.len()).then_some(to);
+        entries = entries[from..to].to_vec();
     }
-    entries.sort_by(|a, b| b["start"].as_str().cmp(&a["start"].as_str()));
-    entries.truncate(100);
 
-    let hits = store.search(query, true, &token.prefixes).await?;
-    let ids: Vec<i64> = hits.iter().filter_map(|h| h["id"].as_i64()).collect();
-    let briefs: BTreeMap<i64, hx_store::RecordBrief> = store
-        .record_briefs(&ids)
-        .await?
-        .into_iter()
-        .map(|b| (b.id, b))
-        .collect();
-    let records: Vec<Value> = hits
-        .iter()
-        .filter_map(|h| {
-            let id = h["id"].as_i64()?;
-            // The store's prefix match doesn't stop at a namespace boundary.
-            let brief = briefs
-                .get(&id)
-                .filter(|b| token.allows(&b.connector_instance))?;
-            Some(json!({
-                "id": id,
-                "at": h["at"],
-                "kind": brief.kind,
-                "connector_instance": brief.connector_instance,
-                "app": brief.app,
-                "title": brief.title,
-                "snippet": snippet(h["text"].as_str().unwrap_or(""), &terms),
-            }))
-        })
-        .collect();
-    Ok(Json(json!({"entries": entries, "records": records})))
+    let mut records: Vec<Value> = vec![];
+    let mut next_records = None;
+    if want_records {
+        let (hits, next) =
+            crate::search_page(&store, &token, &policy, query, q.records_before.as_deref()).await?;
+        next_records = next;
+        let ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
+        let briefs: BTreeMap<i64, hx_store::RecordBrief> = store
+            .record_briefs(&ids)
+            .await?
+            .into_iter()
+            .map(|b| (b.id, b))
+            .collect();
+        records = hits
+            .iter()
+            .filter_map(|h| {
+                let brief = briefs.get(&h.id)?;
+                Some(json!({
+                    "id": h.id,
+                    "at": h.at,
+                    "kind": brief.kind,
+                    "connector_instance": brief.connector_instance,
+                    "app": brief.app,
+                    "title": brief.title,
+                    "snippet": snippet(&h.text, &terms),
+                }))
+            })
+            .collect();
+    }
+    Ok(Json(json!({
+        "entries": entries,
+        "records": records,
+        "next": {"entries": next_entries, "records": next_records},
+    })))
 }

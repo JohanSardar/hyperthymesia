@@ -602,7 +602,7 @@ async fn empty_windows_finish_without_provider_and_reopen_on_data() {
             .unwrap()
     );
     f.store.finish_revision24(emptied, old + 1).await.unwrap();
-    f.store.schedule_daily_sweep(Utc::now()).await.unwrap();
+    f.store.schedule_catch_up(Utc::now(), None).await.unwrap();
     assert!(
         f.store.sweep_reservations().await.unwrap().is_empty(),
         "an empty completed version must not be scheduled by the daily sweep"
@@ -794,7 +794,7 @@ async fn late_data_recompiles_without_unbounded_paid_reruns() {
     drain(&f.store, &runner).await;
     assert_eq!(
         f.store
-            .search("nebula", true, &["test:".into()])
+            .search("nebula", &["test:".into()], None, 100)
             .await
             .unwrap()
             .len(),
@@ -812,12 +812,12 @@ async fn late_data_recompiles_without_unbounded_paid_reruns() {
     a.unwrap();
     b.unwrap();
     let pending = f.store.job_states().await.unwrap();
-    assert!(
+    assert_eq!(
         pending
             .iter()
             .filter(|j| j.kind == "interpret" && j.state == "ready")
-            .count()
-            <= 1,
+            .count(),
+        2,
         "{pending:?}, sweeps: {:?}",
         f.store.sweep_reservations().await.unwrap()
     );
@@ -827,24 +827,8 @@ async fn late_data_recompiles_without_unbounded_paid_reruns() {
     }
     assert_eq!(
         runner.provider.0.load(std::sync::atomic::Ordering::SeqCst),
-        3,
-        "daily sweep admits at most one stale window globally"
-    );
-    // The unswept window remains available for an explicit owner request.
-    let mut owner_ran = false;
-    for hour in [8, 12] {
-        owner_ran |= hx_server::processing::interpret_window(
-            &f.store,
-            hx_store::window_at(event("at", hour).time.observed_at),
-            &runner.provider,
-        )
-        .await
-        .unwrap();
-    }
-    assert!(owner_ran);
-    assert_eq!(
-        runner.provider.0.load(std::sync::atomic::Ordering::SeqCst),
-        4
+        4,
+        "each window with newer data is written up once, and not again"
     );
     f.close().await;
 }
@@ -1225,38 +1209,66 @@ impl hx_interpret::Provider for CountsFail {
     }
 }
 #[tokio::test]
-async fn review_failed_sweep_does_not_hold_future_days() {
+async fn failed_catch_up_stops_after_its_tries_until_new_data() {
     let f = Fixture::new().await;
     let a = stale_sweep_window(&f.store, 8).await;
     let b = stale_sweep_window(&f.store, 12).await;
     let now = Utc::now();
-    f.store.schedule_daily_sweep(now).await.unwrap();
-    let chosen = f.store.sweep_reservations().await.unwrap()[0].1;
+    f.store.schedule_catch_up(now, None).await.unwrap();
+    assert_eq!(
+        f.store.sweep_reservations().await.unwrap().len(),
+        2,
+        "every old window with a write-up older than its data is queued"
+    );
     let runner = hx_server::processing::Runner {
         store: f.store.clone(),
         provider: CountsFail(std::sync::atomic::AtomicUsize::new(0)),
     };
-    assert!(hx_jobs::run_one(&f.store, &runner).await.is_err());
-    f.store.make_jobs_due("ready", None).await.unwrap();
-    assert!(hx_jobs::run_one(&f.store, &runner).await.unwrap());
-    assert_eq!(
-        runner.provider.0.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "retrying queue bookkeeping must not retry a paid sweep attempt"
-    );
+    // Each window fails every one of its tries.
+    for _ in 0..20 {
+        f.store.make_jobs_due("ready", None).await.unwrap();
+        if matches!(hx_jobs::run_one(&f.store, &runner).await, Ok(false)) {
+            break;
+        }
+    }
+    let spent = runner.provider.0.load(std::sync::atomic::Ordering::SeqCst);
     f.store.make_jobs_due("failed", None).await.unwrap();
     hx_jobs::revive_window_jobs(&f.store).await.unwrap();
     f.store
-        .schedule_daily_sweep(now + chrono::Duration::days(1))
+        .schedule_catch_up(now + chrono::Duration::days(8), None)
         .await
         .unwrap();
-    let reservations = f.store.sweep_reservations().await.unwrap();
-    assert_eq!(reservations.len(), 2);
-    assert_eq!(
-        reservations[1].1,
-        if chosen == a.start { b.start } else { a.start },
-        "failed input must not win another day's sweep"
+    f.store.make_jobs_due("ready", None).await.unwrap();
+    assert!(
+        !hx_jobs::run_one(&f.store, &runner).await.unwrap_or(true),
+        "unchanged failed input is not queued again"
     );
+    assert_eq!(
+        runner.provider.0.load(std::sync::atomic::Ordering::SeqCst),
+        spent
+    );
+    // New data resets it, for that window only.
+    ingest(&f.store, vec![event("new-after-failure", 12)]).await;
+    f.store.normalize_window(b).await.unwrap();
+    hx_server::processing::compile_window(&f.store, b)
+        .await
+        .unwrap();
+    while let Some(j) = hx_jobs::claim(&f.store, 120).await.unwrap() {
+        hx_jobs::finish(&f.store, &j, None).await.unwrap();
+    }
+    f.store.settle_inputs().await.unwrap();
+    f.store.schedule_catch_up(now, None).await.unwrap();
+    let ready: Vec<_> = f
+        .store
+        .job_states()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|j| j.kind == "interpret" && j.state == "ready")
+        .collect();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].payload["window"]["start"], json!(b.start));
+    assert_ne!(a.start, b.start);
     f.close().await;
 }
 
@@ -1311,7 +1323,7 @@ async fn review_heartbeat_only_windows_buy_nothing() {
 }
 
 #[tokio::test]
-async fn review_sweep_rescues_newest_exhausted_window_without_a_revision() {
+async fn catch_up_rescues_exhausted_windows_without_a_revision() {
     let f = Fixture::new().await;
     let now = Utc::now();
     for hour in [8, 12] {
@@ -1332,12 +1344,12 @@ async fn review_sweep_rescues_newest_exhausted_window_without_a_revision() {
         }
     }
     f.store.settle_inputs().await.unwrap();
-    f.store.schedule_daily_sweep(now).await.unwrap();
+    f.store.schedule_catch_up(now, None).await.unwrap();
     let reservations = f.store.sweep_reservations().await.unwrap();
     assert_eq!(
         reservations.len(),
-        1,
-        "exhausted windows without a revision need the sweep"
+        2,
+        "every exhausted window without a write-up is queued"
     );
     assert_eq!(
         reservations[0].1,
@@ -1349,16 +1361,16 @@ async fn review_sweep_rescues_newest_exhausted_window_without_a_revision() {
         provider: Counts::default(),
     };
     assert!(hx_jobs::run_one(&f.store, &runner).await.unwrap());
+    assert!(hx_jobs::run_one(&f.store, &runner).await.unwrap());
     assert_eq!(
         runner.provider.0.load(std::sync::atomic::Ordering::SeqCst),
-        1
+        2
     );
+    f.store.schedule_catch_up(now, None).await.unwrap();
     assert!(
-        f.store.sweep_reservations().await.unwrap()[0].2,
-        "rescue also consumes the daily start"
+        !hx_jobs::run_one(&f.store, &runner).await.unwrap(),
+        "a written-up window is not queued again"
     );
-    f.store.schedule_daily_sweep(now).await.unwrap();
-    assert_eq!(f.store.sweep_reservations().await.unwrap().len(), 1);
     f.close().await;
 }
 
@@ -1413,93 +1425,7 @@ async fn review_new_open_tasks_stale_later_windows_with_empty_dependencies() {
 }
 
 #[tokio::test]
-async fn review_deferred_sweep_releases_its_unspent_start_but_not_future_days() {
-    for retry_today in [true, false] {
-        let f = Fixture::new().await;
-        let older = stale_sweep_window(&f.store, 8).await;
-        let newest = stale_sweep_window(&f.store, 12).await;
-        let now = Utc::now();
-        f.store.schedule_daily_sweep(now).await.unwrap();
-        let day = now.date_naive();
-        assert_eq!(
-            f.store.sweep_reservations().await.unwrap(),
-            vec![(day, newest.start, false)]
-        );
-        let gate = f.store.hold_interpretation_gate(newest).await.unwrap();
-        let runner = hx_server::processing::Runner {
-            store: f.store.clone(),
-            provider: Counts::default(),
-        };
-        assert!(hx_jobs::run_one(&f.store, &runner).await.unwrap());
-        assert_eq!(
-            runner.provider.0.load(std::sync::atomic::Ordering::SeqCst),
-            0
-        );
-        assert_eq!(
-            f.store.sweep_reservations().await.unwrap(),
-            vec![(day, newest.start, false)],
-            "provider-busy deferrals must release the unspent start for today's retry"
-        );
-        let deferred = f
-            .store
-            .job_states()
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|j| j.payload.get("sweep_day").is_some())
-            .unwrap();
-        assert_eq!(deferred.state, "ready");
-        assert_eq!(deferred.attempts, 0);
-        gate.release().await.unwrap();
-        if !retry_today {
-            // Advance the durable reservation and request together, so the real
-            // worker takes its expired-day path without sleeps or a fake handler.
-            f.store.expire_sweep_day().await.unwrap();
-        }
-        f.store.make_jobs_due("ready", None).await.unwrap();
-        assert!(hx_jobs::run_one(&f.store, &runner).await.unwrap());
-        assert_eq!(
-            runner.provider.0.load(std::sync::atomic::Ordering::SeqCst),
-            usize::from(retry_today)
-        );
-        assert_eq!(
-            f.store.sweep_reservations().await.unwrap()[0].2,
-            retry_today
-        );
-        if !retry_today {
-            f.store.schedule_daily_sweep(now).await.unwrap();
-            assert_eq!(
-                f.store.sweep_reservations().await.unwrap()[1].1,
-                older.start,
-                "even an unspent reservation cannot win again on unchanged input"
-            );
-        }
-        // New input permits this window to become a candidate again.
-        ingest(&f.store, vec![event("new-visible-after-sweep", 12)]).await;
-        f.store.normalize_window(newest).await.unwrap();
-        hx_server::processing::compile_window(&f.store, newest)
-            .await
-            .unwrap();
-        f.store
-            .schedule_daily_sweep(now + chrono::Duration::days(1))
-            .await
-            .unwrap();
-        assert_eq!(
-            f.store
-                .sweep_reservations()
-                .await
-                .unwrap()
-                .last()
-                .unwrap()
-                .1,
-            newest.start
-        );
-        f.close().await;
-    }
-}
-
-#[tokio::test]
-async fn cap_upgrade_never_interpreted_backlog_uses_only_the_sweep() {
+async fn upgrade_never_interpreted_backlog_is_caught_up() {
     let f = Fixture::legacy_admission_fixture().await;
     for hour in [0, 8, 16] {
         let w = hx_store::window_at(event("at", hour).time.observed_at);
@@ -1527,10 +1453,10 @@ async fn cap_upgrade_never_interpreted_backlog_uses_only_the_sweep() {
     }
     assert_eq!(
         runner.provider.0.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "all never-interpreted historical windows, including failed legacy jobs, share the daily cap"
+        3,
+        "every never-interpreted historical window, including failed legacy jobs, is written up"
     );
-    assert_eq!(f.store.sweep_reservations().await.unwrap().len(), 1);
+    assert_eq!(f.store.sweep_reservations().await.unwrap().len(), 3);
     f.close().await;
 
     // The cutoff preserves the normal first run for a recently closed window.
@@ -1663,7 +1589,7 @@ async fn cap_generation_changes_preserve_paid_attempts_and_revivals() {
 }
 
 #[tokio::test]
-async fn cap_exhausted_24h_pass_reaches_the_sweep() {
+async fn exhausted_24h_pass_reaches_the_catch_up() {
     let f = Fixture::new().await;
     let w = stale_sweep_window(&f.store, 8).await;
     f.store.reset_revision24(w.start).await.unwrap();
@@ -1676,7 +1602,7 @@ async fn cap_exhausted_24h_pass_reaches_the_sweep() {
             hx_jobs::revive_window_jobs(&f.store).await.unwrap();
         }
     }
-    f.store.schedule_daily_sweep(Utc::now()).await.unwrap();
+    f.store.schedule_catch_up(Utc::now(), None).await.unwrap();
     assert_eq!(
         f.store.sweep_reservations().await.unwrap().len(),
         1,
@@ -1700,75 +1626,6 @@ async fn cap_exhausted_24h_pass_reaches_the_sweep() {
         1
     );
     f.close().await;
-}
-
-#[tokio::test]
-async fn cap_failed_or_deferred_sweep_retries_after_seven_days() {
-    for deferred in [false, true] {
-        let f = Fixture::new().await;
-        let w = stale_sweep_window(&f.store, 8).await;
-        let now = Utc::now();
-        f.store.schedule_daily_sweep(now).await.unwrap();
-        if deferred {
-            let j = hx_jobs::claim(&f.store, 120).await.unwrap().unwrap();
-            hx_jobs::defer(&f.store, &j, &hx_jobs::Deferred::RateLimited)
-                .await
-                .unwrap();
-            f.store.expire_sweep_day().await.unwrap();
-            f.store.make_jobs_due("ready", None).await.unwrap();
-            let runner = hx_server::processing::Runner {
-                store: f.store.clone(),
-                provider: Counts::default(),
-            };
-            assert!(hx_jobs::run_one(&f.store, &runner).await.unwrap());
-            assert_eq!(
-                runner.provider.0.load(std::sync::atomic::Ordering::SeqCst),
-                0
-            );
-        } else {
-            let runner = hx_server::processing::Runner {
-                store: f.store.clone(),
-                provider: CountsFail(std::sync::atomic::AtomicUsize::new(0)),
-            };
-            assert!(hx_jobs::run_one(&f.store, &runner).await.is_err());
-            f.store.make_jobs_due("ready", None).await.unwrap();
-            assert!(hx_jobs::run_one(&f.store, &runner).await.unwrap());
-        }
-        let day = f.store.sweep_reservations().await.unwrap()[0].0;
-        let boundary = day.and_hms_opt(0, 0, 0).unwrap().and_utc();
-        let before = boundary + chrono::Duration::days(7) - chrono::Duration::seconds(1);
-        f.store.schedule_daily_sweep(before).await.unwrap();
-        assert_eq!(f.store.sweep_reservations().await.unwrap().len(), 1);
-        f.store
-            .schedule_daily_sweep(boundary + chrono::Duration::days(7))
-            .await
-            .unwrap();
-        let reservations = f.store.sweep_reservations().await.unwrap();
-        assert_eq!(
-            reservations.len(),
-            2,
-            "unchanged failed/deferred input deserves another capped attempt after seven days"
-        );
-        assert_eq!(reservations[1].1, w.start);
-        // Changed input bypasses the cooldown, but still cannot reserve twice in a day.
-        let j = hx_jobs::claim(&f.store, 120).await.unwrap().unwrap();
-        hx_jobs::finish(&f.store, &j, None).await.unwrap();
-        f.store.change_input(w).await.unwrap();
-        hx_server::processing::compile_window(&f.store, w)
-            .await
-            .unwrap();
-        f.store
-            .schedule_daily_sweep(boundary + chrono::Duration::days(7))
-            .await
-            .unwrap();
-        assert_eq!(f.store.sweep_reservations().await.unwrap().len(), 2);
-        f.store
-            .schedule_daily_sweep(boundary + chrono::Duration::days(8))
-            .await
-            .unwrap();
-        assert_eq!(f.store.sweep_reservations().await.unwrap().len(), 3);
-        f.close().await;
-    }
 }
 
 #[tokio::test]
@@ -1824,7 +1681,7 @@ async fn cap_housekeeping_does_not_change_a_visible_windows_paid_identity() {
 }
 
 #[tokio::test]
-async fn cap_sweep_leaves_healthy_ready_and_running_jobs_alone() {
+async fn catch_up_leaves_healthy_ready_and_running_jobs_alone() {
     for running in [false, true] {
         let f = Fixture::new().await;
         let w = stale_sweep_window(&f.store, 8).await;
@@ -1837,7 +1694,7 @@ async fn cap_sweep_leaves_healthy_ready_and_running_jobs_alone() {
         };
         assert_eq!(claimed.is_some(), running);
         let before = f.store.job_states().await.unwrap();
-        f.store.schedule_daily_sweep(Utc::now()).await.unwrap();
+        f.store.schedule_catch_up(Utc::now(), None).await.unwrap();
         assert!(
             f.store.sweep_reservations().await.unwrap().is_empty(),
             "the sweep must not reserve or rewrite a healthy {} job",
@@ -1934,7 +1791,7 @@ async fn close_old_explicit_revision_cannot_open_a_24h_slot() {
             .unwrap()
             .revision24_finished
     );
-    f.store.schedule_daily_sweep(Utc::now()).await.unwrap();
+    f.store.schedule_catch_up(Utc::now(), None).await.unwrap();
     assert_eq!(f.store.sweep_reservations().await.unwrap().len(), 1);
     drain(&f.store, &runner).await;
     assert_eq!(
@@ -1945,7 +1802,7 @@ async fn close_old_explicit_revision_cannot_open_a_24h_slot() {
 }
 
 #[tokio::test]
-async fn close_sweep_requires_a_changed_recorded_timeline_hash() {
+async fn catch_up_requires_a_changed_recorded_timeline_hash() {
     for legacy in [false, true] {
         let f = Fixture::new().await;
         let w = window();
@@ -1977,7 +1834,7 @@ async fn close_sweep_requires_a_changed_recorded_timeline_hash() {
             .await
             .unwrap();
         f.store.finish_all_jobs().await.unwrap();
-        f.store.schedule_daily_sweep(Utc::now()).await.unwrap();
+        f.store.schedule_catch_up(Utc::now(), None).await.unwrap();
         assert!(
             f.store.sweep_reservations().await.unwrap().is_empty(),
             "context and housekeeping cannot buy a sweep, legacy={legacy}"
@@ -1988,7 +1845,7 @@ async fn close_sweep_requires_a_changed_recorded_timeline_hash() {
             .await
             .unwrap();
         f.store.finish_all_jobs().await.unwrap();
-        f.store.schedule_daily_sweep(Utc::now()).await.unwrap();
+        f.store.schedule_catch_up(Utc::now(), None).await.unwrap();
         assert_eq!(
             f.store.sweep_reservations().await.unwrap().len(),
             usize::from(!legacy),
@@ -2009,7 +1866,7 @@ async fn close_sweep_requires_a_changed_recorded_timeline_hash() {
 }
 
 #[tokio::test]
-async fn close_empty_sweep_candidate_releases_today_for_visible_history() {
+async fn empty_catch_up_candidate_starts_no_run() {
     let f = Fixture::new().await;
     let visible = stale_sweep_window(&f.store, 8).await;
     let empty = hx_store::window_at(event("empty", 12).time.observed_at);
@@ -2018,10 +1875,16 @@ async fn close_empty_sweep_candidate_releases_today_for_visible_history() {
         .await
         .unwrap();
     // This window has compiled but admission has not classified it yet.
-    f.store.schedule_daily_sweep(Utc::now()).await.unwrap();
+    f.store.schedule_catch_up(Utc::now(), None).await.unwrap();
     assert_eq!(
-        f.store.sweep_reservations().await.unwrap()[0].1,
-        empty.start
+        f.store
+            .sweep_reservations()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.1)
+            .collect::<Vec<_>>(),
+        vec![empty.start, visible.start]
     );
     let runner = hx_server::processing::Runner {
         store: f.store.clone(),
@@ -2032,7 +1895,7 @@ async fn close_empty_sweep_candidate_releases_today_for_visible_history() {
     assert_eq!(
         reservations,
         vec![(Utc::now().date_naive(), visible.start, true)],
-        "the same worker tick must replace empty admission with real work"
+        "an empty window starts no run and keeps no place in the day's count"
     );
     assert_eq!(
         runner.provider.0.load(std::sync::atomic::Ordering::SeqCst),

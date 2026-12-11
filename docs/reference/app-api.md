@@ -33,6 +33,7 @@ programmatic clients can use a bearer token without an Origin header.
      "chunk_retention_days":30,
      "appearance":"dark",
      "spend_limit_usd":null,
+     "catch_up_runs_per_day":null,
      "setup":{"step":"done","finished":true,"tour_pending":false}
    }
    ```
@@ -43,7 +44,8 @@ programmatic clients can use a bearer token without an Origin header.
    saved. Changes apply to the next agent run; in-flight work keeps its choice.
    The server does not change fx's own provider, model, or settings.
 5. `POST /v1/model/check` makes one small request with the saved model/effort.
-   This can cost money. It returns `ok`, a plain `message`, `problem` (null or
+   This can cost money, and runs whether or not the monthly spending limit is
+   reached. It returns `ok`, a plain `message`, `problem` (null or
    a code such as `signin`, `key`, `model`, `usage_limit`, `timeout`, `other`),
    `seconds`, and the `run_id` of the check, which is recorded as a `check` run.
    Missing selection is 400. No captured data, source tools, or personal project context is sent.
@@ -129,8 +131,12 @@ Creation returns 201 with `token` **once** and its `id`. Save it privately.
 `DELETE /v1/settings/tokens/ID` revokes it, returning 204 (404 if absent).
 `spend_limit_usd` is an optional monthly limit (0–100000, null for none, the
 default). Once the month's recorded run cost reaches it, new passes wait until
-the next month; a run already going finishes. Raising or removing the limit, or
-changing the model, releases held passes. Subscription runs report $0.
+the next month; a run already going finishes. Model checks and connection setup
+are not held. Raising or removing the limit, or changing the model, releases
+held passes. Subscription runs report $0.
+
+`catch_up_runs_per_day` is an optional limit on how many older windows are
+queued for a catch-up run per UTC day (null for none, the default).
 
 `setup` records first-run progress for the app: `step` (lowercase letters and
 `-`, at most 32), `finished`, and `tour_pending` (show the guided tour on the
@@ -187,8 +193,11 @@ an unchanged window and model is recorded as `skipped`.
 
 ## Day, timeline and search
 
-All four need a token with `read_raw` and are never cached. Records and
-accounts outside the token's namespace prefixes are left out.
+All four take any read token and are never cached. Records and accounts
+outside the token's namespace prefixes are left out. A token with `read_raw`
+reads everything else. A token with only `read_l3` gets the same answers cut
+down as in [API contracts](api.md): records of the types classed normal, and
+the AI's accounts under the disclosure rules of `/v1/timeline`.
 
 `GET /v1/days` returns `buckets` (record, screen-text and focus counts per
 15-minute UTC bucket, `at` in Unix seconds; clients group them into local days
@@ -203,13 +212,16 @@ per-minute input `activity` as counts only, `aggregates`, the canonical
 
 `GET /v1/cite/ID?revision=R` returns the stored `record`, `seen` (the exact
 digest lines and snapshot the AI read in that revision's run, or
-`unavailable`), and for spans up to 60 `screen_text` records captured during
-it with `screen_text_total`.
+`unavailable`; always `unavailable` without `read_raw`), and for spans up to 60
+`screen_text` records captured during it with `screen_text_total`.
 
 `GET /v1/find?q=TEXT` returns `entries` (tasks, episodes and summaries from
 canonical accounts where every term matches) and `records` (full-text matches
-in recorded screen text and other records, with a snippet), each newest first
-and capped at 100.
+in window titles, recorded screen text and other records, with a snippet),
+each newest first and 100 at a time. `next.entries` and `next.records` say
+where each list goes on, or are null at its end: pass them back as
+`entries_from` or `records_before`. An answer that reads on carries only the
+list it reads on in.
 
 ## Devices, storage and the server
 

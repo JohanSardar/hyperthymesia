@@ -26,12 +26,20 @@ async fn record(
     start: chrono::DateTime<Utc>,
     end: Option<chrono::DateTime<Utc>>,
 ) -> Result<i64> {
+    record_as(store, "source:review", start, end).await
+}
+async fn record_as(
+    store: &Store,
+    connection: &str,
+    start: chrono::DateTime<Utc>,
+    end: Option<chrono::DateTime<Utc>>,
+) -> Result<i64> {
     let mut time = ObservationTime::point(start);
     time.source_end = end;
     let envelope = Envelope {
         envelope_version: 1,
         observation_id: ObservationId::generate(),
-        connector_instance: ConnectorInstance::new("source:review"),
+        connector_instance: ConnectorInstance::new(connection),
         source_key: SourceKey::new("retreat"),
         revision: Revision::append_only(),
         operation: Operation::Observe,
@@ -126,8 +134,9 @@ async fn s2_erase_does_not_leave_deleted_content_readable_by_agent_sql() -> Resu
     let _turn = TURN.lock().await;
     let dir = tempfile::tempdir()?;
     let store = Store::create(&dir.path().join("state")).await?;
-    record(&store, at(), None).await?;
     let source = store.connect_source("Review", "Synthetic only", 1).await?;
+    // The deleted record is this connection's own, so its tables may hold a copy.
+    record_as(&store, source.connector_instance.as_str(), at(), None).await?;
     let mut policy = DisclosurePolicy::laptop();
     policy
         .source_grants

@@ -1,18 +1,16 @@
 import { useEffect, useState } from "react"
 import { api, type Catalog, type CatalogEntry } from "../server/connections"
 import { blurb } from "./blurbs"
-import { extraCatalog } from "./extra-catalog"
 
 type FullCatalog = { entries: CatalogEntry[]; categories: string[]; byId: Map<string, CatalogEntry> }
 
-const FEATURED = ["gmail-gws", "slack", "notion", "x-github", "spotify", "oura", "linear", "apple-bridge"]
+const FEATURED = ["gmail-gws", "slack", "notion", "spotify", "oura", "linear", "apple-bridge"]
 const CATEGORY_ORDER = ["Mail", "Calendar", "Chat", "Notes", "Tasks", "Reading", "Files", "Code", "Work", "Money", "Health", "Music", "Media", "Activity", "Design", "Cloud", "Apple"]
 
 let cached: Promise<FullCatalog> | null = null
 
 function merge(server: Catalog): FullCatalog {
-  const names = new Set(server.entries.map((e) => e.name.toLowerCase()))
-  const entries = [...server.entries, ...extraCatalog.filter((e) => !names.has(e.name.toLowerCase()))]
+  const entries = server.entries
   const present = new Set(entries.map((e) => e.category))
   const categories = [...CATEGORY_ORDER.filter((c) => present.has(c)), ...[...present].filter((c) => !CATEGORY_ORDER.includes(c)).sort()]
   return { entries, categories, byId: new Map(entries.map((e) => [e.id, e])) }

@@ -13,7 +13,6 @@ function plainError(raw: string) {
   if (/dns|resolve|connection refused|unreachable|network|connect error|tls|certificate/.test(text))
     return "The service couldn't be reached. Check that it's online and the address is right; it tries again at the next pull."
   if (/\b5\d\d\b|server error|bad gateway|unavailable/.test(text)) return "The service had a problem on its side. It tries again at the next pull."
-  if (/spending limit|budget/.test(text)) return "The monthly spending limit is reached, so setup waits until next month or until you raise it on the Agent page."
   if (/json|parse|schema|invalid response|unexpected/.test(text)) return "The service answered with something the pull couldn't read. Running setup again lets the agent adjust it."
   // The server's own words are often already plain; keep them over a vaguer line.
   if (raw.length <= 240 && /^[A-Z][^{}<>=_`\\]*[.!]$/.test(raw.trim())) return raw.trim()
