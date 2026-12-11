@@ -6058,3 +6058,119 @@ async fn issue_103_review_search_finds_text_after_the_preview() {
     );
     f.close().await;
 }
+
+#[tokio::test]
+async fn issue_103_review_search_shows_text_matching_on_a_long_line() {
+    use hx_server::{mcp::Broker, processing::SensitiveEgress};
+
+    let f = Fixture::new().await;
+    let mut snapshot = event("review-search-long-line", 1);
+    let window = hx_store::window_at(snapshot.time.observed_at);
+    snapshot.kind = Kind::new("text.snapshot");
+    let query = "search-needle";
+    snapshot.payload = json!({
+        "surface":"example.editor","source":"accessibility",
+        "text":format!("{}{}{}", "a".repeat(5000), query, "b".repeat(9000)),
+        "text_sha256":"a".repeat(64),"completeness":"partial"
+    });
+    let ack = ingest(&f.store, vec![snapshot]).await;
+    assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+    let broker = Broker::new(
+        f.store.clone(),
+        DisclosurePolicy::default(),
+        SensitiveEgress::Full,
+        window,
+    );
+    let result = broker.call("search", json!({"query":query})).await.unwrap();
+    let page: Value =
+        serde_json::from_str(result["evidence"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        page["text"].as_str().unwrap().contains(query),
+        "search found the record but returned offset {} without the match",
+        page["offset"]
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn issue_103_review_read_evidence_default_first_page_does_not_charge_a_call() {
+    use hx_server::{mcp::Broker, processing::SensitiveEgress};
+
+    let f = Fixture::new().await;
+    let mut snapshot = event("review-read-first-page", 1);
+    let window = hx_store::window_at(snapshot.time.observed_at);
+    snapshot.kind = Kind::new("text.snapshot");
+    snapshot.payload = json!({
+        "surface":"example.editor","source":"accessibility","text":"recorded line\n".repeat(4000),
+        "text_sha256":"a".repeat(64),"completeness":"partial"
+    });
+    let ack = ingest(&f.store, vec![snapshot]).await;
+    assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+    let broker = Broker::new(
+        f.store.clone(),
+        DisclosurePolicy::default(),
+        SensitiveEgress::Full,
+        window,
+    );
+    let timeline = broker.call("timeline", json!({})).await.unwrap();
+    let id = &timeline["evidence"][0]["id"];
+    let calls_before = broker.audit.lock().await.total_calls;
+    let result = broker
+        .call("read_evidence", json!({"id":id}))
+        .await
+        .unwrap();
+    let page: Value =
+        serde_json::from_str(result["evidence"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(page["next_offset"].is_number());
+    assert_eq!(
+        broker.audit.lock().await.total_calls,
+        calls_before,
+        "read_evidence charged for a partial first page when offset was omitted"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn issue_103_review_search_cursor_preserves_original_range() {
+    use hx_server::{mcp::Broker, processing::SensitiveEgress};
+
+    let f = Fixture::new().await;
+    let mut earlier = event("review-outside-search-range", 1);
+    let window = hx_store::window_at(earlier.time.observed_at);
+    earlier.time = ObservationTime::point(window.start - Duration::seconds(30));
+    earlier.payload["title"] = json!("Orchid earlier visit outside the requested range");
+    let overlap = ReviewWindow {
+        start: window.start - Duration::minutes(5),
+        end: window.start + Duration::minutes(1),
+    };
+    let mut records: Vec<_> = (0..90)
+        .map(|i| review_focus(&format!("review-overlap-{i:03}"), overlap, "Orchid editor"))
+        .collect();
+    records.push(earlier);
+    let ack = ingest(&f.store, records).await;
+    assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+    let broker = Broker::new(
+        f.store.clone(),
+        DisclosurePolicy::default(),
+        SensitiveEgress::Full,
+        window,
+    );
+    let mut args = json!({"query":"orchid","from":window.start,"to":window.end});
+    let mut page = broker.call("search", args.clone()).await.unwrap();
+    assert!(page["next_from"].is_string());
+    while let Some(cursor) = page["next_from"].as_str() {
+        args["from"] = json!(cursor);
+        page = broker.call("search", args.clone()).await.unwrap();
+        assert_ne!(page["next_from"], args["from"], "search cursor stalled");
+        assert!(
+            page["evidence"].as_array().unwrap().iter().all(|item| {
+                !item["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("outside the requested range")
+            }),
+            "following next_from returned a point event before the original from time"
+        );
+    }
+    f.close().await;
+}
