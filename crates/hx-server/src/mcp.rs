@@ -12,7 +12,8 @@ use tokio::sync::{Mutex, watch};
 pub const MAX_RESULT_BYTES: usize = 48 * 1024;
 pub const MAX_CALLS: usize = 240;
 /// Characters of one screen-text record returned at a time.
-const TEXT_PAGE_CHARS: usize = 4096;
+/// Serialized bytes of screen text in one page of a long record.
+const TEXT_PAGE_BYTES: usize = 4096;
 pub const WINDOW_TOOLS: [&str; 11] = [
     "continue_episode",
     "window_overview",
@@ -275,11 +276,50 @@ fn cut_to_fit(value: &mut Value, budget: usize, path: &str, cuts: &mut Vec<Value
     }
 }
 
+/// One page of long screen text starting `offset` characters in: the page,
+/// the offset of the next page if text remains, and the total length. A page
+/// is sized by the bytes it takes inside a JSON answer, so text in any script
+/// is read to its end.
+fn text_page(text: &str, offset: usize) -> (String, Option<usize>, usize) {
+    let total = text.chars().count();
+    let mut page = String::new();
+    let mut used = 0;
+    let mut end = offset.min(total);
+    for ch in text.chars().skip(offset) {
+        // A JSON string inside a JSON string: quotes, backslashes and control
+        // characters grow when escaped.
+        let cost = match ch {
+            '"' | '\\' => 4,
+            c if c.is_control() => 8,
+            c => c.len_utf8(),
+        };
+        if used + cost > TEXT_PAGE_BYTES && !page.is_empty() {
+            break;
+        }
+        used += cost;
+        page.push(ch);
+        end += 1;
+    }
+    (page, (end < total).then_some(end), total)
+}
+
+/// The projection of a long screen-text record: one page and where the next starts.
+fn text_page_projection(e: &Envelope, offset: usize) -> Option<String> {
+    let body = e.payload["text"].as_str()?;
+    let (shown, next_offset, total) = text_page(body, offset);
+    Some(json!({"connector_instance":e.connector_instance,"time":e.time,"device":e.device,
+        "app_bundle_id":e.payload["app_bundle_id"],"surface":e.payload["surface"],"window_title":e.payload["window_title"],
+        "text":shown,"offset":offset.min(total),"total_chars":total,
+        "next_offset":next_offset,
+        "read_more":"read_evidence with this id and offset=next_offset returns the next part; repeat until next_offset is null"})
+    .to_string())
+}
+
 /// How to get what a cut answer left out, per tool.
 fn rest_hint(name: &str) -> &'static str {
     match name {
         "search" | "timeline" | "window_overview" => {
-            "The answer was cut to fit. For the records after next_from, call again with from=next_from. For a field named in cut, ask for a shorter range."
+            "The answer was cut to fit. For the records after it, call again with from set to next_from exactly as given. For a field named in cut, ask for a shorter range."
         }
         "read_evidence" | "screen_at" => {
             "The answer was cut to fit. Read long screen text in parts: read_evidence with the record id and offset."
@@ -533,21 +573,11 @@ impl Broker {
         };
         let text = if text.len() > 12 * 1024
             && e.kind.as_str() == "text.snapshot"
-            && let Some(body) = e.payload["text"].as_str()
+            && let Some(page) = text_page_projection(e, 0)
         {
             // Long screen text is shown from its start; the rest is read in pages.
-            let shown: String = body.chars().take(TEXT_PAGE_CHARS).collect();
-            let total = body.chars().count();
-            json!({"connector_instance":e.connector_instance,"time":e.time,"device":e.device,
-                "app_bundle_id":e.payload["app_bundle_id"],"surface":e.payload["surface"],"window_title":e.payload["window_title"],
-                "text":shown,"offset":0,"total_chars":total,
-                "next_offset":(total > TEXT_PAGE_CHARS).then_some(TEXT_PAGE_CHARS),
-                "read_more":"read_evidence with this id and offset=next_offset returns the next part; repeat until next_offset is null"})
-            .to_string()
-        } else {
-            text
-        };
-        let text = if text.len() > 12 * 1024 {
+            page
+        } else if text.len() > 12 * 1024 {
             json!({"connector_instance":e.connector_instance,"time":e.time,"device":e.device,"text_excerpt":bounded(&text,8192),"truncated":true}).to_string()
         } else {
             text
@@ -687,12 +717,23 @@ impl Broker {
         }
         Ok(observations)
     }
-    fn range(&self, args: &Value) -> Result<Interval> {
-        let start = args
-            .get("from")
-            .map(|v| serde_json::from_value(v.clone()))
-            .transpose()?
-            .unwrap_or(self.window.start);
+    /// The asked range and, when `from` is the `next_from` of a cut answer,
+    /// the position of the last record that answer held.
+    fn range(&self, args: &Value) -> Result<(Interval, Option<(i64, i64)>)> {
+        let mut after = None;
+        let start = match args.get("from") {
+            Some(Value::String(from)) if from.contains('#') => {
+                let (time, id) = from.split_once('#').unwrap_or_default();
+                let time: DateTime<Utc> = serde_json::from_value(json!(time))?;
+                let id: i64 = id
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("from must be a time or a next_from value"))?;
+                after = Some((time.timestamp_micros(), id));
+                time
+            }
+            Some(v) => serde_json::from_value(v.clone())?,
+            None => self.window.start,
+        };
         let end = args
             .get("to")
             .map(|v| serde_json::from_value(v.clone()))
@@ -702,7 +743,7 @@ impl Broker {
             end > start && end - start <= Duration::days(1),
             "range must be positive and at most one day"
         );
-        Ok(Interval { start, end })
+        Ok((Interval { start, end }, after))
     }
     /// Compile the server-side boundary timeline for gap/away verification across
     /// `[range.start, range.end)`. Uses all normalized capture observations (including
@@ -781,6 +822,61 @@ impl Broker {
 
         if slices.is_empty() {
             return Ok(ContinuablePriorContext::default());
+        }
+
+        // An episode carried across many windows is offered whole: while the
+        // oldest page read still carries on something older, read the page
+        // before it too, however far back the chain goes.
+        while let Some(oldest) = slices.iter().min_by_key(|s| s.interpretation.window.start) {
+            let oldest_start = oldest.interpretation.window.start;
+            let carries_on = oldest
+                .interpretation
+                .episodes
+                .iter()
+                .any(|e| e.continues_episode_id.is_some());
+            // Only a chain that reaches the oldest page read needs more.
+            if !carries_on
+                || chain_start(&slices, before) > oldest_start - hx_store::WINDOW_DURATION
+            {
+                break;
+            }
+            let Some(row) = self
+                .store
+                .revisions_before(oldest_start, 1)
+                .await?
+                .into_iter()
+                .next()
+            else {
+                break;
+            };
+            if row.end_at != oldest_start
+                || !crate::disclosure::revision_disclosable(
+                    &self.store,
+                    &row.interpretation,
+                    &self.policy,
+                    self.sensitive,
+                )
+                .await?
+            {
+                break;
+            }
+            let rev_ns: Vec<String> = row.interpretation["input_manifest"]["input_namespaces"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            namespaces_by_rev.insert(row.id, rev_ns);
+            let Ok(interp) =
+                serde_json::from_value::<hx_interpret::Interpretation>(row.interpretation)
+            else {
+                break;
+            };
+            slices.push(hx_interpret::RevisionSlice {
+                revision_id: row.id,
+                interpretation: interp,
+            });
         }
 
         let boundary_range = Interval {
@@ -1138,6 +1234,7 @@ impl Broker {
             "continuable_episodes": continuable_episodes,
             "prior_revision_ids": prior_revision_ids.into_iter().collect::<Vec<_>>(),
             "next_before": next_before,
+            "truncated": next_before.is_some(),
         });
         if let Some(next) = next_before {
             result["older"] = json!(format!(
@@ -1280,6 +1377,9 @@ impl Broker {
             }
         }
         let cut = !failed && result["truncated"] == true;
+        // A search that found nothing returned nothing useful.
+        let empty =
+            !failed && name == "search" && result["evidence"].as_array().is_some_and(Vec::is_empty);
         let metadata: Result<_> = async {
             let mut namespaces = std::collections::BTreeSet::new();
             if !failed {
@@ -1379,8 +1479,9 @@ impl Broker {
             }
         }
         let mut audit = self.audit.lock().await;
-        if cut && result.get("error").is_none() {
-            // An answer that had to be cut does not use up one of the run's calls.
+        if (cut || empty) && result.get("error").is_none() {
+            // An answer that had to be cut, or a search that found nothing,
+            // does not use up one of the run's calls.
             audit.total_calls = audit.total_calls.saturating_sub(1);
         }
         let already_disabled = source.is_some_and(|source| audit.disabled_sources.contains(source));
@@ -1498,18 +1599,18 @@ impl Broker {
                     {
                         let offset = args["offset"].as_u64().unwrap_or(0) as usize;
                         let text = e.payload["text"].as_str().unwrap_or_default();
-                        let page: String =
-                            text.chars().skip(offset).take(TEXT_PAGE_CHARS).collect();
-                        let end = offset.saturating_add(page.chars().count());
-                        let total = text.chars().count();
-                        Ok(json!({"evidence":[EvidenceItem {
-                            effective_class:self.policy.effective_class(&e), id,
-                            at:e.time.source_start.unwrap_or(e.time.observed_at),
-                            kind:format!("normal:{}",e.kind),
-                            text:json!({"text":page,"offset":offset,"total_chars":total,
-                                "next_offset":if end < total {Some(end)} else {None}}).to_string(),
-                            self_generated:crate::processing::self_generated(&e),
-                        }]}))
+                        let (page, next_offset, total) = text_page(text, offset);
+                        // A page with more after it is a cut answer like any other.
+                        Ok(
+                            json!({"truncated":next_offset.is_some(),"evidence":[EvidenceItem {
+                                effective_class:self.policy.effective_class(&e), id,
+                                at:e.time.source_start.unwrap_or(e.time.observed_at),
+                                kind:format!("normal:{}",e.kind),
+                                text:json!({"text":page,"offset":offset.min(total),"total_chars":total,
+                                    "next_offset":next_offset}).to_string(),
+                                self_generated:crate::processing::self_generated(&e),
+                            }]}),
+                        )
                     } else {
                         Ok(json!({"evidence":self.project(id, &e).await?}))
                     }
@@ -1557,7 +1658,7 @@ impl Broker {
                         "invalid level"
                     );
                 }
-                let range = self.range(args)?;
+                let (range, resume) = self.range(args)?;
                 let query = if name == "search" {
                     let query = args["query"]
                         .as_str()
@@ -1574,8 +1675,11 @@ impl Broker {
                 let mut observations = vec![];
                 let mut selected = vec![];
                 let mut size = 0;
-                let mut next_from: Option<DateTime<Utc>> = None;
-                let mut after = None;
+                // Where the next answer starts: right after the last record
+                // this one holds, by time and then id, so records that share a
+                // time are never repeated or skipped.
+                let mut next_from: Option<String> = None;
+                let mut after = resume;
                 'scan: loop {
                     let rows = self
                         .store
@@ -1583,30 +1687,73 @@ impl Broker {
                         .await?;
                     let last_page = rows.len() < Store::SCAN_PAGE;
                     for row in rows {
-                        after = Some((row.source_start, row.id));
                         let e: Envelope = serde_json::from_value(row.envelope)?;
                         if !self.visible(&e) {
+                            after = Some((row.source_start, row.id));
                             continue;
                         }
-                        for item in self.project(row.id, &e).await? {
-                            if let Some(query) = &query
-                                && !(item.text.to_lowercase().contains(query)
+                        let mut items = self.project(row.id, &e).await?;
+                        if let Some(query) = &query {
+                            // Match the whole recorded text, not only the part
+                            // a long record shows first.
+                            let body = (e.kind.as_str() == "text.snapshot")
+                                .then(|| e.payload["text"].as_str())
+                                .flatten();
+                            let whole = body.map(str::to_lowercase);
+                            let in_whole = whole.as_deref().and_then(|text| text.find(query));
+                            items.retain(|item| {
+                                (item.text.to_lowercase().contains(query) || in_whole.is_some())
                                     && args["sources"].as_array().is_none_or(|sources| {
                                         serde_json::from_str::<Value>(&item.text).ok().is_some_and(
                                             |v| sources.contains(&v["connector_instance"]),
                                         )
-                                    }))
+                                    })
+                            });
+                            if let (Some(found), Some(body), Some(whole)) = (in_whole, body, &whole)
                             {
-                                continue;
+                                for item in &mut items {
+                                    if item.id == row.id
+                                        && !item.text.to_lowercase().contains(query)
+                                    {
+                                        // The match lies past the first page:
+                                        // show the page that starts at its line.
+                                        let before = whole[..found].chars().count();
+                                        let line = body
+                                            .chars()
+                                            .take(before)
+                                            .enumerate()
+                                            .filter(|(_, c)| *c == '\n')
+                                            .last()
+                                            .map_or(0, |(i, _)| i + 1);
+                                        if let Some(page) = text_page_projection(&e, line) {
+                                            item.text = page;
+                                        }
+                                    }
+                                }
                             }
-                            let cost = serde_json::to_vec(&item)?.len();
-                            if size + cost > MAX_RESULT_BYTES / 2 && !selected.is_empty() {
-                                next_from = Some(item.at);
-                                break 'scan;
-                            }
-                            size += cost;
-                            selected.push(item);
                         }
+                        let cost: usize = items
+                            .iter()
+                            .map(|item| serde_json::to_vec(item).map_or(0, |bytes| bytes.len()))
+                            .sum();
+                        if size + cost > MAX_RESULT_BYTES / 2 && !selected.is_empty() {
+                            next_from = after.map(|(at, id)| {
+                                format!(
+                                    "{}#{id}",
+                                    DateTime::from_timestamp_micros(at)
+                                        .unwrap_or(range.start)
+                                        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+                                )
+                            });
+                            // Nothing before this record was held back.
+                            if next_from.is_none() {
+                                next_from = Some(hx_interpret::utc(range.start));
+                            }
+                            break 'scan;
+                        }
+                        after = Some((row.source_start, row.id));
+                        size += cost;
+                        selected.extend(items);
                         if e.kind.as_str() != "media.still" {
                             observations.push(hx_compile::Observation {
                                 id: row.id,
@@ -1620,10 +1767,10 @@ impl Broker {
                     }
                 }
                 let mut result = json!({"evidence":selected,"truncated":next_from.is_some(),"range":range,"next_from":next_from});
-                if let Some(next) = next_from {
+                if let Some(next) = &next_from {
                     result["cut_at"] = json!(format!(
-                        "Records from {} on are not in this answer.",
-                        hx_interpret::utc(next)
+                        "Records after {} are not in this answer. Call again with from set to next_from exactly as given.",
+                        next.split('#').next().unwrap_or_default()
                     ));
                 }
                 if name != "search" {
