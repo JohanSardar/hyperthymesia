@@ -56,9 +56,16 @@ pub(crate) async fn owner_write(store: &Store, headers: &HeaderMap) -> ApiResult
     Ok(())
 }
 
+// A cancelled worker cannot finish its log. A completed job, or a later
+// attempt for the same job, proves that the earlier attempt is no longer live.
+// Keep the original log and never invent a completion time or a diagnosis.
 macro_rules! run_fields {
     () => {
-        "json_object('id',r.id,'kind',r.kind,'job_id',r.job_id,'window_start',r.window_start,'window_end',CASE WHEN r.window_start IS NOT NULL THEN coalesce((SELECT w.end_at FROM windows w WHERE w.start_at=r.window_start),r.window_start+1800000000) ELSE NULL END,'label',r.label,'provider',r.provider,'model',r.model,'effort',r.effort,'started_at',r.started_at,'finished_at',r.finished_at,'state',r.state,'problem',r.problem,'cost_usd',r.cost_usd,'input_tokens',r.input_tokens,'output_tokens',r.output_tokens,'revision_id',r.revision_id,'steps',json_array_length(r.log))"
+        "json_object('id',r.id,'kind',r.kind,'job_id',r.job_id,'window_start',r.window_start,'window_end',CASE WHEN r.window_start IS NOT NULL THEN coalesce((SELECT w.end_at FROM windows w WHERE w.start_at=r.window_start),r.window_start+1800000000) ELSE NULL END,'label',r.label,'provider',r.provider,'model',r.model,'effort',r.effort,'started_at',r.started_at,'finished_at',r.finished_at,'state',
+        CASE WHEN r.state='running' AND r.kind='pass' AND r.job_id IS NOT NULL
+             AND (EXISTS(SELECT 1 FROM jobs j WHERE j.id=r.job_id AND j.state!='running')
+               OR EXISTS(SELECT 1 FROM agent_runs newer WHERE newer.job_id=r.job_id AND newer.id>r.id))
+             THEN 'stopped' ELSE r.state END,'problem',r.problem,'cost_usd',r.cost_usd,'input_tokens',r.input_tokens,'output_tokens',r.output_tokens,'revision_id',r.revision_id,'steps',json_array_length(r.log))"
     };
 }
 

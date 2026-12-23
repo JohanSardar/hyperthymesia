@@ -389,6 +389,8 @@ fn isolated_credential_refresh_survives_cleanup_and_serializes_jobs() {
         busy.downcast_ref::<hx_jobs::Deferred>(),
         Some(hx_jobs::Deferred::ProviderBusy)
     ));
+    let busy = busy.context("fx codex credential unavailable; run fx login codex");
+    assert_eq!(crate::run_log::problem(&busy), "busy");
     std::fs::write(&isolated, b"{\"synthetic\":true}").unwrap();
     drop(lease);
     assert_eq!(std::fs::read(&source).unwrap(), b"{\"synthetic\":true}");

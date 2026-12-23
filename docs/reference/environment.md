@@ -43,6 +43,7 @@ Production variable names and their implementation references. See [configuratio
 | `HX_LIVE_CALLS` | [crates/hx-server/src/mcp.rs](../../crates/hx-server/src/mcp.rs) |
 | `HX_LOG_FILE` | [crates/hx-server/src/admin_api.rs](../../crates/hx-server/src/admin_api.rs) |
 | `HX_MANAGED_PREFIX` | [crates/hx-server/src/main.rs](../../crates/hx-server/src/main.rs), [scripts/install.sh](../../scripts/install.sh) |
+| `HX_MANUAL_WINDOWS` | [crates/hx-store/src/lib.rs](../../crates/hx-store/src/lib.rs) |
 | `HX_MCP_TOKEN` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs) |
 | `HX_MODEL` | [crates/hx-server/src/processing.rs](../../crates/hx-server/src/processing.rs) |
 | `HX_MOVE_POSTGRES_URL` | [crates/hx-move/src/main.rs](../../crates/hx-move/src/main.rs) |
