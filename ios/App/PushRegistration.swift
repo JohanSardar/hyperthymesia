@@ -83,5 +83,14 @@ final class PushRegistration: NSObject, UIApplicationDelegate,
 
   func userNotificationCenter(
     _ center: UNUserNotificationCenter, willPresent notification: UNNotification
-  ) async -> UNNotificationPresentationOptions { [.banner, .list] }
+  ) async -> UNNotificationPresentationOptions {
+    // iOS can present the original alert without running the service extension.
+    // Check in on that path too, and never feed a local notification back in.
+    if notification.request.trigger is UNPushNotificationTrigger,
+      let connection = PhoneStore.shared.connection
+    {
+      Task { await AppBlock.shared.checkIn(connection, notify: false) }
+    }
+    return [.banner, .list]
+  }
 }

@@ -106,8 +106,9 @@ struct ControlChange: Codable, Identifiable {
 
   /// Build and verify using the same typed key paths. Never equate APNs delivery
   /// or a scheduled event with an active setting.
-  func settings(_ tokens: Targets, write: Bool) throws -> Bool {
-    let store = store
+  func settings(_ tokens: Targets, write: Bool, source: ManagedSettingsStore? = nil) throws -> Bool
+  {
+    let store = source ?? store
     guard let values = object["settings"] as? [String: Any] else {
       throw JournalError.invalid("Missing settings.")
     }
