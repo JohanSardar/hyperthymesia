@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+hx-agent-api = { path = "../hx-agent-api" }
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 hx-schema.workspace = true
 hx-sources = { path = "../hx-sources" }
