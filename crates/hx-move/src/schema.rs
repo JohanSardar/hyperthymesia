@@ -63,6 +63,19 @@ pub fn tables() -> Vec<Table> {
             "id",
             true,
         ),
+        Table::new("mcp_clients", "id:s metadata:s secret_hash:s", "id", false),
+        Table::new(
+            "mcp_codes",
+            "digest:s request:s expires_at:t",
+            "digest",
+            false,
+        ),
+        Table::new(
+            "mcp_grants",
+            "login:s client:s resource:s access_hash:s refresh_hash:s expires_at:t",
+            "login",
+            false,
+        ),
         Table::new("agent_links", "hash:s name:s", "hash", false),
         Table::new(
             "phone_operations",
