@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 let directory = URL(fileURLWithPath: CommandLine.arguments[2])
@@ -17,6 +18,10 @@ struct KeychainItem<Value: Codable> {
       try JSONEncoder().encode(value).write(to: file)
     } else if FileManager.default.fileExists(atPath: file.path) {
       try FileManager.default.removeItem(at: file)
+      if account == "paired-mac" && CommandLine.arguments[3] == "crash-at-disconnect" {
+        // Stop the process after the Keychain delete has taken effect.
+        _exit(86)
+      }
     }
   }
 }
@@ -70,7 +75,9 @@ struct AuthorizationCenter {
       owner: "synthetic-owner"
     )
     let store = PhoneStore.shared
-    if CommandLine.arguments[3] == "start" { try store.install(link) }
+    if ["start", "crash-at-disconnect"].contains(CommandLine.arguments[3]) {
+      try store.install(link)
+    }
     await store.sync()
     precondition(store.connection == nil)
     print("Locally disconnected after", CommandLine.arguments[3])

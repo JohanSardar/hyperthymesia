@@ -319,29 +319,63 @@ async fn report_operation(
     headers: HeaderMap,
     Json(v): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    authorize(&store, &headers, &device).await?;
-    let id = v["id"]
-        .as_str()
-        .ok_or_else(|| bad("Missing operation id"))?;
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "));
+    let id = v["id"].as_str();
+    if let Err(err) = authorize(&store, &headers, &device).await {
+        // The original commit revoked this login. Only acknowledge a replay of
+        // that same receipt, without granting access or running the action again.
+        if let (StatusCode::UNAUTHORIZED, Some(token), Some(id)) = (err.0, bearer, id)
+            && v["status"] == "applied"
+        {
+            let committed: Option<Value> = sqlx::query_scalar(
+                "SELECT result FROM phone_operations WHERE device=$1 AND id=$2
+                 AND action='phone_signout' AND signout_token_hash=$3",
+            )
+            .bind(&device)
+            .bind(id)
+            .bind(hx_store::hash(token.as_bytes()))
+            .fetch_optional(&store.pool)
+            .await?;
+            if committed.as_ref() == Some(&v) {
+                return Ok(Json(json!({"received":id})));
+            }
+        }
+        return Err(err);
+    }
+
+    let id = id.ok_or_else(|| bad("Missing operation id"))?;
     let mut tx = store.begin_write().await?;
-    let action: Option<String> = sqlx::query_scalar(
-        "UPDATE phone_operations SET result=CASE WHEN result->>'status'='signing_out' THEN $3 ELSE coalesce(result,$3) END,
-         arguments=CASE WHEN action='phone_reader' THEN '{}' ELSE arguments END
-         WHERE device=$1 AND id=$2 RETURNING action",
+    let (action, finished): (String, bool) = sqlx::query_as(
+        "SELECT action, result IS NOT NULL AND result->>'status' IS NOT 'signing_out'
+         FROM phone_operations WHERE device=$1 AND id=$2",
     )
-    .bind(device)
+    .bind(&device)
     .bind(id)
-    .bind(sqlx::types::Json(&v))
     .fetch_optional(&mut *tx)
-    .await?;
-    let action = action.ok_or_else(|| bad("Unknown phone operation"))?;
-    if action == "phone_signout" && v["status"] == "applied" {
-        let token = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|h| h.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .ok_or_else(|| bad("Use the phone login."))?;
-        crate::account::revoke_session(&mut tx, token).await?;
+    .await?
+    .ok_or_else(|| bad("Unknown phone operation"))?;
+
+    // A duplicate must never replace the original receipt or revoke a later login.
+    if !finished {
+        let signout_hash = if action == "phone_signout" && v["status"] == "applied" {
+            let token = bearer.ok_or_else(|| bad("Use the phone login."))?;
+            crate::account::revoke_session(&mut tx, token).await?;
+            Some(hx_store::hash(token.as_bytes()))
+        } else {
+            None
+        };
+        sqlx::query(
+            "UPDATE phone_operations SET result=$2, signout_token_hash=$3,
+             arguments=CASE WHEN action='phone_reader' THEN '{}' ELSE arguments END WHERE id=$1",
+        )
+        .bind(id)
+        .bind(sqlx::types::Json(&v))
+        .bind(signout_hash)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     Ok(Json(json!({"received":id})))
