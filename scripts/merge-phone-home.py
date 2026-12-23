@@ -125,14 +125,33 @@ def transfer(db):
             tuple(values.values()),
         ).lastrowid
 
+    def refresh(table, values, key, identity):
+        db.execute(
+            f"UPDATE main.{table} SET {','.join(k + '=?' for k in values)} WHERE {key}=?",
+            (*values.values(), identity),
+        )
+
     for window in rows("windows"):
-        # Never let a phone-local ID point at a different Mac revision, even
-        # temporarily. Bind the canonical page after the translation is known.
-        window["canonical_revision"] = None
-        if not db.execute(
-            "SELECT 1 FROM windows WHERE start_at=?", (window["start_at"],)
-        ).fetchone():
+        # windows is a derived cache with one slot per start. An unpublished
+        # four-hour cache must not hide a newly published half-hour page.
+        # Keep immutable evidence and bind the translated canonical below.
+        published = window.pop("canonical_revision") is not None
+        start = window["start_at"]
+        prior = db.execute(
+            "SELECT end_at,canonical_revision,generation,input_changed_at,revision24_finished FROM windows WHERE start_at=?",
+            (start,),
+        ).fetchone()
+        if not prior:
             insert("windows", window)
+        elif prior[0] != window["end_at"]:
+            if published and prior[1] is None:
+                refresh("windows", window, "start_at", start)
+        elif (
+            window["generation"],
+            window["input_changed_at"],
+            window["revision24_finished"],
+        ) > prior[2:]:
+            refresh("windows", window, "start_at", start)
     ids = {}
     next_id = db.execute("SELECT coalesce(max(id),0) FROM revisions").fetchone()[0]
     for old, key in db.execute("SELECT id,output_key FROM phone.revisions ORDER BY id"):
@@ -181,15 +200,31 @@ def transfer(db):
     for job in rows("jobs"):
         old = job.pop("id")
         key = job["output_key"]
+        # output_key identifies a job across retries and generation changes.
+        # A historical four-hour job can have the same key but a different
+        # interval. Its phone counterpart gets a stable, separate key.
         prior = db.execute(
-            "SELECT id,payload FROM jobs WHERE output_key=?", (key,)
+            "SELECT id,payload,state,request_version,attempts FROM jobs WHERE output_key=?",
+            (key,),
         ).fetchone()
-        if prior and prior[1] != job["payload"]:
+        if prior and json.loads(prior[1]).get("window") != json.loads(
+            job["payload"]
+        ).get("window"):
             job["output_key"] = "phone-import:" + key
             prior = db.execute(
-                "SELECT id,payload FROM jobs WHERE output_key=?", (job["output_key"],)
+                "SELECT id,payload,state,request_version,attempts FROM jobs WHERE output_key=?",
+                (job["output_key"],),
             ).fetchone()
-        job_ids[old] = prior[0] if prior else insert("jobs", job)
+        if not prior:
+            job_ids[old] = insert("jobs", job)
+        else:
+            job_ids[old] = prior[0]
+            if (job["request_version"], job["attempts"], job["state"] == "done") > (
+                prior[3],
+                prior[4],
+                prior[2] == "done",
+            ):
+                refresh("jobs", job, "id", prior[0])
     for run in rows("agent_runs"):
         run.pop("id")
         if run["job_id"] is not None:
@@ -211,6 +246,14 @@ def transfer(db):
         db.execute(
             f"INSERT INTO main.{table} SELECT * FROM phone.{table} WHERE true ON CONFLICT DO NOTHING"
         )
+    db.execute("""UPDATE device_tokens SET revoked=1
+                  WHERE hash IN (SELECT hash FROM phone.device_tokens WHERE revoked=1)""")
+    db.execute("""UPDATE daily_sweeps SET started=1 WHERE day IN
+                  (SELECT day FROM phone.daily_sweeps WHERE started=1)""")
+    db.execute("""UPDATE pair_codes AS m SET used_at=p.used_at,token_hash=p.token_hash,revoked=max(p.revoked,m.revoked)
+                  FROM phone.pair_codes p WHERE p.hash=m.hash AND m.used_at IS NULL""")
+    db.execute("""UPDATE app_names AS m SET name=p.name FROM phone.app_names p
+                  WHERE m.id=p.id AND m.name IS NULL""")
     db.execute("""UPDATE watermarks AS m SET (observed_through,sequence)=(p.observed_through,p.sequence)
                   FROM phone.watermarks p WHERE m.connector_instance=p.connector_instance
                   AND m.observed_through<p.observed_through""")
@@ -222,10 +265,17 @@ def transfer(db):
                   (p.version,p.wanted,p.applied_version,p.applied_at,p.reported,p.reported_at,p.problem,p.time_zone,p.push)
                   FROM phone.phone_control p WHERE m.device=p.device AND
                   (p.version>m.version OR (p.version=m.version AND p.wanted=m.wanted AND p.reported_at>m.reported_at))""")
+    # The destination may have revoked an imported desktop token when
+    # preparing its own session. Never reactivate it from an older snapshot.
+    columns = {
+        "device_tokens": "hash,name,prefixes,scopes",
+        "daily_sweeps": "day,start_at,generation",
+    }
     for table in simple:
+        fields = columns.get(table, "*")
         check(
             not db.execute(
-                f"SELECT * FROM phone.{table} EXCEPT SELECT * FROM main.{table} LIMIT 1"
+                f"SELECT {fields} FROM phone.{table} EXCEPT SELECT {fields} FROM main.{table} LIMIT 1"
             ).fetchone(),
             f"Conflicting {table} rows; compare snapshots before cutover",
         )
