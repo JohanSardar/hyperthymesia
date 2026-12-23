@@ -1729,8 +1729,7 @@ impl Broker {
                                     if item.id == row.id
                                         && !item.text.to_lowercase().contains(query)
                                     {
-                                        // Start at the match, even when it straddles a
-                                        // page. Lowercasing can expand a character, so
+                                        // Lowercasing can expand a character, so
                                         // translate the byte position back to the original.
                                         let mut bytes = 0;
                                         let start = body
@@ -1743,6 +1742,24 @@ impl Broker {
                                                 bytes <= found
                                             })
                                             .count();
+                                        // Keep the lead-in (including negations) if
+                                        // the whole hit fits on the same page.
+                                        let line = body
+                                            .chars()
+                                            .take(start)
+                                            .enumerate()
+                                            .filter_map(|(i, c)| (c == '\n').then_some(i + 1))
+                                            .last()
+                                            .unwrap_or(0);
+                                        let start = if text_page(body, line)
+                                            .0
+                                            .to_lowercase()
+                                            .contains(query)
+                                        {
+                                            line
+                                        } else {
+                                            start
+                                        };
                                         if let Some(page) = text_page_projection(&e, start) {
                                             item.text = page;
                                         }

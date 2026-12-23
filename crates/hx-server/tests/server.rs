@@ -6166,6 +6166,43 @@ async fn issue_103_review_search_shows_match_crossing_text_page_boundary() {
 }
 
 #[tokio::test]
+async fn issue_103_review_search_keeps_context_on_a_later_matching_line() {
+    use hx_server::{mcp::Broker, processing::SensitiveEgress};
+
+    let f = Fixture::new().await;
+    let mut snapshot = event("review-search-line-context", 1);
+    let window = hx_store::window_at(snapshot.time.observed_at);
+    snapshot.kind = Kind::new("text.snapshot");
+    let line = "Release decision: do not ship Orchid today";
+    snapshot.payload = json!({
+        "surface":"example.editor","source":"accessibility",
+        "text":format!("{}\n{line}\n{}", "a".repeat(5000), "b".repeat(9000)),
+        "text_sha256":"a".repeat(64),"completeness":"partial"
+    });
+    let ack = ingest(&f.store, vec![snapshot]).await;
+    assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+    let broker = Broker::new(
+        f.store.clone(),
+        DisclosurePolicy::default(),
+        SensitiveEgress::Full,
+        window,
+    );
+    let result = broker
+        .call("search", json!({"query":"Orchid"}))
+        .await
+        .unwrap();
+    let page: Value =
+        serde_json::from_str(result["evidence"][0]["text"].as_str().unwrap()).unwrap();
+    let text = page["text"].as_str().unwrap();
+    assert!(
+        text.contains(line),
+        "expected the complete line {line:?}, got {:?}",
+        text.lines().next().unwrap_or_default()
+    );
+    f.close().await;
+}
+
+#[tokio::test]
 async fn issue_103_review_read_evidence_default_first_page_does_not_charge_a_call() {
     use hx_server::{mcp::Broker, processing::SensitiveEgress};
 
