@@ -242,6 +242,24 @@ pub fn tables() -> Vec<Table> {
             "id",
             false,
         ),
+        Table::new(
+            "phone_requests",
+            "event_id:i id:s detail:s",
+            "event_id",
+            false,
+        ),
+        Table::new(
+            "account_owner",
+            "singleton:i issuer:s subject:s claim_hash:s expires_at:t",
+            "singleton",
+            false,
+        ),
+        Table::new(
+            "account_sessions",
+            "token_hash:s reader_hash:s expires_at:t",
+            "token_hash",
+            false,
+        ),
     ]
 }
 pub fn target_table(table: &Table) -> Table {
