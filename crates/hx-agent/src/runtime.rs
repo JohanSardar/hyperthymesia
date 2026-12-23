@@ -633,7 +633,11 @@ pub fn run(options: RunOptions) -> Result<()> {
                     let off = was_off || controls.paused_until().is_some();
                     if off || focus.as_ref().is_some_and(|f| policy.excludes_native(f)) {
                         (focus, focus_span) = (None, None);
+                    } else if let Some(f) = &mut focus {
+                        // Don't split the span on the next poll if no rule needs its URL.
+                        f.url = crate::policy::focus_url(f.url.take(), recorded);
                     }
+                    *capture_context.lock().expect("capture context") = focus.clone();
                     if off {
                         (presence_span, last_state) = (None, None);
                     }
@@ -747,9 +751,8 @@ pub fn run(options: RunOptions) -> Result<()> {
                         changed = true;
                         if let Some(mut activated) = signal.focus {
                             activated.title = ax.title(&activated, TITLE_WAIT_ON_SWITCH).flatten();
-                            activated.url = ax
-                                .url(activated.pid)
-                                .filter(|_| crate::policy::sites_active());
+                            activated.url =
+                                crate::policy::focus_url(ax.url(activated.pid), recorded);
                             if let Some(span) = focus_span.take() {
                                 emit(
                                     close_span_at(&span, &mut producer, event_time.clone()),
@@ -854,8 +857,7 @@ pub fn run(options: RunOptions) -> Result<()> {
                             .filter(|_| hx_macos_sys::is_browser(&f.bundle_id))
                             .and_then(crate::policy::site_of);
                     }
-                    // Kept with the focus only while a site rule needs it.
-                    f.url = page.filter(|_| crate::policy::sites_active());
+                    f.url = crate::policy::focus_url(page, recorded);
                 }
                 if current != focus {
                     if current.is_none()

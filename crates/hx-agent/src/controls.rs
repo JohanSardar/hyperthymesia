@@ -370,17 +370,23 @@ pub async fn sync(
                 _ => unreachable = true,
             }
         }
-        let answer = client.get(&base).bearer_auth(&config.token).send().await;
+        // Receiving headers alone doesn't mean the settings made it through.
+        // Keep transport errors separate from a complete but invalid answer.
+        let answer = match client.get(&base).bearer_auth(&config.token).send().await {
+            Ok(response) if response.status().is_success() => response.bytes().await.map(Some),
+            Ok(_) => Ok(None),
+            Err(error) => Err(error),
+        };
         unreachable = answer.is_err() || unreachable && controls.unsent() != (None, None);
-        let Ok(response) = answer else {
+        let Ok(body) = answer else {
             // The server cannot be reached: go by what its switch last said.
             if !heard {
                 recording.store(controls.last_enabled(), Ordering::Relaxed);
             }
             continue;
         };
-        if response.status().is_success()
-            && let Ok(value) = response.json::<serde_json::Value>().await
+        if let Some(body) = body
+            && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body)
         {
             // An older server sends no profile: keep the Mac's own choice.
             crate::config::set_saver(value["profile"].as_str() == Some("saver"));
@@ -402,5 +408,59 @@ pub async fn sync(
                 hx_macos_sys::notify(&id, &title, &body, target);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn interrupted_settings_response_uses_remembered_switch() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved = Controls::load(dir.path());
+        saved.with(|state| state.enabled = Some(true));
+        let controls = Controls::load(dir.path());
+        assert!(controls.last_enabled());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = crate::config::Config {
+            server_url: format!("http://{}", listener.local_addr().unwrap()),
+            token: "synthetic".into(),
+            ..Default::default()
+        };
+        config.save_at(dir.path()).unwrap();
+        let recording = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(sync(
+            controls,
+            dir.path().to_owned(),
+            config,
+            recording.clone(),
+        ));
+
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0; 4096];
+        let read = socket.read(&mut request).await.unwrap();
+        assert!(request[..read].starts_with(b"GET /v1/recording "));
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\n{")
+            .await
+            .unwrap();
+        socket.shutdown().await.unwrap();
+
+        let resumed = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !recording.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        task.abort();
+        assert!(
+            resumed.is_ok(),
+            "interrupted settings response left recording off"
+        );
     }
 }

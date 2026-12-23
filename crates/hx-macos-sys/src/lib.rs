@@ -126,7 +126,7 @@ pub struct Focus {
     pub pid: i32,
     pub title: Option<String>,
     pub electron: bool,
-    /// The page address; kept only for browsers while a never-record site exists.
+    /// Browser address for checking startup and active never-record site rules.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
@@ -265,13 +265,11 @@ fn focused_window(pid: i32) -> Option<CFRetained<AXUIElement>> {
     let app = unsafe { AXUIElement::new_application(pid) };
     attribute(&app, "AXFocusedWindow")?.downcast().ok()
 }
-fn window_bounds(focus: &Focus) -> Option<CGRect> {
-    enable_accessibility(focus);
-    let window = focused_window(focus.pid)?;
-    let position = attribute(&window, "AXPosition")?
+fn window_bounds(window: &AXUIElement) -> Option<CGRect> {
+    let position = attribute(window, "AXPosition")?
         .downcast::<AXValue>()
         .ok()?;
-    let size = attribute(&window, "AXSize")?.downcast::<AXValue>().ok()?;
+    let size = attribute(window, "AXSize")?.downcast::<AXValue>().ok()?;
     let mut point = CGPoint::new(0.0, 0.0);
     let mut dimensions = CGSize::new(0.0, 0.0);
     // AXValue checks the encoded type before writing these correctly sized buffers.

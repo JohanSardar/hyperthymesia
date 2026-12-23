@@ -69,6 +69,19 @@ fn window_order() -> Vec<CGWindowID> {
         .map(|i| unsafe { ids.value_at_index(i) } as usize as CGWindowID)
         .collect()
 }
+/// AX and ScreenCaptureKit share a WindowServer ID. The AX lookup is not
+/// public SDK API, so resolve it at runtime and keep the geometry fallback.
+fn window_id(window: &AXUIElement) -> Option<CGWindowID> {
+    type GetWindow = unsafe extern "C" fn(*const AXUIElement, *mut CGWindowID) -> i32;
+    // The symbol, when available, takes a live AX element and an out parameter.
+    let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"_AXUIElementGetWindow".as_ptr()) };
+    if symbol.is_null() {
+        return None;
+    }
+    let get_window = unsafe { std::mem::transmute::<*mut libc::c_void, GetWindow>(symbol) };
+    let mut id = 0;
+    (unsafe { get_window(window, &mut id) } == 0 && id != 0).then_some(id)
+}
 pub struct ScreenStream {
     stream: Retained<SCStream>,
     _output: Retained<Output>,
@@ -104,8 +117,10 @@ impl ScreenStream {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let pid = focus.pid;
         let title = focus.title.clone();
-        let focused = focused_window(focus.pid).ok_or(NO_WINDOW_BOUNDS)?;
-        let bounds = window_bounds(focus).ok_or(NO_WINDOW_BOUNDS)?;
+        enable_accessibility(focus);
+        let focused = focused_window(pid).ok_or(NO_WINDOW_BOUNDS)?;
+        let bounds = window_bounds(&focused).ok_or(NO_WINDOW_BOUNDS)?;
+        let id = window_id(&focused);
         let block = RcBlock::new(
             move |content: *mut SCShareableContent, error: *mut NSError| {
                 let result = (|| -> Result<_, String> {
@@ -118,7 +133,11 @@ impl ScreenStream {
                     }
                     unsafe {
                         let content = &*content;
-                        let windows = content.windows();
+                        let windows: Vec<_> = content
+                            .windows()
+                            .iter()
+                            .filter(|w| id.is_none_or(|id| w.windowID() == id))
+                            .collect();
                         let front_to_back = window_order();
                         let candidates: Vec<_> = windows
                             .iter()
@@ -141,7 +160,7 @@ impl ScreenStream {
                             title.as_deref(),
                         )
                         .ok_or(NO_MATCHING_WINDOW)?;
-                        let window = windows.objectAtIndex(index);
+                        let window = windows[index].clone();
                         let display = content
                             .displays()
                             .iter()
@@ -206,14 +225,19 @@ impl ScreenStream {
                 .map_err(|e| e.to_string())?;
         }
         wait_completion(|cb| unsafe { stream.startCaptureWithCompletionHandler(Some(cb)) })?;
-        Ok(Self {
+        let capture = Self {
             stream,
             _output: output,
             state,
             window: focused,
             width,
             height,
-        })
+        };
+        // Focus can change while SCK enumerates windows and starts the stream.
+        if !capture.has_focus(focus) {
+            return Err(NO_MATCHING_WINDOW.into());
+        }
+        Ok(capture)
     }
     /// Whether the window this stream shows still has its app's focus. Tells
     /// apart windows that share an app, a title (many have an empty one) and
