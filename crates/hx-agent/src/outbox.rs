@@ -434,7 +434,7 @@ impl Outbox {
             if closed.kind.as_str() == "policy.gap" {
                 closed.payload["open"] = serde_json::json!(false);
             }
-            insert_reserved(&tx, &mut closed)?;
+            insert_closure(&tx, &mut closed, self.event_budget)?;
             interrupted.insert(old.connector_instance.to_string(), (old, last));
         }
         for (_, (old, last)) in interrupted {
@@ -459,7 +459,7 @@ impl Outbox {
                 scope: "capture_interrupted".into(),
                 completeness: Completeness::Unknown,
             });
-            insert_reserved(&tx, &mut gap)?;
+            insert_closure(&tx, &mut gap, self.event_budget)?;
         }
         tx.execute("DELETE FROM open_intervals", [])?;
         tx.commit()?;
@@ -671,6 +671,23 @@ fn same_clock_end(start: &ObservationTime, end: &ObservationTime) -> Option<Mono
     }
     end.nanos = end.nanos.max(begin.nanos);
     Some(end)
+}
+/// What a restart closes is a record of what the person did, so it is kept with
+/// those. The small reserve is only for when their space is full: many restarts
+/// without the server would fill it, and then the recorder could not start.
+fn insert_closure(tx: &Transaction<'_>, envelope: &mut Envelope, event_budget: u64) -> Result<()> {
+    let size = serde_json::to_vec(envelope)?.len() as u64;
+    if queued_bytes(tx)?.0 + size > event_budget {
+        return insert_reserved(tx, envelope);
+    }
+    allocate_sequence(tx, envelope)?;
+    envelope.validate()?;
+    let json = serde_json::to_vec(envelope)?;
+    tx.execute(
+        "INSERT INTO events(identity,json,bytes) VALUES(?,?,?)",
+        params![envelope.observation_id.to_string(), json, json.len() as i64],
+    )?;
+    Ok(())
 }
 fn insert_reserved(tx: &Transaction<'_>, envelope: &mut Envelope) -> Result<()> {
     allocate_sequence(tx, envelope)?;
