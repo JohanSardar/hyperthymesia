@@ -51,13 +51,17 @@ pub struct Output {
     pub phone_last_reported: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Wanted Screen Time rules with the latest phone result for each.
+    pub rules: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
 }
 
 pub fn tools(phones: &[Phone]) -> Vec<Tool> {
     vec![
         Tool::new(
             "block_apps",
-            "Hide apps on the user's iPhone. A blocked app disappears from the phone, with its data kept, until unblock_apps brings it back. There is no timer. The phone needs no tap and shows a notification naming you.\n\nWaits up to 30 seconds for the phone. Only status confirmed means the phone applied the block. It cannot verify installation. For any other status, tell the user it has not happened yet. Repeating a request is safe. To block a kind of app, such as social apps, choose the apps yourself and list them.",
+            "Hide apps on the user's iPhone. A blocked app disappears from the phone, with its data kept, until unblock_apps brings it back. There is no timer. The phone needs no tap and shows a notification naming you.\n\nWaits up to 30 seconds for the phone. Only status confirmed means the phone applied the block. It cannot verify installation. For any other status, tell the user it has not happened yet. Repeating a request is safe. For categories, domains, schedules or limits use set_screen_time.",
             input_schema(
                 json!({
                     "device":device_input(phones, "The phone's name."),
@@ -96,11 +100,11 @@ pub fn tools(phones: &[Phone]) -> Vec<Tool> {
         .with_annotations(hints("Unblock apps", false)),
         Tool::new(
             "get_action",
-            "Check whether the phone has done a block or unblock yet, or see which apps are blocked now. Answers at once.\n\nGive change_id to follow one change. Give device alone for what is blocked on that phone.",
+            "Check any Screen Time or Health change, or see which apps are blocked now. Answers at once.\n\nGive change_id to follow one change. Give device alone for what is blocked on that phone.",
             input_schema(
                 json!({
                     "device":device_input(phones, "The phone's name."),
-                    "change_id":{"type":"integer","description":"From block_apps or unblock_apps."}
+                    "change_id":{"type":"integer","description":"From any phone control or Health write."}
                 }),
                 &[],
             ),

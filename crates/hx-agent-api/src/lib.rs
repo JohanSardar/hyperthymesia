@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 use std::sync::Arc;
 pub mod actions;
 pub mod blocks;
+pub mod controls;
 mod reads;
 pub mod screen_time;
 
@@ -14,6 +15,7 @@ pub fn tools(phones: &[Phone]) -> Vec<Tool> {
     let mut tools = vec![screen_time::tool(phones)];
     let paired: Vec<_> = phones.iter().filter(|p| p.paired).cloned().collect();
     tools.extend(blocks::tools(&paired));
+    tools.extend(controls::tools(&paired));
     tools.extend(reads::tools());
     tools.extend(actions::tools());
     tools

@@ -20,6 +20,8 @@ hx records [--kind KIND] [--all]    Follow next_cursor with --cursor or --all
 hx record ID [--blob SHA256] [--all]
 hx block APP... [--device NAME] [--dry-run]
 hx unblock APP... | --all
+hx control [SETTINGS_JSON] [--schedule JSON] [--threshold JSON] | --remove ID | --clear
+hx write-health SAMPLE_JSON --request-id ID
 hx action [CHANGE_ID]
 hx actions [QUERY]                  List owner controls with parameter descriptions
 hx run NAME [--arguments JSON|-] [--device NAME] [--all]
