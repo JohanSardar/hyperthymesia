@@ -219,8 +219,8 @@ pub(crate) async fn describe_hour(
             .into_iter()
             .collect();
             names.extend(hour.names);
-            payload["app_names"] = json!(names);
-            payload["hour_start"] = json!(hour.start);
+            payload["app_names"] = serde_json::json!(names);
+            payload["hour_start"] = serde_json::json!(hour.start);
         }
     }
     Ok(payload)

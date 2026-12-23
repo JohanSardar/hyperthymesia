@@ -92,4 +92,4 @@ All public route registrations, including dashboard forms. See [API contracts](a
 | POST | `/v1/account/logout` | [account.rs:85](../../crates/hx-server/src/account.rs#L85) |
 | POST | `/mcp` | [agent.rs:43](../../crates/hx-server/src/agent.rs#L43) |
 | POST | `/v1/agent/connect` | [agent.rs:44](../../crates/hx-server/src/agent.rs#L44) |
-| POST | `/mcp` | [mcp.rs:1598](../../crates/hx-server/src/mcp.rs#L1598) |
+| POST | `/mcp` | [mcp.rs:2031](../../crates/hx-server/src/mcp.rs#L2031) |
