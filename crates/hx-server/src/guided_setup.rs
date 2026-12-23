@@ -689,13 +689,7 @@ async fn login_link(store: &Store) -> Result<String> {
             store.revoke_token(&token.id).await?;
         }
     }
-    let secret = store
-        .create_token(
-            DASHBOARD_TOKEN,
-            crate::desktop::OWNER_PREFIXES.map(String::from).to_vec(),
-            vec!["read_raw".into(), "read_l3".into()],
-        )
-        .await?;
+    let secret = store.create_owner_reader(DASHBOARD_TOKEN).await?;
     let mut raw = [0u8; 32];
     getrandom::fill(&mut raw).map_err(|e| anyhow::anyhow!("random: {e}"))?;
     let code = hex::encode(raw);

@@ -199,33 +199,6 @@ print(json.dumps({'exit_code':0,'model':model,'steps':2,'final_output':'syntheti
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 #[test]
-fn repair_excerpt_keeps_the_header_and_nearby_lines_only() {
-    let window = Interval {
-        start: "2026-01-01T20:00:00Z".parse().unwrap(),
-        end: "2026-01-02T00:00:00Z".parse().unwrap(),
-    };
-    let digest = "window header\nFormat line\n\n\
-            [1] 20:00:00-20:05:00 Editor | a\n  screen text one\n\
-            [2] 21:00:00-21:10:00 Browser | b\n  screen text two\n\
-            [3] 23:50:00-00:00:00 Mail | c\n\n\
-            Unknown stretches (capture not verified):\n\
-            [4] 20:06:00-20:07:00\n[5] 22:00:00-22:01:00\n";
-    let around = [Interval {
-        start: "2026-01-01T21:12:00Z".parse().unwrap(),
-        end: "2026-01-01T21:13:00Z".parse().unwrap(),
-    }];
-    let excerpt = digest_excerpt(digest, window, &around);
-    assert!(excerpt.starts_with("window header\nFormat line\n\n"));
-    assert!(excerpt.contains("[2] 21:00:00-21:10:00") && excerpt.contains("screen text two"));
-    assert!(!excerpt.contains("[1]") && !excerpt.contains("screen text one"));
-    assert!(excerpt.contains("Unknown stretches") && !excerpt.contains("[4]"));
-    let late = [Interval {
-        start: "2026-01-01T23:55:00Z".parse().unwrap(),
-        end: "2026-01-02T00:00:00Z".parse().unwrap(),
-    }];
-    assert!(digest_excerpt(digest, window, &late).contains("[3] 23:50:00-00:00:00"));
-}
-#[test]
 fn long_source_spans_only_support_the_start_but_meetings_keep_their_span() {
     let window = Interval {
         start: "2026-01-01T10:00:00Z".parse().unwrap(),

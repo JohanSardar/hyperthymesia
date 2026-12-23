@@ -36,9 +36,10 @@ impl Token {
     }
     pub fn allows(&self, connector: &str) -> bool {
         self.prefixes.iter().any(|prefix| {
-            connector.strip_prefix(prefix).is_some_and(|suffix| {
-                suffix.is_empty() || prefix.ends_with(':') || suffix.starts_with(':')
-            })
+            prefix.is_empty()
+                || connector.strip_prefix(prefix).is_some_and(|suffix| {
+                    suffix.is_empty() || prefix.ends_with(':') || suffix.starts_with(':')
+                })
         })
     }
 }
@@ -98,6 +99,26 @@ impl Store {
         if scopes.iter().any(|s| !SCOPES.contains(&s.as_str())) {
             bail!("unknown scope");
         }
+        self.insert_token(name, prefixes, scopes).await
+    }
+
+    /// An empty prefix matches every namespace, including retired connectors.
+    /// Only the owner's sign-in paths issue this reader, never device pairing.
+    pub async fn create_owner_reader(&self, name: &str) -> Result<String> {
+        self.insert_token(
+            name,
+            vec![String::new()],
+            vec!["read_raw".into(), "read_l3".into()],
+        )
+        .await
+    }
+
+    async fn insert_token(
+        &self,
+        name: &str,
+        prefixes: Vec<String>,
+        scopes: Vec<String>,
+    ) -> Result<String> {
         let secret = random_secret()?;
         sqlx::query("INSERT INTO device_tokens(hash,name,prefixes,scopes) VALUES($1,$2,$3,$4)")
             .bind(hash(secret.as_bytes()))

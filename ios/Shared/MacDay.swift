@@ -47,6 +47,13 @@ struct MacDay: Codable {
   let episodes: [Episode]
   let tasks: [Group]
   let lanes: [Lane]
+  struct Source: Codable { let kind, name: String }
+  let record_sources: [String: Source]?
+  struct Point: Codable {
+    let kind: String
+    let evidence: Int
+  }
+  let points: [Point]?
 
   func project() throws -> [(PhoneEntry, [Citation])] {
     func date(_ s: String) throws -> Date {
@@ -64,6 +71,7 @@ struct MacDay: Codable {
     let spans = try lanes.filter { ["focus", "browser"].contains($0.kind) }.flatMap(\.spans).map {
       (try date($0.start), try date($0.end), $0)
     }.sorted { $0.0 < $1.0 }
+    let phoneIDs = Set((points ?? []).filter { $0.kind == "phone.activity" }.map(\.evidence))
     var result = [(PhoneEntry, [Citation])]()
     for episode in episodes {
       let groups = tasks.filter { $0.episode_ids.contains(episode.id) }
@@ -93,7 +101,13 @@ struct MacDay: Codable {
               detail: [claim.basis, claim.outcome].joined(separator: " · "), start: nil, end: nil,
               apps: unique(apps)))
         }
-        for (from, to, span) in visible {
+        let sources: [Source] = refs.compactMap { ref in
+          record_sources?[String(ref.id)] ?? (phoneIDs.contains(ref.id) ? Source(kind: "phone", name: "iPhone") : nil)
+        }
+        let area = sources.isEmpty ? "Mac" : unique(sources.map(\.name)).joined(separator: " · ")
+        let phoneOnly = !sources.isEmpty && sources.allSatisfy { $0.kind == "phone" }
+        let context = phoneOnly ? [] : visible
+        for (from, to, span) in context {
           add(span.evidence)
           steps.append(
             .init(
@@ -104,9 +118,10 @@ struct MacDay: Codable {
         let entry = PhoneEntry(
           id: "mac.\(episode.id).\(interval.start)", title: episode.title,
           summary: episode.description,
-          start: start, end: end, apps: unique(visible.flatMap { $0.2.apps }), area: "Mac",
+          start: start, end: end, apps: unique(context.flatMap { $0.2.apps }), area: area,
           project: groups.map(\.title).joined(separator: " / "),
-          goal: unique(groups.compactMap(\.goal)).joined(separator: " / "), steps: steps)
+          goal: unique(groups.compactMap(\.goal)).joined(separator: " / "), steps: steps,
+          kind: phoneOnly ? "phone" : "mac")
         result.append((entry, refs))
       }
     }

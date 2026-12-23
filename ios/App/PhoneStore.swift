@@ -238,7 +238,9 @@ final class PhoneStore: ObservableObject {
   }
   func detail(for entry: PhoneEntry) async throws -> [String: String] {
     if demo { return ["Source": "Sample entry", "Context": entry.summary] }
-    if entry.kind == "mac" { return ["Source": "Mac · \(refs(for:entry).count) evidence records"] }
+    if let refs = citations[entry.id] {
+      return ["Source": "\(entry.area) · \(refs.count) evidence records"]
+    }
     guard let row = try journal?.record(entry.id) else {
       throw JournalError.invalid("Entry unavailable.")
     }
