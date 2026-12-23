@@ -54,7 +54,15 @@ with tempfile.TemporaryDirectory(dir=scratch) as temporary:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            for phase in ("start", "restart", "after-ack"):
+            crash = subprocess.run(
+                [binary, f"http://127.0.0.1:{server.server_port}", state, "crash-at-disconnect"],
+                timeout=20,
+            )
+            assert crash.returncode == 86, f"Expected interruption during disconnect, got {crash.returncode}"
+            assert not (state / "paired-mac").exists(), "The active login was still present"
+            assert not receipts, "The interruption happened after sending the receipt"
+            print("Process interrupted after deleting the active login and before sending the receipt", flush=True)
+            for phase in ("restart", "restart-after-503", "after-ack"):
                 subprocess.run([binary, f"http://127.0.0.1:{server.server_port}", state, phase],
                                check=True, timeout=20)
         finally:

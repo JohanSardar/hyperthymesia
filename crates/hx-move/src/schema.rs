@@ -66,7 +66,7 @@ pub fn tables() -> Vec<Table> {
         Table::new("agent_links", "hash:s name:s", "hash", false),
         Table::new(
             "phone_operations",
-            "id:s device:s action:s arguments:j asked_by:s requested_at:t result:j",
+            "id:s device:s action:s arguments:j asked_by:s requested_at:t result:j signout_token_hash:s",
             "id",
             false,
         ),

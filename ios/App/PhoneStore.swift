@@ -28,6 +28,7 @@ final class PhoneStore: ObservableObject {
     do {
       journal = try Journal(url: SensorCheckpoint.path("Journal.sqlite"))
       connection = try KeychainItem.connection.read()
+      try finishDisconnect(Self.pending.read() ?? [:])
       if let connection {
         sources = Set(
           UserDefaults.standard.stringArray(forKey: connection.device + ".sources") ?? [])
@@ -72,8 +73,9 @@ final class PhoneStore: ObservableObject {
     }
   }
   func disconnect() throws {
-    try KeychainItem.connection.save(nil)
+    // Removing the login is the last durable step of local disconnect.
     try PhoneControl.forget()
+    try KeychainItem.connection.save(nil)
     sources = []
     allowsDetails = false
     connection = nil
@@ -180,11 +182,14 @@ final class PhoneStore: ObservableObject {
       syncing = false
       reload()
     }
-    await retryDisconnects()
+    do { try await retryDisconnects(Self.pending.read() ?? [:]) } catch {
+      status = error.localizedDescription
+      return
+    }
     guard let journal, let connection else { return }
     async let control: Void = AppBlock.shared.checkIn(connection)
     do {
-      await handleOperations(connection)
+      try await handleOperations(connection)
       guard self.connection == connection else { return }
       repeat {
         more = false
@@ -232,26 +237,34 @@ final class PhoneStore: ObservableObject {
 }
 
 extension PhoneStore {
-  // A successful disconnect removes the active login before its receipt is sent.
-  // Keep only the transport fields for unfinished receipts in the device keychain.
+  // Record intent before removing the login. A restart can then finish the
+  // matching disconnect without disturbing a new pairing.
   private static let pending = KeychainItem<[String: Connection]>(account: "disconnect-receipts")
 
-  private func retryDisconnects() async {
-    do {
-      var pending = try Self.pending.read() ?? [:]
-      for (id, link) in pending {
-        let path = "v1/phone/\(link.device)/operations"
-        do {
-          _ = try await link.request(path, body: ["id": id, "status": "applied"])
-          pending.removeValue(forKey: id)
-          try Self.pending.save(pending.isEmpty ? nil : pending)
-        } catch { status = "Disconnected. Receipt pending. " + error.localizedDescription }
-      }
-    } catch { status = error.localizedDescription }
+  private func finishDisconnect(_ pending: [String: Connection]) throws {
+    guard !pending.isEmpty, let active = try connection ?? KeychainItem.connection.read(),
+      pending.values.contains(where: {
+        $0.server == active.server && $0.device == active.device && $0.token == active.token
+      })
+    else { return }
+    try disconnect()
+  }
+
+  private func retryDisconnects(_ receipts: [String: Connection]) async throws {
+    try finishDisconnect(receipts)
+    var pending = receipts
+    for (id, link) in receipts {
+      let path = "v1/phone/\(link.device)/operations"
+      do {
+        _ = try await link.request(path, body: ["id": id, "status": "applied"])
+        pending.removeValue(forKey: id)
+        try Self.pending.save(pending.isEmpty ? nil : pending)
+      } catch { status = "Disconnected. Receipt pending. " + error.localizedDescription }
+    }
   }
 
   // Leave the upload path usable with servers that predate remote operations.
-  private func handleOperations(_ link: Connection) async {
+  private func handleOperations(_ link: Connection) async throws {
     let path = "v1/phone/\(link.device)/operations"
     guard let data = try? await link.request(path),
       let batch = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
@@ -260,26 +273,20 @@ extension PhoneStore {
       guard connection == link, let id = operation["id"] as? String,
         let name = operation["action"] as? String, let fields = operation["arguments"] as? [String: Any]
       else { return }
+      if name == "phone_disconnect" || name == "phone_signout" {
+        var pending = try Self.pending.read() ?? [:]
+        pending[id] = Connection(server: link.server, device: link.device, token: link.token)
+        try Self.pending.save(pending)
+        try await retryDisconnects(pending)
+        return
+      }
       var report: [String: Any]
       do {
         report = try await applyOperation(name, id: id, fields: fields)
         if report["status"] == nil { report["status"] = "applied" }
       } catch { report = ["status": "failed", "message": error.localizedDescription] }
-      if (name == "phone_disconnect" || name == "phone_signout"), report["status"] as? String == "applied" {
-        do {
-          var pending = try Self.pending.read() ?? [:]
-          pending[id] = Connection(server: link.server, device: link.device, token: link.token)
-          try Self.pending.save(pending)
-          await retryDisconnects()
-          return
-        } catch {
-          // Still try to deliver immediately if local persistence is unavailable.
-          status = error.localizedDescription
-        }
-      }
       report["id"] = id
       guard (try? await link.request(path, body: report)) != nil else { return }
-      if name == "phone_signout" { return }
     }
   }
 
@@ -371,11 +378,6 @@ extension PhoneStore {
       hub.removePlace(place)
       if let message = hub.placeNotice { throw JournalError.invalid(message) }
     case "phone_reader": try reader(string("token"))
-    case "phone_disconnect": try disconnect()
-    case "phone_signout":
-      // Report only once local credentials are gone. The server revokes the
-      // account session in the same transaction as the successful receipt.
-      try disconnect()
     default: throw JournalError.invalid("Update the phone app to run \(name).")
     }
     return [:]
