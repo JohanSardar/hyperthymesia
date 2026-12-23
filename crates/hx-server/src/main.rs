@@ -167,8 +167,10 @@ enum TokenCommand {
     Create {
         #[arg(long)]
         name: String,
-        #[arg(long, required = true)]
+        /// Which sources the login covers. Not needed for --scopes agent.
+        #[arg(long)]
         prefix: Vec<String>,
+        /// ingest, read_l3, read_raw, or agent for an AI agent that connects to /mcp.
         #[arg(long, value_delimiter = ',', required = true)]
         scopes: Vec<String>,
     },
