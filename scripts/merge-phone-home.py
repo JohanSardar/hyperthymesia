@@ -138,7 +138,7 @@ def transfer(db):
         published = window.pop("canonical_revision") is not None
         start = window["start_at"]
         prior = db.execute(
-            "SELECT end_at,canonical_revision,generation,input_changed_at,revision24_finished FROM windows WHERE start_at=?",
+            "SELECT end_at,canonical_revision,generation,input_changed_at,NOT dirty,revision24_finished FROM windows WHERE start_at=?",
             (start,),
         ).fetchone()
         if not prior:
@@ -148,9 +148,10 @@ def transfer(db):
             and (
                 window["generation"],
                 window["input_changed_at"],
+                not window["dirty"],
                 window["revision24_finished"],
             )
-            >= prior[2:]
+            > prior[2:]
         ):
             refresh("windows", window, "start_at", start)
             # The generation trigger records local ingestion time. Restore the
@@ -211,7 +212,7 @@ def transfer(db):
         # A historical four-hour job can have the same key but a different
         # interval. Its phone counterpart gets a stable, separate key.
         prior = db.execute(
-            "SELECT id,payload,state,request_version,attempts FROM jobs WHERE output_key=?",
+            "SELECT id,payload,state,request_version FROM jobs WHERE output_key=?",
             (key,),
         ).fetchone()
         if prior and json.loads(prior[1]).get("window") != json.loads(
@@ -219,17 +220,17 @@ def transfer(db):
         ).get("window"):
             job["output_key"] = "phone-import:" + key
             prior = db.execute(
-                "SELECT id,payload,state,request_version,attempts FROM jobs WHERE output_key=?",
+                "SELECT id,payload,state,request_version FROM jobs WHERE output_key=?",
                 (job["output_key"],),
             ).fetchone()
         if not prior:
             job_ids[old] = insert("jobs", job)
         else:
             job_ids[old] = prior[0]
-            if (job["request_version"], job["attempts"], job["state"] == "done") >= (
-                prior[3],
-                prior[4],
-                prior[2] == "done",
+            # A deferral can refund the attempt. Request versions increase,
+            # attempts do not. Keep completed work from this same request.
+            if job["request_version"] > prior[3] or (
+                job["request_version"] == prior[3] and prior[2] != "done"
             ):
                 refresh("jobs", job, "id", prior[0])
     for run in rows("agent_runs"):
@@ -255,8 +256,8 @@ def transfer(db):
         )
     db.execute("""UPDATE device_tokens SET revoked=1
                   WHERE hash IN (SELECT hash FROM phone.device_tokens WHERE revoked=1)""")
-    db.execute("""UPDATE daily_sweeps AS m SET started=p.started FROM phone.daily_sweeps p
-                  WHERE m.day=p.day AND m.start_at=p.start_at AND m.generation=p.generation""")
+    db.execute("""UPDATE daily_sweeps AS m SET (start_at,generation,started)=
+                  (p.start_at,p.generation,p.started) FROM phone.daily_sweeps p WHERE m.day=p.day""")
     db.execute("""UPDATE pair_codes AS m SET used_at=p.used_at,token_hash=p.token_hash,revoked=max(p.revoked,m.revoked)
                   FROM phone.pair_codes p WHERE p.hash=m.hash AND m.used_at IS NULL""")
     db.execute("""UPDATE app_names AS m SET name=p.name FROM phone.app_names p
