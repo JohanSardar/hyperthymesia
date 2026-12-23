@@ -212,14 +212,7 @@ async fn exchange(
         }
         Json(json!({"token":token,"reader":reader,"owner":subject})).into_response()
     } else {
-        issue(
-            &mut tx,
-            &token,
-            "Account browser",
-            json!(crate::desktop::OWNER_PREFIXES),
-            "read_raw",
-        )
-        .await?;
+        issue(&mut tx, &token, "Account browser", json!([""]), "read_raw").await?;
         expiry = Some(Ts::from(Utc::now() + Duration::hours(12)));
         let secure = if cfg.origin.starts_with("https:") {
             "; Secure"

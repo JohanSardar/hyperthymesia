@@ -217,10 +217,9 @@ async fn broker_slow_tool_releases_lock_and_cancel_keeps_reservation() {
 }
 
 #[tokio::test]
-async fn broker_lookup_and_live_budgets_are_separate() {
+async fn stored_lookups_are_not_capped_and_do_not_spend_the_live_budget() {
     let (_dir, mut broker, source) = fixture().await;
     broker.live_limit = 20;
-    broker.lookup_limit = 1;
     let executions = Arc::new(AtomicUsize::new(0));
     broker.test_execute = Some(Arc::new({
         let executions = executions.clone();
@@ -246,12 +245,17 @@ async fn broker_lookup_and_live_budgets_are_separate() {
             .is_none(),
         "live calls spent stored lookup budget"
     );
-    assert!(
-        broker.call("list_sources", json!({})).await.unwrap()["error"]
-            .as_str()
-            .unwrap()
-            .contains("lookup budget")
-    );
+    for _ in 0..8 {
+        assert!(
+            broker
+                .call("list_sources", json!({}))
+                .await
+                .unwrap()
+                .get("error")
+                .is_none(),
+            "a stored lookup was refused"
+        );
+    }
     for _ in 1..20 {
         assert!(
             broker
@@ -272,8 +276,8 @@ async fn broker_lookup_and_live_budgets_are_separate() {
             .unwrap()
             .contains("live call budget")
     );
-    assert_eq!(executions.load(Ordering::SeqCst), 21);
-    for _ in 23..MAX_CALLS {
+    assert_eq!(executions.load(Ordering::SeqCst), 29);
+    for _ in 30..MAX_CALLS {
         broker.call("list_sources", json!({})).await.unwrap();
     }
     assert!(broker.call("list_sources", json!({})).await.is_err());
