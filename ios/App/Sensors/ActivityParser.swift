@@ -105,7 +105,11 @@ struct SleepSlice: Codable {
             let summary = phases.sorted().joined(separator: " · ")
             let label = Duration.seconds(duration).formatted(.units(allowed: [.hours, .minutes, .seconds]))
             var details = ["Asleep (s)": String(duration), "Source": "Apple Health", "Stages": stages.joined(separator: "; ")]
-            for (phase, seconds) in totals { details["\(phase) (s)"] = String(seconds) }
+            for (phase, seconds) in totals {
+                // Sleep without a stage is only part of the night's total above.
+                let name = phase == Phase.asleep.rawValue ? "Asleep unspecified" : phase
+                details["\(name) (s)"] = String(seconds)
+            }
             results[id] = PhoneEvent(
                 id: id, kind: "health.sleep", start: start, end: end,
                 title: duration > 0 ? "\(label) asleep" : "Sleep observation",

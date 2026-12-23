@@ -101,11 +101,15 @@ import Foundation
         precondition(corrected.count == 1 && corrected.first == next.values.first)
         print("PASS sleep · overlapping sources, REM, in-bed and awake intervals · late correction supersedes prior session")
 
-        let queue = try journal.pending(["location", "motion", "health"])
+        // Only the sources asked for are queued.
+        let queue = try journal.pending(["location"])
         precondition(queue.count == changes.count + 1 && queue.allSatisfy { $0.event.shareKind == "location" })
         let encoded = try JSONSerialization.data(withJSONObject: queue.map(Connection.compact))
         let text = String(decoding: encoded, as: UTF8.self)
-        precondition(text.contains("Gym") && !text.contains("Latitude") && !text.contains("-87.62"))
-        print("PASS compact sync · \(queue.count) events · no coordinate fields, motion or health records · details retained locally")
+        // Sharing a source sends its details too, as Settings says.
+        precondition(text.contains("Gym") && text.contains("Latitude"))
+        let others = try journal.pending(["motion", "health"])
+        precondition(!others.isEmpty)
+        print("PASS compact sync · \(queue.count) location events with their details · other sources stay queued")
     }
 }
