@@ -260,6 +260,7 @@ pub fn tables() -> Vec<Table> {
             "token_hash",
             false,
         ),
+        Table::new("app_names", "id:s name:s", "id", false),
     ]
 }
 pub fn target_table(table: &Table) -> Table {
