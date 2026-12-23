@@ -12,17 +12,25 @@ final class PushRegistration: NSObject, UIApplicationDelegate, @preconcurrency U
     return true
   }
 
+  private static var refreshing = false
+
   /// iOS runs the extension only for notifications it may show, so without that
   /// permission there is no address to give.
   static func refresh() async {
-    guard PhoneStore.shared.connection != nil, await PhoneControl.screenTimeAccess() else { return }
+    guard !refreshing, PhoneStore.shared.connection != nil else { return }
+    refreshing = true
+    defer { refreshing = false }
+    guard await PhoneControl.screenTimeAccess() else { return }
     let center = UNUserNotificationCenter.current()
     if await center.notificationSettings().authorizationStatus == .notDetermined {
+      print("Hyperthymesia push: waiting for the iOS notification permission prompt.")
       _ = try? await center.requestAuthorization(options: [.alert])
     }
     if await center.notificationSettings().authorizationStatus == .authorized {
+      print("Hyperthymesia push: notifications authorized, registering with Apple.")
       UIApplication.shared.registerForRemoteNotifications()
     } else {
+      print("Hyperthymesia push: notification alerts not authorized.")
       await save(nil)
     }
   }
@@ -30,10 +38,17 @@ final class PushRegistration: NSObject, UIApplicationDelegate, @preconcurrency U
   func application(
     _ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken token: Data
   ) {
+    print("Hyperthymesia push: received an APNs address.")
     let address = PhoneControl.PushAddress(
       token: token.map { String(format: "%02x", $0) }.joined(),
       topic: Bundle.main.bundleIdentifier ?? "", sandbox: Self.sandbox)
     Task { await Self.save(address) }
+  }
+
+  func application(
+    _ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error
+  ) {
+    print("Hyperthymesia push: registration failed (\((error as NSError).code)).")
   }
 
   private static func save(_ address: PhoneControl.PushAddress?) async {
