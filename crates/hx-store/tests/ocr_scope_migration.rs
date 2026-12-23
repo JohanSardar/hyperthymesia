@@ -112,6 +112,8 @@ async fn scope_migration_keeps_rows_and_every_dependent_guard() -> Result<()> {
     ] {
         assert!(after.remove(name).is_some(), "missing {name}");
     }
+    // Migration 0014 indexes each phone’s changes in the order requested.
+    assert!(after.remove("control_log_device").is_some());
     assert_eq!(after, expected);
 
     let foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
