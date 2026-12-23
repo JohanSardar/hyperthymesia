@@ -29,6 +29,10 @@ pub fn router() -> Router<Store> {
         .route("/v1/phone/{device}/events", post(events))
         .route("/v1/phone/{device}/pending", get(pending))
         .route("/v1/phone/{device}/answer", post(answer))
+        .route(
+            "/v1/phone/{device}/operations",
+            get(operations).post(report_operation),
+        )
         .route("/v1/phone/{device}/control", post(control))
         .layer(axum::middleware::map_response(
             |mut r: Response| async move {
@@ -298,4 +302,47 @@ async fn answer(
     }
     tx.commit().await?;
     Ok(Json(json!({"status":"ready"})))
+}
+
+async fn operations(
+    State(store): State<Store>,
+    Path(device): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    authorize(&store, &headers, &device).await?;
+    let rows:Vec<Value>=sqlx::query_scalar("SELECT json_object('id',id,'action',action,'arguments',json(arguments)) FROM phone_operations WHERE device=$1 AND result IS NULL ORDER BY requested_at,id").bind(device).fetch_all(&store.pool).await?;
+    Ok(Json(json!(rows)))
+}
+async fn report_operation(
+    State(store): State<Store>,
+    Path(device): Path<String>,
+    headers: HeaderMap,
+    Json(v): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    authorize(&store, &headers, &device).await?;
+    let id = v["id"]
+        .as_str()
+        .ok_or_else(|| bad("Missing operation id"))?;
+    let mut tx = store.begin_write().await?;
+    let action: Option<String> = sqlx::query_scalar(
+        "UPDATE phone_operations SET result=CASE WHEN result->>'status'='signing_out' THEN $3 ELSE coalesce(result,$3) END,
+         arguments=CASE WHEN action='phone_reader' THEN '{}' ELSE arguments END
+         WHERE device=$1 AND id=$2 RETURNING action",
+    )
+    .bind(device)
+    .bind(id)
+    .bind(sqlx::types::Json(&v))
+    .fetch_optional(&mut *tx)
+    .await?;
+    let action = action.ok_or_else(|| bad("Unknown phone operation"))?;
+    if action == "phone_signout" && v["status"] == "applied" {
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .ok_or_else(|| bad("Use the phone login."))?;
+        crate::account::revoke_session(&mut tx, token).await?;
+    }
+    tx.commit().await?;
+    Ok(Json(json!({"received":id})))
 }

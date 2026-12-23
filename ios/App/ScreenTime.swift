@@ -3,7 +3,7 @@ import FamilyControls
 import Ghoul
 import SwiftUI
 
-private extension AuthorizationStatus {
+extension AuthorizationStatus {
     var permitsReports: Bool {
         if #available(iOS 26.4, *), self == .approvedWithDataAccess { return true }
         return self == .approved

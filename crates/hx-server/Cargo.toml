@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+tower = { version = "0.5", features = ["util"] }
 hx-agent-api = { path = "../hx-agent-api" }
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 hx-schema.workspace = true
@@ -51,5 +52,4 @@ iana-time-zone = "0.1"
 [dev-dependencies]
 hx-jobs = { workspace = true, features = ["test-support"] }
 hx-store = { workspace = true, features = ["test-support"] }
-tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

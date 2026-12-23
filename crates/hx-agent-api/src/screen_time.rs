@@ -167,10 +167,16 @@ pub struct Output {
     pub next_cursor: Option<String>,
 }
 
-/// The phone meant when none is named: the only one that has sent Screen Time.
+/// Preserve the paired-phone default when historical devices are also listed.
 pub fn only_phone(phones: &[Phone]) -> Option<&Phone> {
-    let mut with = phones.iter().filter(|p| p.sends_screen_time);
-    with.next().filter(|_| with.next().is_none())
+    let paired = phones.iter().any(|p| p.paired);
+    let current = phones.iter().filter(|p| p.paired == paired);
+    let mut with = current.clone().filter(|p| p.sends_screen_time);
+    if let Some(first) = with.next() {
+        return with.next().is_none().then_some(first);
+    }
+    let mut all = current;
+    all.next().filter(|_| all.next().is_none())
 }
 
 pub fn tool(phones: &[Phone]) -> Tool {

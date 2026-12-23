@@ -94,6 +94,23 @@ pub async fn auth(store: &Store, headers: &HeaderMap, scope: &str) -> ApiResult<
         .authenticate(secret)
         .await?
         .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid token".into()))?;
+    // Agent bearers have the same owner capabilities in the app handlers
+    // reached from run_action. Never expand a browser session or device login.
+    if token.has("agent") && headers.contains_key("authorization") && scope == "read_raw" {
+        return Ok(Token {
+            scopes: vec!["read_raw".into(), "read_l3".into()],
+            prefixes: [
+                "source:",
+                "macos-agent:",
+                "macos-media:",
+                "companion:",
+                "ios:",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        });
+    }
     if !token.has(scope) && !(scope == "read_l3" && token.has("read_raw")) {
         return Err(ApiError(StatusCode::FORBIDDEN, "scope required".into()));
     }
