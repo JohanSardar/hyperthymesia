@@ -250,7 +250,9 @@ function RunDetail({ id, onChanged, onOpen }: { id: number; onChanged: () => voi
 
   const words = stateWords[run.state]
   const problem = describeProblem(run.problem, run.provider, run.kind)
-  const took = seconds(run.started_at, run.finished_at ?? Date.now() * 1000)
+  const abandoned = run.state === "stopped" && run.finished_at === null
+  const statusLabel = abandoned ? "Stopped" : words.label
+  const took = abandoned ? "—" : duration(seconds(run.started_at, run.finished_at ?? Date.now() * 1000))
   const canRerun = (run.kind === "pass" && run.window_start !== null) || (run.kind === "setup" && Boolean(run.job?.source_id))
   const day = run.window_start ? dayKey(run.window_start) : null
   const wrote = run.kind === "pass" && run.state === "done" && day
@@ -264,7 +266,7 @@ function RunDetail({ id, onChanged, onOpen }: { id: number; onChanged: () => voi
           <h2 className="h1">{runTitle(run)}</h2>
           <Badge tone={words.tone}>
             {run.state === "running" && <StatusDot tone="live" />}
-            {words.label}
+            {statusLabel}
           </Badge>
           <span className="run-actions">
             {wrote && (
@@ -311,8 +313,8 @@ function RunDetail({ id, onChanged, onOpen }: { id: number; onChanged: () => voi
       )}
 
       <div className="run-stats">
-        <Stat label="Status" value={words.label} hint={run.state === "running" ? `${run.steps} steps so far` : run.finished_at ? `Finished at ${clock(at(run.finished_at))}` : undefined} />
-        <Stat label="Duration" value={duration(took)} hint={run.state === "running" ? "Still going" : undefined} />
+        <Stat label="Status" value={statusLabel} hint={run.state === "running" ? `${run.steps} steps so far` : run.finished_at ? `Finished at ${clock(at(run.finished_at))}` : undefined} />
+        <Stat label="Duration" value={took} hint={run.state === "running" ? "Still going" : undefined} />
         <Stat
           label="Cost"
           value={costLabel(run)}

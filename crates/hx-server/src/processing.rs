@@ -610,7 +610,17 @@ impl<P: Provider> Handler for Runner<P> {
                     .await?;
                     return Ok(());
                 }
+                let sweep_day = job
+                    .payload
+                    .get("sweep_day")
+                    .cloned()
+                    .map(serde_json::from_value::<chrono::NaiveDate>)
+                    .transpose()?;
                 if hx_store::manual_windows()?.contains(&w.start.timestamp_micros()) {
+                    if let Some(day) = sweep_day {
+                        self.store.cancel_unstarted_daily_sweep(w, day).await?;
+                        self.store.schedule_daily_sweep(Utc::now()).await?;
+                    }
                     return Ok(());
                 }
                 let ready_at: chrono::DateTime<Utc> = self
@@ -620,15 +630,9 @@ impl<P: Provider> Handler for Runner<P> {
                 if ready_at > Utc::now() {
                     return Err(Deferred::Until(ready_at).into());
                 }
-                let sweep_day = job
-                    .payload
-                    .get("sweep_day")
-                    .cloned()
-                    .map(serde_json::from_value::<chrono::NaiveDate>)
-                    .transpose()?;
                 if !admit_visible_window(&self.store, w).await? {
                     if let Some(day) = sweep_day {
-                        self.store.skip_empty_daily_sweep(w, day).await?;
+                        self.store.cancel_unstarted_daily_sweep(w, day).await?;
                         self.store.schedule_daily_sweep(Utc::now()).await?;
                     }
                     return Ok(());
