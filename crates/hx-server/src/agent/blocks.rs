@@ -131,20 +131,42 @@ pub fn tools(phones: &[Phone]) -> Vec<Tool> {
 }
 
 /// Where one change stands, going by what the phone reported rather than what was sent.
-fn judge(c: &Control, kind: Kind, apps: &[App], id: i64) -> Status {
-    let on = kind == Kind::Block;
-    if apps
-        .iter()
-        .any(|a| c.wanted.iter().any(|w| w.id == a.id) != on)
+async fn judge(
+    door: &Door,
+    phone: &Phone,
+    c: &Control,
+    kind: Kind,
+    apps: &[App],
+    id: i64,
+) -> Result<Status, Fail> {
+    // Once a contrary request replaces this one, a subsequent change back
+    // cannot retroactively confirm it.
+    if id > 0
+        && c.version > id
+        && control::changes_after(&door.store, &phone.device, id)
+            .await?
+            .iter()
+            .any(|later| {
+                later.kind != kind && later.apps.iter().any(|a| apps.iter().any(|b| a.id == b.id))
+            })
     {
-        Status::Replaced
-    } else if c.applied_version < id {
-        Status::WaitingForPhone
-    } else if c.problem.is_none() && apps.iter().all(|a| c.reported.contains(&a.id) == on) {
-        Status::Confirmed
-    } else {
-        Status::Failed
+        return Ok(Status::Replaced);
     }
+    let on = kind == Kind::Block;
+    Ok(
+        if apps
+            .iter()
+            .any(|a| c.wanted.iter().any(|w| w.id == a.id) != on)
+        {
+            Status::Replaced
+        } else if c.applied_version < id {
+            Status::WaitingForPhone
+        } else if c.problem.is_none() && apps.iter().all(|a| c.reported.contains(&a.id) == on) {
+            Status::Confirmed
+        } else {
+            Status::Failed
+        },
+    )
 }
 
 fn names(apps: &[App]) -> String {
@@ -264,7 +286,7 @@ async fn change(door: &Door, phone: &Phone, kind: Kind, apps: Vec<App>) -> Resul
         }
     }
     let c = load().await?;
-    let status = judge(&c, kind, &apps, id);
+    let status = judge(door, phone, &c, kind, &apps, id).await?;
     let message = if unheard && status == Status::WaitingForPhone {
         format!(
             "Not done yet: Hyperthymesia could not notify {0}. The change is saved and happens when Hyperthymesia next runs on {0}. Tell the user that opening it there does it at once.",
@@ -283,12 +305,13 @@ async fn find(
     also: &[App],
     asked: &[String],
 ) -> Result<(Vec<App>, BTreeSet<String>), Fail> {
-    let used = screen_time::known_apps(&door.store, &phone.device).await?;
+    let (used, mut phone_names) = screen_time::known_apps(&door.store, &phone.device).await?;
     // A name works on a phone that has not used the app, once any phone has.
     let mut seen = apps::named(&door.store).await?;
     seen.extend(used.iter().cloned());
     seen.extend(also.iter().map(|a| a.id.clone()));
-    let (ids, names) = apps::resolve(&door.store, &seen, asked).await?;
+    phone_names.extend(also.iter().map(|a| (a.id.clone(), a.name.clone())));
+    let (ids, names) = apps::resolve(&door.store, &seen, &phone_names, asked).await?;
     let apps = ids
         .into_iter()
         .map(|id| App {
@@ -305,19 +328,16 @@ pub async fn block(door: &Door, input: Block) -> Result<Output, Fail> {
     if apps.is_empty() {
         return Err(Fail::new("no_apps", "Name at least one app to block."));
     }
-    // Apple lists no such app and the phone never used it, so the ID may be wrong. The
-    // phone cannot tell: it confirms any ID.
-    let doubtful: Vec<&str> = apps
+    // Managed Settings accepts a bundle ID even if the app is absent.
+    let unseen: Vec<&str> = apps
         .iter()
-        .filter(|a| a.name == a.id && !used.contains(&a.id))
+        .filter(|a| !used.contains(&a.id))
         .map(|a| a.id.as_str())
         .collect();
-    let note = (!doubtful.is_empty()).then(|| {
-        format!(
-            "Apple lists no app with the ID {}, and this phone has never reported it. If the ID is wrong, nothing disappears even though the phone confirms.",
-            doubtful.join(", ")
-        )
-    });
+    let note = (!unseen.is_empty()).then(|| format!(
+        "This phone has never reported {}. Confirmation verifies the block setting only. Installation is unknown.",
+        unseen.join(", ")
+    ));
     let mut out = change(door, phone, Kind::Block, apps).await?;
     out.note = note;
     Ok(out)
@@ -414,10 +434,17 @@ pub async fn status(door: &Door, input: Ask) -> Result<Output, Fail> {
         .iter()
         .find(|p| p.device == device)
         .ok_or_else(unknown)?;
+    if let Some(name) = input.device
+        && name != phone.name
+    {
+        return Err(Fail::new("change_device_mismatch", format!(
+            "Change {id} belongs to {}, not {name}. Use that device or omit device to follow this change.", phone.name
+        )).with("device", &phone.name));
+    }
     let c = control::load(&door.store, &device)
         .await?
         .ok_or_else(unknown)?;
-    let status = judge(&c, kind, &apps, id);
+    let status = judge(door, phone, &c, kind, &apps, id).await?;
     let message = say(phone, &c, status, kind, &apps);
     Ok(output(phone, &c, status, message, id, apps))
 }

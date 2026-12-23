@@ -31,8 +31,9 @@ struct Hyperthymesia: App {
         }
         .onChange(of: phase, initial: true) { _, phase in
           if phase == .active {
+            // An unanswered notification prompt must not hold up uploads.
+            Task { await PushRegistration.refresh() }
             Task {
-              await PushRegistration.refresh()
               await store.hub.refresh()
               await store.sync()
             }

@@ -136,8 +136,11 @@ enum PhoneControl {
           "v1/phone/\(connection.device)/control", body: body as? [String: Any], timeout: 8))
 
       var saved = try item.read() ?? Saved()
-      // The owner changed something while the request was out. Report that first.
-      guard saved.byHand == sent.byHand else { continue }
+      // The app and extension can be in flight together. Discard an obsolete
+      // reply before it can undo a newer checkpoint or a local edit.
+      guard try KeychainItem.connection.read()?.device == connection.device else { return nil }
+      guard saved.applied == sent.applied, wanted.version >= saved.applied,
+        saved.byHand == sent.byHand, saved.push == sent.push else { continue }
       saved.byHand = nil
       saved.access = access
       let ids = Set(wanted.blocked.map(\.id))
@@ -148,12 +151,12 @@ enum PhoneControl {
         wanted.blocked.map { ($0.id, $0.name) }, uniquingKeysWith: { $1 })
       if settled { saved.notified = max(saved.notified, wanted.version) }
       try item.save(saved)
-      if settled { return notice(wanted.changes, access: access) }
+      if settled { return notice(wanted.changes, blocked: ids, access: access) }
     }
     throw JournalError.invalid("The blocked apps keep changing.")
   }
 
-  private static func notice(_ changes: [Change], access: Bool) -> Notice? {
+  private static func notice(_ changes: [Change], blocked: Set<String>, access: Bool) -> Notice? {
     guard let last = changes.last else { return nil }
     let did = { (change: Change, what: String) in
       access
@@ -163,9 +166,24 @@ enum PhoneControl {
     let list = { (apps: [App]) in apps.map(\.name).formatted(.list(type: .and)) }
     let title: String
     var body: [String]
-    if changes.count > 1 {
-      title = "Agents changed your blocked apps"
-      body = changes.map { did($0, list($0.apps)) }
+    // A single wake can carry several requests. Only the final setting
+    // for each app was applied. Keep the earlier requests attributed too.
+    var later = Set<String>()
+    var lines = [String]()
+    for change in changes.reversed() {
+      let current = change.apps.filter {
+        !later.contains($0.id) && blocked.contains($0.id) == (change.kind == "block")
+      }
+      let replaced = change.apps.filter { app in !current.contains { $0.id == app.id } }
+      if !current.isEmpty { lines.append(did(change, list(current))) }
+      if !replaced.isEmpty {
+        lines.append("\(change.asked_by)’s request to \(change.kind) \(list(replaced)) was superseded.")
+      }
+      later.formUnion(change.apps.map(\.id))
+    }
+    if changes.count > 1 || last.apps.contains(where: { blocked.contains($0.id) != (last.kind == "block") }) {
+      title = lines.first ?? "Blocked apps"
+      body = Array(lines.dropFirst())
     } else if last.apps.count > 1 {
       // A title has room for one name. The rest go below it.
       title = did(last, "\(last.apps.count) apps")
@@ -176,7 +194,7 @@ enum PhoneControl {
     }
     if !access {
       body.append("Turn on Screen Time access in Hyperthymesia.")
-    } else if last.kind == "block" {
+    } else if last.kind == "block" && last.apps.contains(where: { blocked.contains($0.id) }) {
       body.append("Unblock in Hyperthymesia settings.")
     }
     return Notice(id: "control-\(last.id)", title: title, body: body.joined(separator: "\n"))

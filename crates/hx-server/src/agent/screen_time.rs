@@ -338,15 +338,6 @@ async fn hours(store: &Store, device: &str, before: i64) -> Result<Vec<Hour>> {
         .collect()
 }
 
-/// Every app ID this phone has ever reported.
-pub async fn known_apps(store: &Store, device: &str) -> Result<BTreeSet<String>> {
-    Ok(hours(store, device, i64::MAX)
-        .await?
-        .into_iter()
-        .flat_map(|h| h.apps.into_iter().map(|(id, ..)| id))
-        .collect())
-}
-
 fn catalog(hours: &[Hour]) -> (BTreeSet<String>, BTreeMap<String, String>) {
     let ids = hours
         .iter()
@@ -354,6 +345,13 @@ fn catalog(hours: &[Hour]) -> (BTreeSet<String>, BTreeMap<String, String>) {
         .collect();
     let names = hours.iter().flat_map(|h| h.names.clone()).collect();
     (ids, names)
+}
+
+pub async fn known_apps(
+    store: &Store,
+    device: &str,
+) -> Result<(BTreeSet<String>, BTreeMap<String, String>)> {
+    Ok(catalog(&hours(store, device, i64::MAX).await?))
 }
 
 /// Each entry is an actual reported clock hour. Keep the instant as the key:
