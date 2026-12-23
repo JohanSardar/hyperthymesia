@@ -104,7 +104,7 @@ struct Missing {
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 struct PartDay {
     date: NaiveDate,
-    /// Local clock times between which there is data.
+    /// Local times. Repeated clock hours carry the date and UTC offset.
     recorded_from: String,
     recorded_to: String,
 }
@@ -211,7 +211,7 @@ pub struct Output {
     rows: Vec<Row>,
     /// How many rows there are in all.
     row_count: usize,
-    /// Pass as cursor for the next rows. Absent on the last page.
+    /// Pass as cursor for remaining rows or coverage intervals. Absent on the last page.
     #[serde(skip_serializing_if = "Option::is_none")]
     next_cursor: Option<String>,
 }
@@ -444,18 +444,15 @@ pub async fn run(store: &Store, phone: &Phone, input: Input) -> Result<Output, F
     let days_asked = (end - start).num_days() as usize + 1;
     let mut next_day = Some(start);
     for (&day, reports) in spans.range(start..=end) {
-        let mut ranges: Vec<(u32, u32)> = vec![];
+        let mut ranges: Vec<(DateTime<Utc>, DateTime<Utc>)> = vec![];
         for (&instant, &until) in reports {
             let local = instant.with_timezone(&tz);
             if !chosen(local.hour()) {
                 continue;
             }
-            let elapsed = (until - instant).num_seconds().max(0) as u32;
-            let from = local.hour() * 60 + local.minute();
-            let to = from + elapsed.div_ceil(60);
             match ranges.last_mut() {
-                Some((_, last)) if *last >= from => *last = (*last).max(to),
-                _ => ranges.push((from, to)),
+                Some((_, last)) if *last >= instant => *last = (*last).max(until),
+                _ => ranges.push((instant, until)),
             }
         }
         if ranges.is_empty() {
@@ -475,11 +472,31 @@ pub async fn run(store: &Store, phone: &Phone, input: Input) -> Result<Output, F
                 })
         });
         if !complete {
-            part.extend(ranges.into_iter().map(|(from, to)| PartDay {
-                date: day,
-                recorded_from: clock(from),
-                recorded_to: clock(to),
-            }));
+            for (from, to) in ranges {
+                let from = from.with_timezone(&tz);
+                let to = to.with_timezone(&tz);
+                let ambiguous = |t: DateTime<Tz>| {
+                    matches!(
+                        tz.from_local_datetime(&t.naive_local()),
+                        chrono::LocalResult::Ambiguous(..)
+                    )
+                };
+                let offsets = from.offset() != to.offset() || ambiguous(from) || ambiguous(to);
+                let endpoint = |t: DateTime<Tz>| {
+                    if offsets {
+                        t.to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+                    } else if t.date_naive() != day {
+                        "24:00".into()
+                    } else {
+                        t.format("%H:%M").to_string()
+                    }
+                };
+                part.push(PartDay {
+                    date: day,
+                    recorded_from: endpoint(from),
+                    recorded_to: endpoint(to),
+                });
+            }
         }
         if let Some(from) = next_day
             && from < day
@@ -563,14 +580,27 @@ pub async fn run(store: &Store, phone: &Phone, input: Input) -> Result<Output, F
         })
     });
     let row_count = groups.len();
-    let skip: usize = match &input.cursor {
-        None => 0,
-        Some(c) => c.parse().ok().filter(|n| *n < row_count).ok_or_else(|| {
-            Fail::new(
-                "bad_cursor",
-                "That cursor is not from this question. Ask again without cursor to start over.",
-            )
-        })?,
+    let detail_count = missing.len() + part.len();
+    let bad_cursor = || {
+        Fail::new(
+            "bad_cursor",
+            "That cursor is not from this question. Ask again without cursor to start over.",
+        )
+    };
+    let (skip, details) = match input.cursor.as_deref() {
+        None => (0, 0),
+        Some(cursor) => {
+            let (rows, intervals) = cursor.split_once(':').unwrap_or((cursor, "0"));
+            let rows = rows.parse::<usize>().map_err(|_| bad_cursor())?;
+            let intervals = intervals.parse::<usize>().map_err(|_| bad_cursor())?;
+            if rows > row_count
+                || intervals > detail_count
+                || (rows == row_count && intervals == detail_count)
+            {
+                return Err(bad_cursor());
+            }
+            (rows, intervals)
+        }
     };
     let limit = input.limit.unwrap_or(usize::MAX);
     if limit == 0 {
@@ -605,7 +635,6 @@ pub async fn run(store: &Store, phone: &Phone, input: Input) -> Result<Output, F
         }
         rows.push(row);
     }
-    let next = skip + rows.len();
 
     let last = hours.iter().map(|h| h.observed).max();
     let sent = last.map(|t| {
@@ -631,7 +660,7 @@ pub async fn run(store: &Store, phone: &Phone, input: Input) -> Result<Output, F
     } else {
         let mut text = format!("Rests on {} of {days_asked} days.", covered.len());
         if !missing.is_empty() {
-            text += &format!(" No data for {}: unknown, not zero.", list_days(&missing));
+            text += " Days without data are unknown, not zero. See days_without_data.";
         }
         if !part.is_empty() {
             text += " Some hours are missing. Totals cover recorded intervals only. See partly_recorded_days.";
@@ -674,26 +703,54 @@ pub async fn run(store: &Store, phone: &Phone, input: Input) -> Result<Output, F
         unassigned,
         rows,
         row_count,
-        next_cursor: (next < row_count).then(|| next.to_string()),
+        next_cursor: None,
     };
-    // Claude Code moves answers over 50,000 characters to a file. Count the
-    // complete serialized answer and never split an individual row.
+    // Coverage can be longer than the usage rows. Page both independently
+    // while keeping the full-range totals and coverage summary on every page.
+    let gaps = &mut answer.coverage.days_without_data;
+    let partial = &mut answer.coverage.partly_recorded_days;
+    partial.drain(..details.saturating_sub(gaps.len()));
+    gaps.drain(..details.min(gaps.len()));
     const CLIENT_CHARS: usize = 50_000;
-    let mut length = serde_json::to_string(&answer)
-        .context("Screen Time answer")?
-        .chars()
-        .count();
-    while length > CLIENT_CHARS && answer.rows.len() > 1 {
-        let last = answer.rows.pop().unwrap();
-        length -= serde_json::to_string(&last).context("row")?.chars().count() + 1;
-        if let Some(cursor) = &answer.next_cursor {
-            length -= cursor.len();
-        } else {
-            length += r#","next_cursor":"""#.len();
+    let size = |value: &str| value.chars().count();
+    let mut length = size(&serde_json::to_string(&answer).context("Screen Time answer")?);
+    loop {
+        let gaps = &mut answer.coverage.days_without_data;
+        let partial = &mut answer.coverage.partly_recorded_days;
+        let next_row = skip + answer.rows.len();
+        let next_interval = details + gaps.len() + partial.len();
+        let more = next_row < row_count || next_interval < detail_count;
+        answer.next_cursor = more.then(|| format!("{next_row}:{next_interval}"));
+        let extra = answer
+            .next_cursor
+            .as_ref()
+            .map_or(0, |c| r#","next_cursor":"""#.len() + c.len());
+        if length + extra <= CLIENT_CHARS || answer.rows.len() + gaps.len() + partial.len() <= 1 {
+            break;
         }
-        let cursor = (skip + answer.rows.len()).to_string();
-        length += cursor.len();
-        answer.next_cursor = Some(cursor);
+        // Deduct the field itself when its last entry moves to the next page.
+        let (entry, punctuation) = if let Some(item) = partial.pop() {
+            (
+                serde_json::to_string(&item),
+                if partial.is_empty() {
+                    r#","partly_recorded_days":[]"#.len()
+                } else {
+                    1
+                },
+            )
+        } else if let Some(item) = gaps.pop() {
+            (
+                serde_json::to_string(&item),
+                if gaps.is_empty() {
+                    r#","days_without_data":[]"#.len()
+                } else {
+                    1
+                },
+            )
+        } else {
+            (serde_json::to_string(&answer.rows.pop().unwrap()), 1)
+        };
+        length -= size(&entry.context("Screen Time page entry")?) + punctuation;
     }
     Ok(answer)
 }
@@ -733,7 +790,7 @@ pub fn tool(phones: &[Phone]) -> Tool {
                 "apps":{"type":"array","items":{"type":"string"},"description":"Count only these apps. Bundle IDs such as com.burbn.instagram, or names as this tool returns them. Leave out for the whole phone."},
                 "group_by":{"type":"string","enum":["app","category","website","day","hour_of_day"],"description":"What each row is. Default app."},
                 "sort_by":{"type":"string","enum":["time","pickups","notifications","order"],"description":"Largest first, or order for clock order. Default order for day and hour_of_day, time for the rest."},
-                "limit":{"type":"integer","minimum":1,"description":"Most rows to return. Leave out for all. Follow next_cursor if the answer exceeds Claude Code’s 50,000-character message size."},
+                "limit":{"type":"integer","minimum":1,"description":"Most rows to return. Leave out for all. Follow next_cursor for remaining rows and coverage intervals. A page with only coverage can have no rows."},
                 "cursor":{"type":"string","description":"next_cursor from the last answer, with every other input the same."}
             }),
             required,
