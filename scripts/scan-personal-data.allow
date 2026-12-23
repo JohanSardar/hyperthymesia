@@ -10,7 +10,7 @@ docs/install	identity-name	1	the public repository release URL in the pinned Pag
 scripts/live-install-smoke.py	identity-name	2	the public Pages install URL and repository clone URL for clean-VM acceptance
 docs/install.md	identity-name	1	the public repository release URL
 .audit/build.tsv	identity-name	5	public repository and merged pull request URLs in the build log
-crates/hx-interpret/src/snapshots/hx_interpret__digest__tests__mac_only_digest_main.snap	captured-prose	2	fixed renderer format and citation instructions; sample observations and screen text are synthetic
+crates/hx-interpret/src/snapshots/hx_interpret__digest__tests__mac_only_digest_main.snap	captured-prose	10	fixed renderer format and citation instructions; sample observations and screen text are synthetic
 docs/BUILD-BRIEF.md	identity-name	1	the public repository URL
 docs/setup.md	identity-name	1	the public repository clone URL in the source-build guide
 scripts/readme-commands.test.py	identity-name	1	the public Pages installation URL asserted by the README contract
@@ -26,3 +26,11 @@ app/node_modules	home-path	1	history only: a deleted symlink; owner approved 202
 app/node_modules	identity-name	1	history only: a deleted symlink; owner approved 2026-12-10
 crates/hx-agent/tests/review_recording.rs	email	1	history only: a made-up address in an old test, since replaced
 crates/hx-agent/tests/review_recording.rs	window-title	1	history only: a made-up window title in an old test, since replaced
+ios/project.yml	identity-name	3	the iPhone app's registered bundle identifiers, which are public once the app is signed
+ios/Info.plist	identity-name	1	the iPhone app's registered background task identifier
+ios/App/Hyperthymesia.swift	identity-name	1	the iPhone app's registered background task identifier
+ios/Hyperthymesia.xcodeproj/project.pbxproj	identity-name	6	the iPhone app's registered bundle identifiers in the generated project
+ios/App/Views/Marks.xcassets/AppIcon.appiconset/Hyperthymesia.png	email	1	five bytes of compressed image data that happen to look like an address; the file has no text metadata
+ios/Phone.entitlements	identity-name	1	the registered app bundle identifier shared with the notification extension for Keychain access
+ios/PhoneDirect.entitlements	identity-name	1	the registered app bundle identifier shared with the notification extension for Keychain access
+ios/Notify.entitlements	identity-name	1	the registered app bundle identifier shared with the notification extension for Keychain access

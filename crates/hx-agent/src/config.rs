@@ -14,7 +14,6 @@ pub struct Config {
     pub event_budget_bytes: u64,
     pub media_budget_bytes: u64,
     pub idle_threshold_s: u32,
-    pub still_cadence_s: u64,
     pub still_budget_bytes_per_hour: u64,
     pub saver_thermal_threshold: i64,
 }
@@ -33,7 +32,6 @@ impl Default for Config {
             event_budget_bytes: 64 * 1024 * 1024,
             media_budget_bytes: 1024 * 1024 * 1024,
             idle_threshold_s: 300,
-            still_cadence_s: 60,
             still_budget_bytes_per_hour: 64 * 1024 * 1024,
             saver_thermal_threshold: 2,
         }
@@ -144,7 +142,12 @@ impl Profile {
             Self::Full
         }
     }
-    pub fn text_interval(self) -> u64 {
+    /// The recording pace: the fewest seconds between two takes of text from
+    /// the same window while what it shows keeps changing. A screen that has
+    /// not changed is not taken again, whatever the pace. This is the only
+    /// place the pace is set, for the screen read and the window-text read
+    /// alike; Settings > Recording > Recording pace describes these values.
+    pub fn screen_text_pace_s(self) -> u64 {
         match self {
             Self::Full => 10,
             Self::Balanced => 30,

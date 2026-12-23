@@ -54,10 +54,42 @@ define_class!(
         }
     }
 );
+/// `ScreenStream::start` errors that mean there is no window to capture, as
+/// opposed to capture itself failing.
+pub const NO_WINDOW_BOUNDS: &str = "focused window bounds unavailable";
+pub const NO_MATCHING_WINDOW: &str = "no matching focused window";
+/// AX was busy or focus moved during setup. Retry from the next observation.
+pub const WINDOW_IN_TRANSITION: &str = "focused window changing or busy";
+/// The windows on screen, front to back. ScreenCaptureKit's own list has no
+/// such order.
+fn window_order() -> Vec<CGWindowID> {
+    let Some(ids) = CGWindowListCreate(CGWindowListOption::OptionOnScreenOnly, 0) else {
+        return vec![];
+    };
+    // The array holds plain window numbers, not objects.
+    (0..ids.count())
+        .map(|i| unsafe { ids.value_at_index(i) } as usize as CGWindowID)
+        .collect()
+}
+/// AX and ScreenCaptureKit share a WindowServer ID. The AX lookup is not
+/// public SDK API, so resolve it at runtime and keep the geometry fallback.
+fn window_id(window: &AXUIElement) -> Option<CGWindowID> {
+    type GetWindow = unsafe extern "C" fn(*const AXUIElement, *mut CGWindowID) -> i32;
+    // The symbol, when available, takes a live AX element and an out parameter.
+    let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"_AXUIElementGetWindow".as_ptr()) };
+    if symbol.is_null() {
+        return None;
+    }
+    let get_window = unsafe { std::mem::transmute::<*mut libc::c_void, GetWindow>(symbol) };
+    let mut id = 0;
+    (unsafe { get_window(window, &mut id) } == 0 && id != 0).then_some(id)
+}
 pub struct ScreenStream {
     stream: Retained<SCStream>,
     _output: Retained<Output>,
     state: Arc<OutputState>,
+    /// The window that had the focus when the stream was started on it.
+    window: CFRetained<AXUIElement>,
     pub width: u32,
     pub height: u32,
 }
@@ -87,7 +119,21 @@ impl ScreenStream {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let pid = focus.pid;
         let title = focus.title.clone();
-        let bounds = window_bounds(focus).ok_or("focused window bounds unavailable")?;
+        enable_accessibility(focus);
+        let focused = read_focused_window(pid).map_err(|error| match error {
+            AXError::CannotComplete => WINDOW_IN_TRANSITION,
+            _ => NO_WINDOW_BOUNDS,
+        })?;
+        // An exact ID needs no additional AX calls. During a switch the app
+        // can be too busy to return position or size, or still be moving.
+        enum Target {
+            Id(CGWindowID),
+            Bounds(CGRect),
+        }
+        let target = match window_id(&focused) {
+            Some(id) => Target::Id(id),
+            None => Target::Bounds(window_bounds(&focused).ok_or(NO_WINDOW_BOUNDS)?),
+        };
         let block = RcBlock::new(
             move |content: *mut SCShareableContent, error: *mut NSError| {
                 let result = (|| -> Result<_, String> {
@@ -101,24 +147,43 @@ impl ScreenStream {
                     unsafe {
                         let content = &*content;
                         let windows = content.windows();
-                        let candidates: Vec<_> = windows
-                            .iter()
-                            .map(|w| super::window_match::WindowCandidate {
-                                pid: w.owningApplication().map_or(-1, |a| a.processID()),
-                                layer: w.windowLayer() as i32,
-                                on_screen: w.isOnScreen(),
-                                bounds: w.frame(),
-                                title: w.title().map(|t| t.to_string()),
-                            })
-                            .collect();
-                        let index = super::window_match::select_window(
-                            &candidates,
-                            pid,
-                            bounds,
-                            title.as_deref(),
-                        )
-                        .ok_or("no matching focused window")?;
-                        let window = windows.objectAtIndex(index);
+                        let window = match target {
+                            Target::Id(id) => windows
+                                .iter()
+                                .find(|w| {
+                                    w.windowID() == id
+                                        && w.windowLayer() == 0
+                                        && w.isOnScreen()
+                                        && w.owningApplication()
+                                            .is_some_and(|a| a.processID() == pid)
+                                })
+                                .ok_or(NO_MATCHING_WINDOW)?,
+                            Target::Bounds(bounds) => {
+                                let front_to_back = window_order();
+                                let candidates: Vec<_> = windows
+                                    .iter()
+                                    .map(|w| super::window_match::WindowCandidate {
+                                        pid: w.owningApplication().map_or(-1, |a| a.processID()),
+                                        layer: w.windowLayer() as i32,
+                                        on_screen: w.isOnScreen(),
+                                        bounds: w.frame(),
+                                        title: w.title().map(|t| t.to_string()),
+                                        depth: front_to_back
+                                            .iter()
+                                            .position(|id| *id == w.windowID())
+                                            .unwrap_or(usize::MAX),
+                                    })
+                                    .collect();
+                                let index = super::window_match::select_window(
+                                    &candidates,
+                                    pid,
+                                    bounds,
+                                    title.as_deref(),
+                                )
+                                .ok_or(NO_MATCHING_WINDOW)?;
+                                windows.objectAtIndex(index)
+                            }
+                        };
                         let display = content
                             .displays()
                             .iter()
@@ -183,13 +248,25 @@ impl ScreenStream {
                 .map_err(|e| e.to_string())?;
         }
         wait_completion(|cb| unsafe { stream.startCaptureWithCompletionHandler(Some(cb)) })?;
-        Ok(Self {
+        let capture = Self {
             stream,
             _output: output,
             state,
+            window: focused,
             width,
             height,
-        })
+        };
+        // Focus can change while SCK enumerates windows and starts the stream.
+        if !capture.has_focus(focus) {
+            return Err(WINDOW_IN_TRANSITION.into());
+        }
+        Ok(capture)
+    }
+    /// Whether the window this stream shows still has its app's focus. Tells
+    /// apart windows that share an app, a title (many have an empty one) and
+    /// even a place on screen. An app too busy to answer counts as unchanged.
+    pub fn has_focus(&self, focus: &Focus) -> bool {
+        focused_window(focus.pid).is_none_or(|w| w == self.window)
     }
     pub fn pop(&self) -> Option<Frame> {
         self.state.frames.pop()

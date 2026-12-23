@@ -167,7 +167,13 @@ fn io_worker_recording(
                 if let Err(e)=envelope.validate() {eprintln!("dropped invalid {} record: {e}",envelope.kind.as_str());if let Some(reply)=reply {let _=reply.send(false);}continue;}
                 let result=crate::policy::persist(&mut outbox,&policy,focus.as_ref(),secure,&envelope,&blobs);if let Some(reply)=reply {let _=reply.send(matches!(&result,Ok(true)));}
                 if let Err(e)=result {eprintln!("outbox: {e}");stop.store(true,Ordering::Relaxed);return Err(e);}},None=>break},
-            ()=tokio::time::sleep_until(next)=>{if let Err(e)=uploader.once(&mut outbox).await {eprintln!("upload retained for retry: {e}");}latest_health.insert("upload".into(),upload_health(&outbox)?);save_health(&dir,&latest_health)?;next=tokio::time::Instant::now()+uploader.delay();}
+            ()=tokio::time::sleep_until(next)=>{
+                let sent=uploader.once(&mut outbox).await;
+                if let Err(e)=&sent {eprintln!("upload retained for retry: {e}");}
+                latest_health.insert("upload".into(),upload_health(&outbox)?);save_health(&dir,&latest_health)?;
+                // A backlog from a stretch without the server goes up batch after
+                // batch, so the activity behind it arrives without a long wait.
+                next=tokio::time::Instant::now()+if matches!(sent, Ok(true)) && outbox.full_batch_waiting()? {Duration::ZERO} else {uploader.delay()};}
         }}
         Ok(())
     })
@@ -419,6 +425,8 @@ pub fn run(options: RunOptions) -> Result<()> {
         menu.set_paired(!cfg.token.is_empty());
         menu.update(None);
     }
+    // Nothing but health is recorded until the server's Recording switch is
+    // known: its answer, or what it last said when it cannot be reached.
     let recording = Arc::new(AtomicBool::new(options.dry_run));
     let (tx, rx) = tokio::sync::mpsc::channel(1024);
     let (companion_tx, companion_rx) = mpsc::sync_channel(128);
@@ -466,8 +474,16 @@ pub fn run(options: RunOptions) -> Result<()> {
             )
         }))
     };
+    // The Recording switch as this loop acts on it. It follows `recording` only
+    // together with the pause and the rules that came in the same answer.
+    let switched_on = std::cell::Cell::new(options.dry_run);
     let emit = |envelope: Envelope, reply: Option<mpsc::SyncSender<bool>>| {
-        if options.dry_run {
+        if !switched_on.get() && envelope.kind.as_str() != "collector.health" {
+            if let Some(r) = reply {
+                let _ = r.send(true);
+            }
+            Ok(())
+        } else if options.dry_run {
             let result = (|| -> Result<()> {
                 let mut out = std::io::stdout().lock();
                 serde_json::to_writer(&mut out, &envelope)?;
@@ -514,8 +530,9 @@ pub fn run(options: RunOptions) -> Result<()> {
     let start = Instant::now();
     let mut last_tick = Instant::now() - Duration::from_secs(1);
     let mut last_health = Instant::now() - Duration::from_secs(45);
-    let mut last_text = Instant::now();
+    let mut last_text_at = Instant::now();
     let mut focus: Option<Focus> = None;
+    let mut awaiting_site = false;
     let mut focus_span: Option<Envelope> = None;
     let mut presence_span: Option<Envelope> = None;
     let mut ax_observer: Option<hx_macos_sys::AxObserver> = None;
@@ -537,6 +554,8 @@ pub fn run(options: RunOptions) -> Result<()> {
     // A pause is treated like an excluded app: no app, title, text, clicks,
     // input counts or presence are kept, only the content-free gap marker.
     let mut paused_now = false;
+    let mut recorded = options.dry_run;
+    let mut was_off = false;
     let mut pause_checked = Instant::now() - Duration::from_secs(1);
     let mut granted_now = crate::controls::Granted::default();
     let mut permissions_written: Option<(crate::controls::Granted, Instant)> = None;
@@ -602,6 +621,38 @@ pub fn run(options: RunOptions) -> Result<()> {
                     .filter(|_| granted_now.screen)
                     .or_else(|| menu_upload.clone());
                 onboarding.update(menu, warning.as_deref());
+            }
+            let on = recording.load(Ordering::Acquire);
+            let starting = on && !recorded;
+            if on != switched_on.replace(on) {
+                pause_checked = Instant::now() - Duration::from_secs(1);
+                if starting {
+                    recorded = true;
+                    emit(producer.calibration(), None)?;
+                    // What was already open while the switch was being asked for
+                    // counts, unless the switch was off or the answer brought a
+                    // pause or a never-record rule that covers it.
+                    let off = was_off || controls.paused_until().is_some();
+                    if off
+                        || focus.as_ref().is_some_and(|f| {
+                            policy.excludes_native(f) || !crate::policy::current_site_allowed(f)
+                        })
+                    {
+                        (focus, focus_span) = (None, None);
+                    } else if let Some(f) = &mut focus {
+                        // Don't split the span on the next poll if no rule needs its URL.
+                        f.url = crate::policy::focus_url(f.url.take(), recorded);
+                    }
+                    if off {
+                        (presence_span, last_state) = (None, None);
+                    }
+                    for span in [&focus_span, &presence_span].into_iter().flatten() {
+                        emit(span.clone(), None)?;
+                    }
+                }
+            }
+            if !on {
+                was_off = controls.switched_off();
             }
             if pause_checked.elapsed() >= Duration::from_secs(1) {
                 pause_checked = Instant::now();
@@ -704,10 +755,11 @@ pub fn run(options: RunOptions) -> Result<()> {
                     NativeEvent::Activation => {
                         changed = true;
                         if let Some(mut activated) = signal.focus {
-                            activated.title = ax.title(&activated, TITLE_WAIT_ON_SWITCH).flatten();
-                            activated.url = ax
-                                .url(activated.pid)
-                                .filter(|_| crate::policy::sites_active());
+                            let (title, page) = ax
+                                .window(&activated, TITLE_WAIT_ON_SWITCH)
+                                .unwrap_or_default();
+                            activated.title = title;
+                            activated.url = crate::policy::focus_url(page, recorded);
                             if let Some(span) = focus_span.take() {
                                 emit(
                                     close_span_at(&span, &mut producer, event_time.clone()),
@@ -737,7 +789,7 @@ pub fn run(options: RunOptions) -> Result<()> {
                             focus_span = Some(span);
                             focus = Some(activated);
                             ax_observer = focus.as_ref().and_then(hx_macos_sys::AxObserver::new);
-                            last_text = Instant::now() - Duration::from_secs(3600);
+                            last_text_at = Instant::now() - Duration::from_secs(3600);
                             last_text_hash.clear();
                         }
                     }
@@ -800,11 +852,24 @@ pub fn run(options: RunOptions) -> Result<()> {
                 }
             }
             let tick = last_tick.elapsed() >= Duration::from_secs(1);
-            if tick || changed {
+            if tick || changed || starting || awaiting_site {
+                awaiting_site = false;
                 let mut current = hx_macos_sys::frontmost();
                 if let Some(f) = current.as_mut() {
-                    f.title = resolve_title(ax.title(f, TITLE_WAIT), f, focus.as_ref());
-                    let page = ax.url(f.pid);
+                    let window = ax.window(f, TITLE_WAIT);
+                    // An unanswered poll doesn't establish a change of site.
+                    // Leave the existing visit open, suspend content and ask
+                    // again with a fresh request on the next loop.
+                    awaiting_site = window.is_none()
+                        && crate::policy::sites_active()
+                        && hx_macos_sys::is_browser(&f.bundle_id)
+                        && focus.as_ref().is_some_and(|old| {
+                            old.pid == f.pid && old.bundle_id == f.bundle_id && old.url.is_some()
+                        });
+                    let (title, page) = window
+                        .map(|(title, page)| (Some(title), page))
+                        .unwrap_or_default();
+                    f.title = resolve_title(title, f, focus.as_ref());
                     if f.bundle_id != own_bundle && !f.bundle_id.is_empty() {
                         front_app = Some((f.bundle_id.clone(), f.name.clone()));
                         front_site = page
@@ -812,10 +877,16 @@ pub fn run(options: RunOptions) -> Result<()> {
                             .filter(|_| hx_macos_sys::is_browser(&f.bundle_id))
                             .and_then(crate::policy::site_of);
                     }
-                    // Kept with the focus only while a site rule needs it.
-                    f.url = page.filter(|_| crate::policy::sites_active());
+                    f.url = crate::policy::focus_url(page, recorded);
                 }
-                if current != focus {
+                // A rule can change while the window stays put. Close the
+                // old span under its original policy and reopen it now.
+                let allowed = current
+                    .as_ref()
+                    .is_some_and(|f| !paused_now && policy.allows_focus(f));
+                if !awaiting_site
+                    && (current != focus || (current.is_some() && allowed == policy_gap.is_open()))
+                {
                     if current.is_none()
                         && let Some(gap) = policy_gap.observe(false, producer.time(), &mut producer)
                     {
@@ -825,7 +896,6 @@ pub fn run(options: RunOptions) -> Result<()> {
                         emit(close_span(&span, &mut producer), None)?;
                     }
                     if let Some(f) = &current {
-                        let allowed = !paused_now && !policy.excludes_native(f);
                         if let Some(gap) =
                             policy_gap.observe(!allowed, producer.time(), &mut producer)
                         {
@@ -865,8 +935,7 @@ pub fn run(options: RunOptions) -> Result<()> {
                         )?;
                     }
                     focus = current;
-                    *capture_context.lock().expect("capture context") = focus.clone();
-                    last_text = Instant::now() - Duration::from_secs(3600);
+                    last_text_at = Instant::now() - Duration::from_secs(3600);
                     last_text_hash.clear();
                 }
             }
@@ -881,7 +950,8 @@ pub fn run(options: RunOptions) -> Result<()> {
                 emit_gap(gap)?;
                 last_gap_update = Instant::now();
             }
-            let content_allowed = recording.load(Ordering::Relaxed)
+            let content_allowed = switched_on.get()
+                && !awaiting_site
                 && !paused.load(Ordering::Relaxed)
                 && !locked
                 && !sleeping
@@ -904,9 +974,9 @@ pub fn run(options: RunOptions) -> Result<()> {
             }
             let profile = Profile::select(hx_macos_sys::power(), &cfg);
             if content_allowed
-                && last_text.elapsed() >= Duration::from_secs(profile.text_interval())
+                && last_text_at.elapsed() >= Duration::from_secs(profile.screen_text_pace_s())
             {
-                last_text = Instant::now();
+                last_text_at = Instant::now();
                 if let Some(f) = &focus
                     && ax
                         .request

@@ -87,8 +87,7 @@ pub fn capture_once() -> anyhow::Result<serde_json::Value> {
                     drop(bytes);
                     drop(frame);
                     drop(stream);
-                    let ax =
-                        hx_macos_sys::window_text(&focus, 256, Duration::from_millis(150), 65536);
+                    let ax = hx_macos_sys::window_text(&focus);
                     let mut current = hx_macos_sys::frontmost().context("lost focus")?;
                     current.title = hx_macos_sys::window_title(&current);
                     ensure!(

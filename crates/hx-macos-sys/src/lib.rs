@@ -3,7 +3,7 @@ use block2::RcBlock;
 use crossbeam_queue::ArrayQueue;
 use objc2::{MainThreadMarker, Message, rc::Retained, runtime::ProtocolObject};
 use objc2_app_kit::{NSApplication, NSWorkspace};
-use objc2_application_services::{AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
+use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFRetained, CFRunLoop, CFString, CFType, CGPoint, CGRect, CGSize,
     kCFRunLoopDefaultMode,
@@ -18,6 +18,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 
@@ -126,7 +127,7 @@ pub struct Focus {
     pub pid: i32,
     pub title: Option<String>,
     pub electron: bool,
-    /// The page address; kept only for browsers while a never-record site exists.
+    /// Browser address for checking startup and active never-record site rules.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
@@ -178,14 +179,33 @@ pub fn is_browser(bundle_id: &str) -> bool {
 /// The focused browser window's page address. Reads the window's AXDocument,
 /// then the first web area's AXURL within a small, time-boxed search.
 pub fn browser_url(focus: &Focus) -> Option<String> {
+    match poll_browser_url(focus) {
+        Poll::Ready(url) => url,
+        Poll::Pending => None,
+    }
+}
+/// A busy browser hasn't answered yet. A completed read with no address
+/// (for example, a new tab) is a different observation.
+pub fn poll_browser_url(focus: &Focus) -> Poll<Option<String>> {
     if !is_browser(&focus.bundle_id) || secure_input() {
-        return None;
+        return Poll::Ready(None);
     }
     enable_accessibility(focus);
-    let window = focused_window(focus.pid)?;
-    if let Some(doc) = string_attr(&window, "AXDocument").filter(|d| d.contains("://")) {
-        return Some(doc);
+    let window = match read_focused_window(focus.pid) {
+        Ok(window) => window,
+        Err(AXError::CannotComplete) => return Poll::Pending,
+        Err(_) => return Poll::Ready(None),
+    };
+    let doc = match read_attribute(&window, "AXDocument") {
+        Err(AXError::CannotComplete) => return Poll::Pending,
+        result => result.ok().and_then(|v| v.downcast::<CFString>().ok()),
+    };
+    if let Some(doc) = doc.map(|s| s.to_string()).filter(|d| d.contains("://")) {
+        return Poll::Ready(Some(doc));
     }
+    Poll::Ready(web_area_url(window))
+}
+fn web_area_url(window: CFRetained<AXUIElement>) -> Option<String> {
     let start = std::time::Instant::now();
     let mut queue = std::collections::VecDeque::from([window]);
     let mut seen = 0;
@@ -244,12 +264,18 @@ fn enable_accessibility(focus: &Focus) {
     }
 }
 fn attribute(element: &AXUIElement, name: &str) -> Option<CFRetained<CFType>> {
+    read_attribute(element, name).ok()
+}
+fn read_attribute(element: &AXUIElement, name: &str) -> Result<CFRetained<CFType>, AXError> {
     let mut value = std::ptr::null();
     // Owned CF value is returned only on success, checked before adoption.
     unsafe {
         element.set_messaging_timeout(0.025);
-        element.copy_attribute_value(&CFString::from_str(name), NonNull::from(&mut value));
-        NonNull::new(value.cast_mut()).map(|p| CFRetained::from_raw(p))
+        let result =
+            element.copy_attribute_value(&CFString::from_str(name), NonNull::from(&mut value));
+        NonNull::new(value.cast_mut())
+            .map(|p| CFRetained::from_raw(p))
+            .ok_or(result)
     }
 }
 fn string_attr(element: &AXUIElement, name: &str) -> Option<String> {
@@ -259,19 +285,22 @@ fn string_attr(element: &AXUIElement, name: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 fn focused_window(pid: i32) -> Option<CFRetained<AXUIElement>> {
+    read_focused_window(pid).ok()
+}
+fn read_focused_window(pid: i32) -> Result<CFRetained<AXUIElement>, AXError> {
     if !permissions().accessibility {
-        return None;
+        return Err(AXError::APIDisabled);
     }
     let app = unsafe { AXUIElement::new_application(pid) };
-    attribute(&app, "AXFocusedWindow")?.downcast().ok()
+    read_attribute(&app, "AXFocusedWindow")?
+        .downcast()
+        .map_err(|_| AXError::NoValue)
 }
-fn window_bounds(focus: &Focus) -> Option<CGRect> {
-    enable_accessibility(focus);
-    let window = focused_window(focus.pid)?;
-    let position = attribute(&window, "AXPosition")?
+fn window_bounds(window: &AXUIElement) -> Option<CGRect> {
+    let position = attribute(window, "AXPosition")?
         .downcast::<AXValue>()
         .ok()?;
-    let size = attribute(&window, "AXSize")?.downcast::<AXValue>().ok()?;
+    let size = attribute(window, "AXSize")?.downcast::<AXValue>().ok()?;
     let mut point = CGPoint::new(0.0, 0.0);
     let mut dimensions = CGSize::new(0.0, 0.0);
     // AXValue checks the encoded type before writing these correctly sized buffers.
@@ -294,21 +323,21 @@ pub struct Text {
     pub truncated: bool,
     pub nodes: usize,
 }
-pub fn window_text(
-    focus: &Focus,
-    node_cap: usize,
-    deadline: Duration,
-    byte_cap: usize,
-) -> Option<Text> {
+/// The longest one read of a window's text may take.
+const WINDOW_TEXT_DEADLINE: Duration = Duration::from_millis(150);
+/// The most text one read of a window keeps.
+const WINDOW_TEXT_BYTES: usize = 64 * 1024;
+/// The focused window's text, read until it ends, the time is up or the text
+/// is full. `truncated` says whether the read was cut.
+pub fn window_text(focus: &Focus) -> Option<Text> {
     if secure_input() {
         return None;
     }
     enable_accessibility(focus);
     Some(text_walk::walk(
         focused_window(focus.pid)?,
-        node_cap,
-        deadline,
-        byte_cap,
+        WINDOW_TEXT_DEADLINE,
+        WINDOW_TEXT_BYTES,
     ))
 }
 impl text_walk::Node for CFRetained<AXUIElement> {
@@ -775,7 +804,7 @@ impl Drop for AxObserver {
 mod media;
 mod text_walk;
 mod window_match;
-pub use media::{Frame, ScreenStream};
+pub use media::{Frame, NO_MATCHING_WINDOW, NO_WINDOW_BOUNDS, ScreenStream, WINDOW_IN_TRANSITION};
 
 pub fn session_locked() -> Option<bool> {
     let dictionary = CGSessionCopyCurrentDictionary()?;
