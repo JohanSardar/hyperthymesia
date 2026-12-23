@@ -1717,7 +1717,23 @@ impl Broker {
                             let whole = body.map(str::to_lowercase);
                             let in_whole = whole.as_deref().and_then(|text| text.find(query));
                             items.retain(|item| {
-                                (item.text.to_lowercase().contains(query) || in_whole.is_some())
+                                // Search a snapshot's original text, plus its metadata.
+                                // A clipped preview can turn a medial sigma into a final
+                                // sigma and invent a hit that the record never contained.
+                                let matched = in_whole.is_some()
+                                    || if body.is_some() {
+                                        serde_json::from_str::<Value>(&item.text).is_ok_and(
+                                            |mut value| {
+                                                if value.get("next_offset").is_some() {
+                                                    value.as_object_mut().unwrap().remove("text");
+                                                }
+                                                value.to_string().to_lowercase().contains(query)
+                                            },
+                                        )
+                                    } else {
+                                        item.text.to_lowercase().contains(query)
+                                    };
+                                matched
                                     && args["sources"].as_array().is_none_or(|sources| {
                                         serde_json::from_str::<Value>(&item.text).ok().is_some_and(
                                             |v| sources.contains(&v["connector_instance"]),

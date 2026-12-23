@@ -6365,3 +6365,52 @@ async fn issue_103_review_search_returns_actual_unicode_match() {
     assert_eq!(page["offset"], match_offset);
     f.close().await;
 }
+
+#[tokio::test]
+async fn issue_103_review_search_ignores_unicode_hit_created_by_page_cut() {
+    use hx_server::{mcp::Broker, processing::SensitiveEgress};
+
+    let fixture = Fixture::new().await;
+    let mut event = event("review-unicode-page-with-no-match", 1);
+    let window = hx_store::window_at(event.time.observed_at);
+    event.kind = Kind::new("text.snapshot");
+    let query = "ος";
+    let body = format!("{}ΟΣΑ. {}", "b".repeat(4092), "c".repeat(9000));
+    assert!(!body.to_lowercase().contains(query));
+    event.payload = json!({
+        "surface": "example.editor",
+        "source": "accessibility",
+        "text": body,
+        "text_sha256": "a".repeat(64),
+        "completeness": "partial"
+    });
+    assert_eq!(ingest(&fixture.store, vec![event]).await.accepted, 1);
+    let broker = Broker::new(
+        fixture.store.clone(),
+        DisclosurePolicy::default(),
+        SensitiveEgress::Full,
+        window,
+    );
+    let result = broker
+        .call("search", json!({"query": query}))
+        .await
+        .unwrap();
+    let evidence = result["evidence"].as_array().unwrap();
+    let charged = broker.audit.lock().await.total_calls;
+    let preview_end = evidence.first().map(|item| {
+        let page: Value = serde_json::from_str(item["text"].as_str().unwrap()).unwrap();
+        let text = page["text"].as_str().unwrap();
+        (
+            text.chars().skip(4092).collect::<String>(),
+            page["next_offset"].clone(),
+        )
+    });
+    fixture.close().await;
+    assert!(
+        evidence.is_empty() && charged == 0,
+        "expected no matches or charged calls, got {} matches, {} charged calls, preview end {:?}",
+        evidence.len(),
+        charged,
+        preview_end
+    );
+}
