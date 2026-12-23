@@ -218,10 +218,19 @@ pub async fn ask(
         .bind(Json(&ids))
         .fetch_one(&mut *tx)
         .await?;
-        return Ok(Asked::Change {
-            id,
-            tell_phone: row.applied_version < id || row.problem.is_some(),
-        });
+        let pending = row.applied_version < id;
+        let satisfied = row.problem.is_none()
+            && ids
+                .iter()
+                .all(|id| row.reported.contains(*id) == (kind == Kind::Block));
+        if pending || satisfied {
+            return Ok(Asked::Change {
+                id,
+                tell_phone: pending,
+            });
+        }
+        // A failed or mismatched report already acknowledged the old version.
+        // Give the retry a new version so wait() needs a fresh phone report.
     }
     let id = log(&mut tx, device, kind, apps, Some(asked_by)).await?;
     sqlx::query("UPDATE phone_control SET version=$2,wanted=$3 WHERE device=$1")
