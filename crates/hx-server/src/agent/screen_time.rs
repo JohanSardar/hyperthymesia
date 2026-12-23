@@ -313,6 +313,25 @@ fn parse(envelope: &serde_json::Value) -> Result<Hour> {
     Ok(hour)
 }
 
+/// Add Apple's names to the model's copy only. Keep the original figures too.
+pub(crate) async fn describe_hour(
+    store: &Store,
+    envelope: &hx_schema::Envelope,
+) -> Result<serde_json::Value> {
+    let mut payload = envelope.payload.clone();
+    if payload["kind"] == "screen_time" {
+        // An older or partial report can still be read as sent.
+        if let Ok(hour) = parse(&serde_json::to_value(envelope)?) {
+            let ids = hour.apps.iter().map(|(id, _, _)| id.clone()).collect();
+            let mut names = apps::names(store, &ids).await?;
+            names.extend(hour.names);
+            payload["app_names"] = json!(names);
+            payload["hour_start"] = json!(hour.start);
+        }
+    }
+    Ok(payload)
+}
+
 async fn hours(store: &Store, device: &str, before: i64) -> Result<Vec<Hour>> {
     // current_phone_events as of the first page. Apply the boundary to both
     // sides so a later revision cannot displace the one that page counted.

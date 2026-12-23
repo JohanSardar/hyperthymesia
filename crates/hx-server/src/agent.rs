@@ -146,6 +146,19 @@ async fn phones(store: &Store) -> anyhow::Result<Vec<Phone>> {
     Ok(phones)
 }
 
+/// The same paired names on the owner's day page and in the write-up.
+pub(crate) async fn phone_names(
+    store: &Store,
+) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+    Ok(phones(store)
+        .await?
+        .into_iter()
+        .map(|p| (p.device, p.name))
+        .collect())
+}
+
+pub(crate) use screen_time::describe_hour;
+
 /// An answer the agent can act on: what was wrong and what would be right.
 #[derive(Debug)]
 struct Fail(Map<String, Value>);

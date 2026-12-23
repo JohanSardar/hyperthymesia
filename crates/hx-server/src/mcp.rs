@@ -511,6 +511,25 @@ impl Broker {
             }
             span.evidence.retain(|id| evidence.contains_key(id));
         }
+        if visible
+            .iter()
+            .any(|o| o.envelope.kind.as_str() == "phone.activity")
+        {
+            let names = crate::agent::phone_names(&self.store).await?;
+            for o in &mut visible {
+                let e = &mut o.envelope;
+                if e.kind.as_str() == "phone.activity" {
+                    let mut payload = crate::agent::describe_hour(&self.store, e).await?;
+                    payload["recorded_by"] = json!(
+                        e.device
+                            .as_ref()
+                            .and_then(|id| names.get(id.as_str()))
+                            .map_or("iPhone", String::as_str)
+                    );
+                    e.payload = payload;
+                }
+            }
+        }
         let mut timeline = hx_compile::compile(&visible, self.window);
         timeline.lanes.retain(|l| l.id.kind != "attention");
         timeline.lanes.extend(attention.clone());

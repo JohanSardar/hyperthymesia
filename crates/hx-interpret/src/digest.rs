@@ -471,6 +471,11 @@ fn non_core_lines(
             break;
         }
     }
+    // Hourly totals and the device that reported them must travel together.
+    selected.extend(records.iter().enumerate().filter_map(|(index, (_, o))| {
+        (o.envelope.kind.as_str() == "phone.activity").then_some(index)
+    }));
+    let remaining = records.len() - selected.len();
     for index in selected {
         let (interval, o) = &records[index];
         let payload = record_payload(&o.envelope.payload);
@@ -480,15 +485,16 @@ fn non_core_lines(
             hm(interval.start),
             hm(interval.end),
             o.envelope.kind,
-            bounded(&payload, 240)
+            if o.envelope.kind.as_str() == "phone.activity" {
+                payload
+            } else {
+                bounded(&payload, 240)
+            }
         ));
         lines.push((*interval, vec![o.id]));
     }
-    if records.len() > MAX_LINES {
-        out.push_str(&format!(
-            "+{} more; use search\n",
-            records.len() - MAX_LINES
-        ));
+    if remaining > 0 {
+        out.push_str(&format!("+{} more; use search\n", remaining));
     }
 }
 
