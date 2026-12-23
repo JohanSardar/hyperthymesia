@@ -256,6 +256,14 @@ def transfer(db):
         )
     db.execute("""UPDATE device_tokens SET revoked=1
                   WHERE hash IN (SELECT hash FROM phone.device_tokens WHERE revoked=1)""")
+    # Empty admission releases an unspent reservation. Match the phone's
+    # finished sweep job as well as the missing day, so a Mac reservation for
+    # some other window or a day already spent is never removed.
+    db.execute("""DELETE FROM main.daily_sweeps AS m WHERE NOT m.started
+                  AND NOT EXISTS (SELECT 1 FROM phone.daily_sweeps p WHERE p.day=m.day)
+                  AND EXISTS (SELECT 1 FROM phone.jobs j WHERE j.kind='interpret'
+                     AND j.window_start=m.start_at AND j.generation=m.generation
+                     AND json_extract(j.payload,'$.sweep_day')=m.day AND j.state='done')""")
     db.execute("""UPDATE daily_sweeps AS m SET (start_at,generation,started)=
                   (p.start_at,p.generation,p.started) FROM phone.daily_sweeps p WHERE m.day=p.day""")
     db.execute("""UPDATE pair_codes AS m SET used_at=p.used_at,token_hash=p.token_hash,revoked=max(p.revoked,m.revoked)
