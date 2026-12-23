@@ -1726,35 +1726,38 @@ impl Broker {
                             });
                             if let (Some(found), Some(body)) = (in_whole, body) {
                                 for item in &mut items {
-                                    if item.id == row.id
-                                        && !item.text.to_lowercase().contains(query)
-                                    {
-                                        // Lowercasing can expand a character, so
-                                        // translate the byte position back to the original.
+                                    if item.id == row.id {
+                                        // Translate both ends of the whole-record match.
+                                        // A clipped page can lowercase differently (Greek
+                                        // final sigma), and a single letter can expand.
                                         let mut bytes = 0;
-                                        let start = body
-                                            .chars()
-                                            .take_while(|c| {
-                                                bytes += c
-                                                    .to_lowercase()
-                                                    .map(char::len_utf8)
-                                                    .sum::<usize>();
-                                                bytes <= found
-                                            })
-                                            .count();
-                                        // Keep the lead-in (including negations) if
-                                        // the whole hit fits on the same page.
-                                        let line = body
-                                            .chars()
-                                            .take(start)
-                                            .enumerate()
-                                            .filter_map(|(i, c)| (c == '\n').then_some(i + 1))
-                                            .last()
-                                            .unwrap_or(0);
+                                        let mut line = 0;
+                                        let mut start = 0;
+                                        let mut end = 0;
+                                        for (i, c) in body.chars().enumerate() {
+                                            bytes +=
+                                                c.to_lowercase().map(char::len_utf8).sum::<usize>();
+                                            if bytes <= found {
+                                                start = i + 1;
+                                                if c == '\n' {
+                                                    line = start;
+                                                }
+                                            }
+                                            if bytes >= found + query.len() {
+                                                end = i + 1;
+                                                break;
+                                            }
+                                        }
+                                        let shown = serde_json::from_str::<Value>(&item.text)?;
+                                        if shown["next_offset"]
+                                            .as_u64()
+                                            .is_none_or(|n| n as usize >= end)
+                                        {
+                                            continue;
+                                        }
                                         let start = if text_page(body, line)
-                                            .0
-                                            .to_lowercase()
-                                            .contains(query)
+                                            .1
+                                            .is_none_or(|next| next >= end)
                                         {
                                             line
                                         } else {

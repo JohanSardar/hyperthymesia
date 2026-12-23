@@ -6321,3 +6321,47 @@ async fn issue_103_review_search_cursor_preserves_original_range() {
     }
     f.close().await;
 }
+
+#[tokio::test]
+async fn issue_103_review_search_returns_actual_unicode_match() {
+    use hx_server::{mcp::Broker, processing::SensitiveEgress};
+    let f = Fixture::new().await;
+    let mut snapshot = event("review-search-contextual-sigma", 1);
+    let window = hx_store::window_at(snapshot.time.observed_at);
+    snapshot.kind = Kind::new("text.snapshot");
+    let query = "ος";
+    let body = format!(
+        "{}\n{}ΟΣΑ and the actual hit: ΟΣ. Approved. {}",
+        "a".repeat(5000),
+        "b".repeat(4092),
+        "c".repeat(9000)
+    );
+    let match_byte = body.to_lowercase().find(query).unwrap();
+    let match_offset = body[..match_byte].chars().count();
+    assert!(body[match_byte..].starts_with("ΟΣ. Approved."));
+    snapshot.payload = json!({
+        "surface": "example.editor",
+        "source": "accessibility",
+        "text": body,
+        "text_sha256": "a".repeat(64),
+        "completeness": "partial"
+    });
+    let ack = ingest(&f.store, vec![snapshot]).await;
+    assert_eq!(ack.accepted, 1);
+    let broker = Broker::new(
+        f.store.clone(),
+        DisclosurePolicy::default(),
+        SensitiveEgress::Full,
+        window,
+    );
+    let result = broker
+        .call("search", json!({"query": query}))
+        .await
+        .unwrap();
+    let item = &result["evidence"][0];
+    let page: Value = serde_json::from_str(item["text"].as_str().unwrap()).unwrap();
+    let returned = page["text"].as_str().unwrap();
+    assert!(returned.contains("ΟΣ. Approved."));
+    assert_eq!(page["offset"], match_offset);
+    f.close().await;
+}
