@@ -55,11 +55,10 @@ restarts. Locally edited grouping labels apply only on this phone.
 
 ## What moves between devices
 
-- Sharing is opt-in per source. Enabling a source includes existing entries.
-  Visits, significant changes, named region crossings, manual entries and
-  Shortcuts triggers send time, type, title and summary with stable identity.
-  Coordinates and additional fields stay local unless an owner enables
-  detail requests and a particular revision is requested.
+- Sharing is opt-in per source: places and trips, movement, health, Screen
+  Time, Shortcuts and manual entries. Sharing a source sends its existing and
+  future entries with their details, such as coordinates, sleep stages,
+  readings and app use.
 - The paired Mac and its configured AI provider can receive shared summaries
   and approved answers. See the [server disclosure controls](../crates/hx-server/README.md).
   Pausing sharing leaves earlier copies on the Mac. The journal and sensor
@@ -74,9 +73,8 @@ restarts. Locally edited grouping labels apply only on this phone.
   the phone has not answered. Read the same ID again after sync. Follow
   `next_offset` on paginated answers. The Mac never asks the phone to run
   arbitrary queries. A request is scoped to an already shared revision.
-- Health, motion and Screen Time stay on the phone. Sleep and workout changes
-  update automatically when enabled. Health metrics and workout routes load
-  when requested. No reading can mean no data or missing permission.
+- Sleep and workout changes update automatically when enabled. Health metrics
+  and workout routes load when requested. No reading can mean no data or missing permission.
   Screen Time uses an authorization switch under Activity sources. When
   authorized, open the report from Insights. Hourly counts do not establish
   every unlock time. Personal Shortcuts can log selected app transitions.
