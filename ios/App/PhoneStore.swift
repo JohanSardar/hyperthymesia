@@ -6,7 +6,11 @@ final class PhoneStore: ObservableObject {
   static let shared = PhoneStore()
   @Published var day = Date()
   @Published private(set) var entries: [PhoneEntry] = []
-  @Published var status = ""
+  @Published private var currentStatus = ""
+  var status: String {
+    get { [moveError, currentStatus].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ") }
+    set { currentStatus = newValue }
+  }
   @Published var demo = false
   @Published private(set) var connection: Connection?
   @Published private(set) var queue = 0
@@ -43,7 +47,6 @@ final class PhoneStore: ObservableObject {
         } catch {
           let message = "Couldn’t move home. Still using the previous server. " + error.localizedDescription
           moveError = message
-          status = message
         }
       }
     } catch { status = error.localizedDescription }
@@ -222,9 +225,9 @@ final class PhoneStore: ObservableObject {
         }
         guard self.connection == connection else { return }
         lastSync = Date()
-        status = moveError ?? "Sync complete"
+        status = "Sync complete"
       } while more && !Task.isCancelled
-    } catch { if self.connection == connection { status = moveError ?? error.localizedDescription } }
+    } catch { if self.connection == connection { status = error.localizedDescription } }
     await control
   }
   func refs(for entry: PhoneEntry) -> [MacDay.Citation] { citations[entry.id] ?? [] }
