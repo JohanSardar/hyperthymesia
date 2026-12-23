@@ -113,7 +113,9 @@ struct SleepSlice: Codable {
             results[id] = PhoneEvent(
                 id: id, kind: "health.sleep", start: start, end: end,
                 title: duration > 0 ? "\(label) asleep" : "Sleep observation",
-                summary: summary, details: details
+                summary: summary, details: details,
+                measures: [PhoneMeasure(metric: "sleep", value: duration, unit: "s")],
+                timeZone: TimeZone.current.identifier
             )
         }
         return results

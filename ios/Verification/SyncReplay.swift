@@ -52,7 +52,7 @@ import Foundation
     let remaining = try journal.pending(keys)
     precondition(remaining.isEmpty)
     print(
-      "5 sources, 3 authorized summaries (\(payload.count) bytes), shared location details. Restart, stale acknowledgment and repeated upload passed."
+      "5 sources, 3 authorized summaries (\(payload.count) bytes), full location details. Restart, stale acknowledgment and repeated upload passed."
     )
     let moved = try connection.moved(
       to: connection.server.absoluteString.replacingOccurrences(of: "127.0.0.1", with: "localhost"))
@@ -88,7 +88,8 @@ import Foundation
     _ = try cli(detail)
     let requests = try await connection.pending()
     precondition(requests.count == 1)
-    try await connection.answer(requests[0], row: journal.record(requests[0].event_id)!, details: visit.details)
+    let revision = try journal.record(requests[0].event_id)!
+    try await connection.answer(requests[0], row: revision, details: revision.event.details)
     let answer = try cli(detail)
     precondition(String(describing: answer).contains("Latitude"))
     let record = try await connection.cite(.init(id: id, revision_id: nil))

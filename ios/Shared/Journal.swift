@@ -168,7 +168,7 @@ extension PhoneEvent {
     case "shortcut.open", "shortcut.close", "shortcut.event": "shortcut"
     case "manual": "manual"
     case "motion.activity": "motion"
-    case "health.sleep", "health.workout", "health.sample": "health"
+    case "health.sleep", "health.workout", "health.sample", "health.hour": "health"
     case "screen_time.hour": "screen_time"
     default: nil
     }

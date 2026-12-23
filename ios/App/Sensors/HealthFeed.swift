@@ -50,7 +50,7 @@ final class HealthFeed {
     init(store: HKHealthStore, since: Date, save: @escaping ([PhoneEvent]) -> Bool,
          existing: @escaping (String) -> PhoneEvent?, status: @escaping (String) -> Void) {
         self.store = store
-        self.since = since
+        self.since = .distantPast
         self.save = save
         self.existing = existing
         self.status = status
@@ -122,7 +122,7 @@ final class HealthFeed {
         let anchor = try checkpoint.anchor.flatMap {
             try NSKeyedUnarchiver.unarchivedObject(ofClass: HKQueryAnchor.self, from: $0)
         }
-        let interval = HKQuery.predicateForSamples(withStart: since, end: nil)
+        let interval: NSPredicate? = nil
         let predicates: [HKSamplePredicate<HKSample>] = types.sorted { $0.identifier < $1.identifier }
             .map { .sample(type: $0, predicate: interval) }
         let changes = try await HKAnchoredObjectQueryDescriptor(predicates: predicates, anchor: anchor).result(for: store)
@@ -160,6 +160,7 @@ final class HealthFeed {
                 events.append(event)
             }
         }
+        events += try await hourlyTotals(changed: events)
         if sleepChanged {
             events += SleepSlice.revisions(
                 from: SleepSlice.sessions(Array(oldSleep.values)),
@@ -171,6 +172,50 @@ final class HealthFeed {
         checkpoint.anchor = try NSKeyedArchiver.archivedData(withRootObject: changes.newAnchor, requiringSecureCoding: true)
         try SensorCheckpoint.write(checkpoint, "health")
         cached = checkpoint
+    }
+
+    // Ask Apple to merge sources. Recompute the hours touched by inserts AND
+    // deletions before checkpointing, including the full initial anchored read.
+    private func hourlyTotals(changed: [PhoneEvent]) async throws -> [PhoneEvent] {
+        var result = [PhoneEvent]()
+        let byType = Dictionary(grouping: changed) { $0.details["Type"] ?? "" }
+        for (id, samples) in byType {
+            guard let type = HKQuantityType.quantityType(forIdentifier: .init(rawValue: id)),
+                  type.aggregationStyle == .cumulative,
+                  let unit = Self.metrics[type]?.unit ?? units[type],
+                  let first = samples.map(\.start).min(),
+                  let last = samples.map({ $0.end ?? $0.start }).max()
+            else { continue }
+            let anchor = Date(timeIntervalSince1970: 0)
+            let query = HKStatisticsCollectionQuery(quantityType: type, quantitySamplePredicate: nil,
+                options: .cumulativeSum, anchorDate: anchor, intervalComponents: DateComponents(hour: 1))
+            let collection: HKStatisticsCollection = try await withCheckedThrowingContinuation { continuation in
+                query.initialResultsHandler = { _, collection, error in
+                    if let collection { continuation.resume(returning: collection) }
+                    else { continuation.resume(throwing: error ?? SensorError.unavailable) }
+                }
+                store.execute(query)
+            }
+            try Task.checkCancellation()
+            let name = Self.name(type)
+            collection.enumerateStatistics(from: first, to: last.addingTimeInterval(1)) { stats, _ in
+                let key = "health.hour.\(id).\(stats.startDate.wireDate)"
+                guard let quantity = stats.sumQuantity() else {
+                    if var prior = self.existing(key), !prior.deleted {
+                        prior.deleted = true
+                        result.append(prior)
+                    }
+                    return
+                }
+                let number = quantity.doubleValue(for: unit)
+                let measure = PhoneMeasure(metric: id, item: name, category: "hourly",
+                                           value: number, unit: unit.unitString)
+                result.append(PhoneEvent(id: key, kind: "health.hour", start: stats.startDate,
+                    end: stats.endDate, title: name, summary: quantity.description,
+                    details: ["Type": id], measures: [measure], timeZone: TimeZone.current.identifier))
+            }
+        }
+        return result
     }
 
     static func slice(_ sample: HKCategorySample) -> SleepSlice {
@@ -203,21 +248,32 @@ final class HealthFeed {
             id: "health.workout.\(workout.uuid.uuidString)", kind: "health.workout",
             start: workout.startDate, end: workout.endDate,
             title: workout.workoutActivityType.activityTitle,
-            summary: "\(duration) active · \(workout.sourceRevision.source.name)", details: fields
+            summary: "\(duration) active · \(workout.sourceRevision.source.name)", details: fields,
+            measures: [PhoneMeasure(metric: "workout", item: workout.workoutActivityType.activityTitle,
+                                    value: workout.duration, unit: "s")], timeZone: fields["HKTimeZone"] ?? TimeZone.current.identifier
         )
     }
 
     private func reading(_ sample: HKSample) async throws -> PhoneEvent? {
         var fields = Self.origin(sample)
         var title = Self.name(sample.sampleType)
+        var measure = PhoneMeasure(metric: sample.sampleType.identifier, item: title)
         switch sample {
         case let item as HKQuantitySample:
             guard let value = Self.metrics[item.quantityType]?.value(item.quantity) ?? format(item.quantity, item.quantityType)
             else { return nil }
+            if let unit = Self.metrics[item.quantityType]?.unit ?? units[item.quantityType],
+               item.quantity.is(compatibleWith: unit) {
+                measure.value = item.quantity.doubleValue(for: unit)
+                measure.unit = unit.unitString
+                measure.category = item.quantityType.aggregationStyle == .cumulative ? "cumulative_sample" : "sample"
+            }
             title += " \(value)"
             fields["Value"] = value
             if item.count > 1 { fields["Samples"] = String(item.count) }
         case let item as HKCategorySample:
+            measure.value = Double(item.value)
+            measure.unit = "category"
             if let value = HealthTypes.categoryValues[item.categoryType.identifier]?[item.value] {
                 title += " · \(value)"
                 fields["Value"] = value
@@ -227,6 +283,8 @@ final class HealthFeed {
         case let item as HKStateOfMind:
             let labels = item.labels.compactMap { HealthTypes.moodLabels[$0.rawValue] }
             title = (HealthTypes.moodKind[item.kind.rawValue] ?? "State of mind") + (labels.isEmpty ? "" : " · " + labels.joined(separator: ", "))
+            measure.value = item.valence
+            measure.unit = "valence"
             fields["Valence"] = String(item.valence)
             fields["Feeling"] = HealthTypes.moodValence[item.valenceClassification.rawValue]
             fields["Labels"] = labels.joined(separator: ", ")
@@ -257,7 +315,8 @@ final class HealthFeed {
         return PhoneEvent(
             id: "health.sample.\(sample.uuid.uuidString)", kind: "health.sample", start: sample.startDate,
             end: sample.endDate > sample.startDate ? sample.endDate : nil,
-            title: title, summary: sample.sourceRevision.source.name, details: fields
+            title: title, summary: sample.sourceRevision.source.name, details: fields,
+            measures: [measure], timeZone: fields["HKTimeZone"] ?? TimeZone.current.identifier
         )
     }
 

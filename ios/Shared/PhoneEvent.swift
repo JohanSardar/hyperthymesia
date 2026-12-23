@@ -1,5 +1,13 @@
 import Foundation
 
+struct PhoneMeasure: Codable, Equatable, Sendable {
+  var metric: String
+  var item: String?
+  var category: String?
+  var value: Double?
+  var unit: String?
+}
+
 struct PhoneEvent: Codable, Identifiable, Equatable, Sendable {
   var id: String
   var kind: String
@@ -9,6 +17,8 @@ struct PhoneEvent: Codable, Identifiable, Equatable, Sendable {
   var summary: String
   var details: [String: String] = [:]
   var deleted: Bool = false
+  var measures: [PhoneMeasure]?
+  var timeZone: String?
 }
 
 struct PhoneEntry: Identifiable, Equatable {

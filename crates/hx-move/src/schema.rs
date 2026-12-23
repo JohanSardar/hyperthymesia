@@ -64,6 +64,12 @@ pub fn tables() -> Vec<Table> {
             true,
         ),
         Table::new(
+            "measures",
+            "event_id:i ordinal:i metric:s item:s category:s value:r unit:s",
+            "event_id,ordinal",
+            false,
+        ),
+        Table::new(
             "normalized",
             "event_id:i normalizer_version:s payload:j search_text:s",
             "event_id",
