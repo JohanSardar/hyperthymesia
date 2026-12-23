@@ -1382,7 +1382,12 @@ impl Broker {
             if result["truncated"] == true
                 && let Some(object) = result.as_object_mut()
             {
-                object.insert("how_to_get_the_rest".into(), json!(rest_hint(name)));
+                let hint = if name == "read_evidence" && args["phone_detail"] == true {
+                    "Call read_evidence again with the same id, phone_detail: true and offset set to phone.next_offset."
+                } else {
+                    rest_hint(name)
+                };
+                object.insert("how_to_get_the_rest".into(), json!(hint));
             }
         }
         let cut = !failed && result["truncated"] == true;
@@ -1616,7 +1621,9 @@ impl Broker {
                             let total = text.chars().count();
                             detail = json!({"status":"ready","detail":page,"offset":offset,"total_chars":total,"next_offset":(end<total).then_some(end)});
                         }
-                        return Ok(json!({"evidence":self.project(id,&e).await?,"phone":detail}));
+                        return Ok(
+                            json!({"truncated":detail["next_offset"].is_number(),"evidence":self.project(id,&e).await?,"phone":detail}),
+                        );
                     }
                     if e.kind.as_str() == "text.snapshot"
                         && e.payload["text"].is_string()

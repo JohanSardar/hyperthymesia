@@ -6414,3 +6414,74 @@ async fn issue_103_review_search_ignores_unicode_hit_created_by_page_cut() {
         preview_end
     );
 }
+
+#[tokio::test]
+async fn issue_103_review_partial_phone_detail_can_finish_on_last_call() {
+    use hx_server::{mcp::Broker, processing::SensitiveEgress};
+    let f = Fixture::new().await;
+    let mut phone = event("manual.review", 1);
+    let window = hx_store::window_at(phone.time.observed_at);
+    phone.connector_instance = ConnectorInstance::new("ios:review");
+    phone.device = Some(hx_schema::DeviceId::new("review"));
+    phone.kind = Kind::new("phone.activity");
+    phone.operation = Operation::Upsert;
+    phone.revision = Revision::new("r1");
+    phone.payload = json!({"kind":"manual","title":"Note","summary":"Recorded on the phone"});
+    let ack = f
+        .store
+        .ingest(
+            UploadBatch {
+                batch_id: ulid::Ulid::generate(),
+                envelopes: vec![phone],
+            },
+            &Token {
+                prefixes: vec!["ios:review".into()],
+                ..token()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+    sqlx::query("INSERT INTO phone_requests SELECT id,'review',? FROM events")
+        .bind("å".repeat(4096) + "尾")
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    f.store.normalize_window(window).await.unwrap();
+    let broker = Broker::new(
+        f.store.clone(),
+        DisclosurePolicy {
+            phone_sync: true,
+            ..Default::default()
+        },
+        SensitiveEgress::Full,
+        window,
+    );
+    let timeline = broker.call("timeline", json!({})).await.unwrap();
+    let id = &timeline["evidence"][0]["id"];
+    let before = hx_server::mcp::MAX_CALLS - 1;
+    broker.audit.lock().await.total_calls = before;
+    let first = broker
+        .call("read_evidence", json!({"id":id,"phone_detail":true}))
+        .await
+        .unwrap();
+    assert_eq!(first["phone"]["next_offset"], 4096, "{timeline} {first}");
+    assert_eq!(first["truncated"], true);
+    assert!(
+        first["how_to_get_the_rest"]
+            .as_str()
+            .unwrap()
+            .contains("phone_detail")
+    );
+    assert_eq!(broker.audit.lock().await.total_calls, before);
+    let last = broker
+        .call(
+            "read_evidence",
+            json!({"id":id,"phone_detail":true,"offset":4096}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(last["phone"]["detail"], "尾");
+    assert_eq!(broker.audit.lock().await.total_calls, before + 1);
+    f.close().await;
+}
