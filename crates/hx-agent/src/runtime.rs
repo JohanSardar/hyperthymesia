@@ -532,6 +532,7 @@ pub fn run(options: RunOptions) -> Result<()> {
     let mut last_health = Instant::now() - Duration::from_secs(45);
     let mut last_text_at = Instant::now();
     let mut focus: Option<Focus> = None;
+    let mut awaiting_site = false;
     let mut focus_span: Option<Envelope> = None;
     let mut presence_span: Option<Envelope> = None;
     let mut ax_observer: Option<hx_macos_sys::AxObserver> = None;
@@ -851,10 +852,20 @@ pub fn run(options: RunOptions) -> Result<()> {
                 }
             }
             let tick = last_tick.elapsed() >= Duration::from_secs(1);
-            if tick || changed || starting {
+            if tick || changed || starting || awaiting_site {
+                awaiting_site = false;
                 let mut current = hx_macos_sys::frontmost();
                 if let Some(f) = current.as_mut() {
                     let window = ax.window(f, TITLE_WAIT);
+                    // An unanswered poll doesn't establish a change of site.
+                    // Leave the existing visit open, suspend content and ask
+                    // again with a fresh request on the next loop.
+                    awaiting_site = window.is_none()
+                        && crate::policy::sites_active()
+                        && hx_macos_sys::is_browser(&f.bundle_id)
+                        && focus.as_ref().is_some_and(|old| {
+                            old.pid == f.pid && old.bundle_id == f.bundle_id && old.url.is_some()
+                        });
                     let (title, page) = window
                         .map(|(title, page)| (Some(title), page))
                         .unwrap_or_default();
@@ -873,7 +884,9 @@ pub fn run(options: RunOptions) -> Result<()> {
                 let allowed = current
                     .as_ref()
                     .is_some_and(|f| !paused_now && policy.allows_focus(f));
-                if current != focus || (current.is_some() && allowed == policy_gap.is_open()) {
+                if !awaiting_site
+                    && (current != focus || (current.is_some() && allowed == policy_gap.is_open()))
+                {
                     if current.is_none()
                         && let Some(gap) = policy_gap.observe(false, producer.time(), &mut producer)
                     {
@@ -938,6 +951,7 @@ pub fn run(options: RunOptions) -> Result<()> {
                 last_gap_update = Instant::now();
             }
             let content_allowed = switched_on.get()
+                && !awaiting_site
                 && !paused.load(Ordering::Relaxed)
                 && !locked
                 && !sleeping

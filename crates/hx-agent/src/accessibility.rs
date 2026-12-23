@@ -43,7 +43,11 @@ impl Worker {
             while let Ok((focus, reply)) = title_rx.recv() {
                 let title = hx_macos_sys::window_title(&focus);
                 // Two sites can have the very same window title.
-                let url = hx_macos_sys::browser_url(&focus);
+                let url = match hx_macos_sys::poll_browser_url(&focus) {
+                    std::task::Poll::Ready(url) => url,
+                    std::task::Poll::Pending if crate::policy::sites_active() => continue,
+                    std::task::Poll::Pending => None,
+                };
                 let _ = reply.send((title, url));
             }
         });

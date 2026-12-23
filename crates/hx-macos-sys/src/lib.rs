@@ -18,6 +18,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 
@@ -178,14 +179,33 @@ pub fn is_browser(bundle_id: &str) -> bool {
 /// The focused browser window's page address. Reads the window's AXDocument,
 /// then the first web area's AXURL within a small, time-boxed search.
 pub fn browser_url(focus: &Focus) -> Option<String> {
+    match poll_browser_url(focus) {
+        Poll::Ready(url) => url,
+        Poll::Pending => None,
+    }
+}
+/// A busy browser hasn't answered yet. A completed read with no address
+/// (for example, a new tab) is a different observation.
+pub fn poll_browser_url(focus: &Focus) -> Poll<Option<String>> {
     if !is_browser(&focus.bundle_id) || secure_input() {
-        return None;
+        return Poll::Ready(None);
     }
     enable_accessibility(focus);
-    let window = focused_window(focus.pid)?;
-    if let Some(doc) = string_attr(&window, "AXDocument").filter(|d| d.contains("://")) {
-        return Some(doc);
+    let window = match read_focused_window(focus.pid) {
+        Ok(window) => window,
+        Err(AXError::CannotComplete) => return Poll::Pending,
+        Err(_) => return Poll::Ready(None),
+    };
+    let doc = match read_attribute(&window, "AXDocument") {
+        Err(AXError::CannotComplete) => return Poll::Pending,
+        result => result.ok().and_then(|v| v.downcast::<CFString>().ok()),
+    };
+    if let Some(doc) = doc.map(|s| s.to_string()).filter(|d| d.contains("://")) {
+        return Poll::Ready(Some(doc));
     }
+    Poll::Ready(web_area_url(window))
+}
+fn web_area_url(window: CFRetained<AXUIElement>) -> Option<String> {
     let start = std::time::Instant::now();
     let mut queue = std::collections::VecDeque::from([window]);
     let mut seen = 0;
