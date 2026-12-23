@@ -376,6 +376,13 @@ fn catalog(hours: &[Hour]) -> (BTreeSet<String>, BTreeMap<String, String>) {
     (ids, names)
 }
 
+pub async fn known_apps(
+    store: &Store,
+    device: &str,
+) -> Result<(BTreeSet<String>, BTreeMap<String, String>)> {
+    Ok(catalog(&hours(store, device, i64::MAX).await?))
+}
+
 /// Each entry is an actual reported clock hour. Keep the instant as the key:
 /// two records can have the same local hour when clocks move back.
 fn recorded(hours: &[Hour], tz: Tz) -> BTreeMap<NaiveDate, BTreeMap<DateTime<Utc>, DateTime<Utc>>> {

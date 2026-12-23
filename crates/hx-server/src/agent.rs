@@ -6,8 +6,10 @@
 //!
 //! To add a tool: give its module a `tool` and a `run`, then name both in [`Door`].
 mod apps;
+mod blocks;
 mod screen_time;
 
+use crate::control;
 use anyhow::Context;
 use axum::{
     Json, Router,
@@ -57,11 +59,21 @@ async fn open(State(store): State<Store>, request: Request) -> Response {
         );
     };
     let door = async {
-        let Some(token) = store.authenticate(secret).await? else {
+        let (Some(token), Some(name)) = (
+            store.authenticate(secret).await?,
+            store.token_name(secret).await?,
+        ) else {
             return Ok(None);
         };
         let phones = phones(&store).await?;
-        anyhow::Ok(Some((token, Door { store, phones })))
+        anyhow::Ok(Some((
+            token,
+            Door {
+                store,
+                name,
+                phones,
+            },
+        )))
     };
     let door = match door.await {
         Ok(Some((token, door))) if token.has("agent") => door,
@@ -119,7 +131,10 @@ async fn phones(store: &Store) -> anyhow::Result<Vec<Phone>> {
         if phones.iter().any(|p| p.device == device) {
             continue;
         }
-        let zone = iana_time_zone::get_timezone().context("this computer's time zone")?;
+        let zone = match control::load(store, &device).await? {
+            Some(c) => c.time_zone,
+            None => iana_time_zone::get_timezone().context("this computer's time zone")?,
+        };
         let sends_screen_time = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM events WHERE connector_instance=$1 AND source_key GLOB 'screen_time.*')",
         )
@@ -187,6 +202,8 @@ impl From<anyhow::Error> for Fail {
 #[derive(Clone)]
 struct Door {
     store: Store,
+    /// The login's name, such as "Claude Code". The phone shows it.
+    name: String,
     phones: Vec<Phone>,
 }
 
@@ -211,15 +228,24 @@ impl Door {
         }
     }
     fn tools(&self) -> Vec<Tool> {
-        vec![screen_time::tool(&self.phones)]
+        let mut tools = vec![screen_time::tool(&self.phones)];
+        tools.extend(blocks::tools(&self.phones));
+        tools
     }
-    async fn call(&self, input: Value) -> Result<Value, Fail> {
-        let input: screen_time::Input = parse(input)?;
-        let phone = match (&input.device, screen_time::only_phone(&self.phones)) {
-            (None, Some(only)) => only,
-            (name, _) => self.phone(name.as_deref())?,
-        };
-        done(screen_time::run(&self.store, phone, input).await?)
+    async fn call(&self, name: &str, input: Value) -> Result<Value, Fail> {
+        match name {
+            "get_screen_time" => {
+                let input: screen_time::Input = parse(input)?;
+                let phone = match (&input.device, screen_time::only_phone(&self.phones)) {
+                    (None, Some(only)) => only,
+                    (name, _) => self.phone(name.as_deref())?,
+                };
+                done(screen_time::run(&self.store, phone, input).await?)
+            }
+            "block_apps" => done(blocks::block(self, parse(input)?).await?),
+            "unblock_apps" => done(blocks::unblock(self, parse(input)?).await?),
+            _ => done(blocks::status(self, parse(input)?).await?),
+        }
     }
 }
 
@@ -325,7 +351,7 @@ impl ServerHandler for Door {
     fn get_info(&self) -> ServerConfig {
         // Codex reads the first 512 characters on their own, so what matters most is first.
         let mut text = String::from(
-            "Hyperthymesia connects you to the user's iPhone. get_screen_time answers questions about time in apps, categories and websites, pickups and notifications. Coverage includes all reports from the selected phone. If coverage.data is none, answer unknown directly. A different device’s records cannot fill that gap.",
+            "Hyperthymesia connects you to the user's iPhone. get_screen_time answers questions about time in apps, categories and websites, pickups and notifications. Coverage includes all reports from the selected phone. If coverage.data is none, answer unknown directly. A different device’s records cannot fill that gap. block_apps hides apps on the phone and unblock_apps brings them back. Say it worked only when status is confirmed.",
         );
         let names: Vec<&str> = self.phones.iter().map(|p| p.name.as_str()).collect();
         text += &match names.as_slice() {
@@ -373,9 +399,11 @@ impl ServerHandler for Door {
             ));
         }
         let input = Value::Object(request.arguments.unwrap_or_default());
-        Ok(CallToolResponse::Complete(match self.call(input).await {
-            Ok(answer) => CallToolResult::structured(answer),
-            Err(Fail(error)) => CallToolResult::structured_error(json!({"error":error})),
-        }))
+        Ok(CallToolResponse::Complete(
+            match self.call(&request.name, input).await {
+                Ok(answer) => CallToolResult::structured(answer),
+                Err(Fail(error)) => CallToolResult::structured_error(json!({"error":error})),
+            },
+        ))
     }
 }

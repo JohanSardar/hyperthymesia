@@ -64,6 +64,15 @@ fn random_secret() -> Result<String> {
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(hex::encode(bytes))
 }
+/// Optional import manifest of UTC window starts (microseconds). The owner
+/// can still explicitly re-run these windows. New homes have no exclusions.
+pub fn manual_windows() -> Result<Vec<i64>> {
+    let Some(path) = std::env::var_os("HX_MANUAL_WINDOWS") else {
+        return Ok(Vec::new());
+    };
+    Ok(serde_json::from_reader(std::fs::File::open(path)?)?)
+}
+
 pub const WINDOW_SECONDS: i64 = 1800;
 pub const WINDOW_DURATION: Duration = Duration::seconds(WINDOW_SECONDS);
 
@@ -131,6 +140,15 @@ impl Store {
             prefixes: r.get::<sqlx::types::Json<Vec<String>>, _>("prefixes").0,
             scopes: r.get::<sqlx::types::Json<Vec<String>>, _>("scopes").0,
         }))
+    }
+    /// The name this login was created with, such as "Claude Code".
+    pub async fn token_name(&self, secret: &str) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT name FROM device_tokens WHERE hash=$1")
+                .bind(hash(secret.as_bytes()))
+                .fetch_optional(&self.pool)
+                .await?,
+        )
     }
     pub async fn ingest(&self, batch: UploadBatch, token: &Token) -> Result<UploadAck> {
         let mut ack = UploadAck {
@@ -434,10 +452,12 @@ impl Store {
     /// Unchanged failed/deferred input cools down for seven UTC days.
     /// Historical first runs and exhausted 24h passes share this same cap.
     pub async fn schedule_daily_sweep(&self, now: DateTime<Utc>) -> Result<()> {
+        let manual = manual_windows()?;
         let candidate_sql =
             "SELECT w.start_at,w.end_at,w.generation
              FROM windows w LEFT JOIN revisions r ON r.id=w.canonical_revision
              WHERE w.empty_generation IS DISTINCT FROM w.generation
+               AND w.start_at NOT IN (SELECT value FROM json_each($3))
                AND w.end_at+86400000000<=$1
                AND NOT w.dirty AND w.compiled_generation=w.generation
                AND (
@@ -474,6 +494,7 @@ impl Store {
         let candidate = sqlx::query(candidate_sql)
             .bind(Ts::from(now))
             .bind((now.date_naive() - Duration::days(7)).to_string())
+            .bind(sqlx::types::Json(&manual))
             .fetch_optional(&self.pool)
             .await?;
         let Some(selected) = candidate else {
@@ -485,11 +506,12 @@ impl Store {
         // still arbitrate the global daily cap across concurrent schedulers.
         let recheck = candidate_sql.replace(
             "WHERE w.empty_generation",
-            "WHERE w.start_at=$3 AND w.empty_generation",
+            "WHERE w.start_at=$4 AND w.empty_generation",
         );
         let candidate = sqlx::query(sqlx::AssertSqlSafe(recheck))
             .bind(Ts::from(now))
             .bind((now.date_naive() - Duration::days(7)).to_string())
+            .bind(sqlx::types::Json(&manual))
             .bind(start)
             .fetch_optional(&mut *tx)
             .await?;
@@ -529,8 +551,12 @@ impl Store {
             .await?;
         Ok(())
     }
-    /// Empty admission did no provider work; let the next candidate use this day.
-    pub async fn skip_empty_daily_sweep(&self, w: Interval, day: chrono::NaiveDate) -> Result<()> {
+    /// No provider work started, so the next candidate may use this day.
+    pub async fn cancel_unstarted_daily_sweep(
+        &self,
+        w: Interval,
+        day: chrono::NaiveDate,
+    ) -> Result<()> {
         sqlx::query("DELETE FROM daily_sweeps WHERE day=$1 AND start_at=$2 AND NOT started")
             .bind(day.to_string())
             .bind(Ts::from(w.start))

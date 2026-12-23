@@ -157,6 +157,14 @@ impl RunLog {
 
 /// Short, stable codes for what went wrong. The app maps each to words and a fix.
 pub fn problem(error: &anyhow::Error) -> &'static str {
+    // The shared credential is valid but another pass owns its refresh lock.
+    // The surrounding "credential unavailable" context is not a login failure.
+    if matches!(
+        error.downcast_ref::<hx_jobs::Deferred>(),
+        Some(hx_jobs::Deferred::ProviderBusy)
+    ) {
+        return "busy";
+    }
     let text = format!("{error:#}").to_lowercase();
     // A missing or rejected login can arrive as a retry later; it still needs a sign-in.
     if text.contains("login rejected")

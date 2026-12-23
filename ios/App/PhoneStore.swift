@@ -1,43 +1,5 @@
 import Combine
 import Foundation
-import Security
-
-private enum Credentials {
-  static let key: [String: Any] = [
-    kSecClass as String: kSecClassGenericPassword,
-    kSecAttrService as String: "Hyperthymesia", kSecAttrAccount as String: "paired-mac",
-  ]
-
-  static func read() throws -> Connection? {
-    var result: CFTypeRef?
-    let status = SecItemCopyMatching(
-      key.merging([kSecReturnData as String: true]) { _, new in new } as CFDictionary, &result)
-    if status == errSecItemNotFound { return nil }
-    guard status == errSecSuccess, let data = result as? Data else {
-      throw JournalError.invalid("Unlock your phone to load the paired Mac.")
-    }
-    return try JSONDecoder().decode(Connection.self, from: data)
-  }
-  static func save(_ connection: Connection?) throws {
-    let status: OSStatus
-    if let connection {
-      let values: [String: Any] = [
-        kSecValueData as String: try JSONEncoder().encode(connection),
-        kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-      ]
-      let result = SecItemUpdate(key as CFDictionary, values as CFDictionary)
-      status =
-        result == errSecItemNotFound
-        ? SecItemAdd(key.merging(values) { _, new in new } as CFDictionary, nil) : result
-    } else {
-      status = SecItemDelete(key as CFDictionary)
-      if status == errSecItemNotFound { return }
-    }
-    guard status == errSecSuccess else {
-      throw JournalError.invalid("Could not save pairing in Keychain (\(status)).")
-    }
-  }
-}
 
 @MainActor
 final class PhoneStore: ObservableObject {
@@ -64,7 +26,7 @@ final class PhoneStore: ObservableObject {
   private init() {
     do {
       journal = try Journal(url: SensorCheckpoint.path("Journal.sqlite"))
-      connection = try Credentials.read()
+      connection = try KeychainItem.connection.read()
       if let connection {
         sources = Set(
           UserDefaults.standard.stringArray(forKey: connection.device + ".sources") ?? [])
@@ -92,7 +54,7 @@ final class PhoneStore: ObservableObject {
       throw JournalError.invalid("Disconnect the current server first.")
     }
     try journal?.resetDelivery()
-    try Credentials.save(new)
+    try KeychainItem.connection.save(new)
     connection = new
     status = "Paired. Select what to share."
   }
@@ -109,7 +71,8 @@ final class PhoneStore: ObservableObject {
     }
   }
   func disconnect() throws {
-    try Credentials.save(nil)
+    try KeychainItem.connection.save(nil)
+    try PhoneControl.forget()
     sources = []
     allowsDetails = false
     connection = nil
@@ -121,7 +84,7 @@ final class PhoneStore: ObservableObject {
   func reader(_ token: String) throws {
     guard var new = connection else { return }
     new.reader = token.trimmingCharacters(in: .whitespacesAndNewlines)
-    try Credentials.save(new)
+    try KeychainItem.connection.save(new)
     connection = new
     remote.removeAll()
     reload()
@@ -213,6 +176,7 @@ final class PhoneStore: ObservableObject {
     }
     guard let journal, let connection else { return }
     syncing = true
+    async let control: Void = AppBlock.shared.checkIn(connection)
     defer {
       syncing = false
       reload()
@@ -246,6 +210,7 @@ final class PhoneStore: ObservableObject {
         status = "Sync complete"
       } while more && !Task.isCancelled
     } catch { if self.connection == connection { status = error.localizedDescription } }
+    await control
   }
   func refs(for entry: PhoneEntry) -> [MacDay.Citation] { citations[entry.id] ?? [] }
   func cite(_ ref: MacDay.Citation) async throws -> String {
