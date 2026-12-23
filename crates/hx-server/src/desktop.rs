@@ -16,7 +16,7 @@ pub async fn prepare_session(store: &Store, listen: SocketAddr) -> Result<()> {
         && store
             .authenticate(secret)
             .await?
-            .is_some_and(|t| t.has("read_raw"))
+            .is_some_and(|t| t.has("read_raw") && t.has("read_l3") && t.allows(""))
     {
         return Ok(());
     }
@@ -26,15 +26,7 @@ pub async fn prepare_session(store: &Store, listen: SocketAddr) -> Result<()> {
             store.revoke_token(&token.id).await?;
         }
     }
-    let secret = store
-        .create_token(
-            NAME,
-            ["source:", "macos-agent:", "macos-media:", "companion:"]
-                .map(String::from)
-                .to_vec(),
-            vec!["read_raw".into(), "read_l3".into()],
-        )
-        .await?;
+    let secret = store.create_owner_reader(NAME).await?;
     // NamedTempFile is owner-only from creation; replacement is atomic.
     let mut file = tempfile::NamedTempFile::new_in(&store.data_dir)?;
     file.write_all(

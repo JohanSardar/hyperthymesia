@@ -236,7 +236,7 @@ impl Store {
     ) -> Result<Vec<EventRecord>> {
         let order = if after.is_none() { "DESC" } else { "ASC" };
         let mut query = sqlx::QueryBuilder::new(
-            "SELECT id,received_at,envelope FROM events e WHERE id>$1 AND EXISTS(SELECT 1 FROM json_each($2) p WHERE e.connector_instance=p.value OR (substr(e.connector_instance,1,length(p.value))=p.value AND (substr(p.value,-1)=':' OR substr(e.connector_instance,length(p.value)+1,1)=':'))) ORDER BY id ",
+            "SELECT id,received_at,envelope FROM events e WHERE id>$1 AND EXISTS(SELECT 1 FROM json_each($2) p WHERE e.connector_instance=p.value OR (substr(e.connector_instance,1,length(p.value))=p.value AND (p.value='' OR substr(p.value,-1)=':' OR substr(e.connector_instance,length(p.value)+1,1)=':'))) ORDER BY id ",
         );
         query.push(order).push(" LIMIT 100");
         let mut rows = query
@@ -258,10 +258,10 @@ impl Store {
         prefixes: &[String],
     ) -> Result<Value> {
         let (entries, active): (i64, i64) = sqlx::query_as(
-            "SELECT count(*),count(DISTINCT connector_instance) FROM events e WHERE received_at >= $1 AND received_at < $2 AND EXISTS(SELECT 1 FROM json_each($3) p WHERE e.connector_instance=p.value OR (substr(e.connector_instance,1,length(p.value))=p.value AND (substr(p.value,-1)=':' OR substr(e.connector_instance,length(p.value)+1,1)=':')))",
+            "SELECT count(*),count(DISTINCT connector_instance) FROM events e WHERE received_at >= $1 AND received_at < $2 AND EXISTS(SELECT 1 FROM json_each($3) p WHERE e.connector_instance=p.value OR (substr(e.connector_instance,1,length(p.value))=p.value AND (p.value='' OR substr(p.value,-1)=':' OR substr(e.connector_instance,length(p.value)+1,1)=':')))",
         ).bind(Ts::from(start)).bind(Ts::from(end)).bind(sqlx::types::Json(prefixes)).fetch_one(&self.pool).await?;
         let last: Option<Ts> = sqlx::query_scalar(
-            "SELECT max(last_pull_at) FROM sources s WHERE EXISTS(SELECT 1 FROM json_each($1) p WHERE s.connector_instance=p.value OR (substr(s.connector_instance,1,length(p.value))=p.value AND (substr(p.value,-1)=':' OR substr(s.connector_instance,length(p.value)+1,1)=':')))",
+            "SELECT max(last_pull_at) FROM sources s WHERE EXISTS(SELECT 1 FROM json_each($1) p WHERE s.connector_instance=p.value OR (substr(s.connector_instance,1,length(p.value))=p.value AND (p.value='' OR substr(p.value,-1)=':' OR substr(s.connector_instance,length(p.value)+1,1)=':')))",
         ).bind(sqlx::types::Json(prefixes)).fetch_one(&self.pool).await?;
         Ok(
             json!({"entries_today": entries, "active_sources": active, "last_pull_at": last.map(DateTime::<Utc>::from), "start":start, "end":end}),
@@ -303,7 +303,7 @@ impl Store {
     /// prefixes allow (same boundary rule as `Token::allows`). Clients group the
     /// buckets into local days with their own time zone rules.
     pub async fn day_counts(&self, prefixes: &[String]) -> Result<Vec<DayCount>> {
-        sqlx::query_as("SELECT source_start/900000000*900 AS at, count(*) AS records, sum(kind='text.snapshot') AS screen_text, sum(kind='focus.span') AS focus FROM events e WHERE EXISTS(SELECT 1 FROM json_each($1) p WHERE substr(e.connector_instance,1,length(p.value))=p.value AND (length(e.connector_instance)=length(p.value) OR substr(p.value,-1)=':' OR substr(e.connector_instance,length(p.value)+1,1)=':')) GROUP BY at ORDER BY at")
+        sqlx::query_as("SELECT source_start/900000000*900 AS at, count(*) AS records, sum(kind='text.snapshot') AS screen_text, sum(kind='focus.span') AS focus FROM events e WHERE EXISTS(SELECT 1 FROM json_each($1) p WHERE substr(e.connector_instance,1,length(p.value))=p.value AND (length(e.connector_instance)=length(p.value) OR p.value='' OR substr(p.value,-1)=':' OR substr(e.connector_instance,length(p.value)+1,1)=':')) GROUP BY at ORDER BY at")
             .bind(sqlx::types::Json(prefixes)).fetch_all(&self.pool).await
     }
     pub async fn window_states(
