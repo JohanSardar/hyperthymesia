@@ -4,7 +4,7 @@
 //! rests on, because agents read a missing day as "no use" otherwise.
 use super::{Fail, Phone, apps, device_input, device_required, hints, input_schema, output_schema};
 use anyhow::{Context, Result};
-use chrono::{DateTime, Datelike, Days, NaiveDate, Timelike, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use hx_store::Store;
 use rmcp::model::Tool;
@@ -12,10 +12,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
-
-/// Claude Code saves an answer over 50,000 characters to a file instead of showing
-/// it, and Codex shortens one well before that. Rows past this come with a cursor.
-const PAGE_CHARS: usize = 30_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -72,6 +68,7 @@ struct Hour {
     observed: DateTime<Utc>,
     total: Use,
     apps: Vec<(String, String, Use)>,
+    names: BTreeMap<String, String>,
     sites: Vec<(String, Use)>,
     categories: Vec<(String, Use)>,
 }
@@ -239,6 +236,7 @@ fn parse(envelope: &serde_json::Value) -> Result<Hour> {
         observed: at(&time["observed_at"])?,
         total: Use::default(),
         apps: vec![],
+        names: BTreeMap::new(),
         sites: vec![],
         categories: vec![],
     };
@@ -265,10 +263,13 @@ fn parse(envelope: &serde_json::Value) -> Result<Hour> {
         let mut parts = value.splitn(4, " · ");
         let mut next = || parts.next().context("short Screen Time figure");
         if let Some(app) = key.strip_prefix("App: ") {
-            let id = app
+            let (name, id) = app
                 .strip_suffix(')')
                 .and_then(|a| a.rsplit_once(" ("))
-                .map_or(app, |(_, id)| id);
+                .unwrap_or((app, app));
+            if name != id {
+                hour.names.insert(id.into(), name.into());
+            }
             let figure = Use {
                 seconds: count(next()?)?,
                 pickups: count(next()?)?,
@@ -325,46 +326,24 @@ async fn hours(store: &Store, device: &str) -> Result<Vec<Hour>> {
         .collect()
 }
 
-/// A day's recorded stretch, in local minutes from midnight.
-#[derive(Clone, Copy)]
-struct Span {
-    from: u32,
-    to: u32,
-}
-impl Span {
-    fn whole(self) -> bool {
-        self.from == 0 && self.to == 24 * 60
-    }
-    fn touches(self, hour: u32) -> bool {
-        hour * 60 < self.to && (hour + 1) * 60 > self.from
-    }
+fn catalog(hours: &[Hour]) -> (BTreeSet<String>, BTreeMap<String, String>) {
+    let ids = hours
+        .iter()
+        .flat_map(|h| h.apps.iter().map(|(id, ..)| id.clone()))
+        .collect();
+    let names = hours.iter().flat_map(|h| h.names.clone()).collect();
+    (ids, names)
 }
 
-/// What part of each day was recorded. An hour without use leaves no record, so a
-/// day counts as whole unless it borders a day with nothing at all.
-fn spans(hours: &[Hour], tz: Tz) -> BTreeMap<NaiveDate, Span> {
-    let minute = |t: DateTime<Utc>| {
-        let local = t.with_timezone(&tz);
-        (local.date_naive(), local.hour() * 60 + local.minute())
-    };
-    let mut days: BTreeMap<NaiveDate, Span> = BTreeMap::new();
-    for hour in hours {
-        let (day, from) = minute(hour.start);
-        // The phone reads the current hour before it is over.
-        let (end_day, to) = minute(hour.end.min(hour.observed.max(hour.start)));
-        let to = if end_day == day { to } else { 24 * 60 };
-        let span = days.entry(day).or_insert(Span { from, to });
-        span.from = span.from.min(from);
-        span.to = span.to.max(to);
-    }
-    let known: BTreeSet<NaiveDate> = days.keys().copied().collect();
-    for (day, span) in &mut days {
-        if day.pred_opt().is_some_and(|d| known.contains(&d)) {
-            span.from = 0;
-        }
-        if day.succ_opt().is_some_and(|d| known.contains(&d)) {
-            span.to = 24 * 60;
-        }
+/// Each entry is an actual reported clock hour. Keep the instant as the key:
+/// two records can have the same local hour when clocks move back.
+fn recorded(hours: &[Hour], tz: Tz) -> BTreeMap<NaiveDate, BTreeMap<DateTime<Utc>, DateTime<Utc>>> {
+    let mut days = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for h in hours {
+        let day = h.start.with_timezone(&tz).date_naive();
+        days.entry(day)
+            .or_default()
+            .insert(h.start, h.end.min(h.observed));
     }
     days
 }
@@ -392,26 +371,19 @@ pub async fn run(store: &Store, phone: &Phone, input: Input) -> Result<Output, F
     let now = Utc::now().with_timezone(&tz);
     let today = now.date_naive();
     let hours = hours(store, &phone.device).await?;
-    let spans = spans(&hours, tz);
+    let spans = recorded(&hours, tz);
 
     let start = input
         .start_date
         .or_else(|| spans.keys().next().copied())
         .unwrap_or(today);
-    if start > today {
-        return Err(Fail::new(
-            "date_in_future",
-            format!("start_date {start} is in the future. Today on this phone is {today}."),
-        ));
-    }
-    let end = input.end_date.unwrap_or(today);
+    let end = input.end_date.unwrap_or(today.max(start));
     if end < start {
         return Err(Fail::new(
             "dates_reversed",
             format!("end_date {end} is before start_date {start}. Today on this phone is {today}."),
         ));
     }
-    let end = end.min(today);
     let (from_hour, to_hour) = (input.start_hour.unwrap_or(0), input.end_hour.unwrap_or(24));
     if from_hour > 23 || !(1..=24).contains(&to_hour) || from_hour == to_hour {
         return Err(Fail::new(
@@ -444,14 +416,11 @@ pub async fn run(store: &Store, phone: &Phone, input: Input) -> Result<Output, F
             "Apple does not say which app a website was opened in. Use apps or group_by website, not both.",
         ));
     }
-    let seen: BTreeSet<String> = hours
-        .iter()
-        .flat_map(|h| h.apps.iter().map(|(id, ..)| id.clone()))
-        .collect();
+    let (seen, phone_names) = catalog(&hours);
     let (asked, names) = if asked.is_empty() && input.group_by != GroupBy::App {
         (vec![], BTreeMap::new())
     } else {
-        apps::resolve(store, &seen, &asked).await?
+        apps::resolve(store, &seen, &phone_names, &asked).await?
     };
     let wanted =
         (!asked.is_empty()).then(|| asked.iter().map(String::as_str).collect::<BTreeSet<_>>());
@@ -472,47 +441,66 @@ pub async fn run(store: &Store, phone: &Phone, input: Input) -> Result<Output, F
     let mut covered = BTreeSet::new();
     let mut part = vec![];
     let mut missing: Vec<Missing> = vec![];
-    let mut days_asked = 0;
-    let mut day = start;
-    while day <= end {
-        days_asked += 1;
-        match spans.get(&day) {
-            Some(span) if (0..24).any(|h| chosen(h) && span.touches(h)) => {
-                covered.insert(day);
-                let gap =
-                    (0..24).any(|h| chosen(h) && (h * 60 < span.from || (h + 1) * 60 > span.to));
-                if !span.whole() && gap {
-                    part.push(PartDay {
-                        date: day,
-                        recorded_from: clock(span.from),
-                        recorded_to: clock(span.to),
-                    });
-                }
+    let days_asked = (end - start).num_days() as usize + 1;
+    let mut next_day = Some(start);
+    for (&day, reports) in spans.range(start..=end) {
+        let mut ranges: Vec<(u32, u32)> = vec![];
+        for (&instant, &until) in reports {
+            let local = instant.with_timezone(&tz);
+            if !chosen(local.hour()) {
+                continue;
             }
-            _ => match missing.last_mut() {
-                Some(m) if m.to.succ_opt() == Some(day) => m.to = day,
-                _ => missing.push(Missing { from: day, to: day }),
-            },
+            let elapsed = (until - instant).num_seconds().max(0) as u32;
+            let from = local.hour() * 60 + local.minute();
+            let to = from + elapsed.div_ceil(60);
+            match ranges.last_mut() {
+                Some((_, last)) if *last >= from => *last = (*last).max(to),
+                _ => ranges.push((from, to)),
+            }
         }
-        day = day + Days::new(1);
+        if ranges.is_empty() {
+            continue;
+        }
+        covered.insert(day);
+        // A skipped hour has no local instant. A repeated hour has two.
+        let complete = (0..24).filter(|&h| chosen(h)).all(|hour| {
+            let local = tz.from_local_datetime(&day.and_hms_opt(hour, 0, 0).unwrap());
+            [local.earliest(), local.latest()]
+                .into_iter()
+                .flatten()
+                .all(|start| {
+                    reports
+                        .get(&start.to_utc())
+                        .is_some_and(|end| *end - start.to_utc() >= chrono::Duration::hours(1))
+                })
+        });
+        if !complete {
+            part.extend(ranges.into_iter().map(|(from, to)| PartDay {
+                date: day,
+                recorded_from: clock(from),
+                recorded_to: clock(to),
+            }));
+        }
+        if let Some(from) = next_day
+            && from < day
+        {
+            missing.push(Missing {
+                from,
+                to: day.pred_opt().unwrap(),
+            });
+        }
+        next_day = day.succ_opt();
+    }
+    if let Some(from) = next_day
+        && from <= end
+    {
+        missing.push(Missing { from, to: end });
     }
 
     let mut total = Use::default();
     let mut groups: BTreeMap<String, (Use, Option<String>)> = BTreeMap::new();
-    // A recorded day or hour without use of these apps is a real zero.
-    match input.group_by {
-        GroupBy::Day => groups.extend(
-            covered
-                .iter()
-                .map(|d| (d.to_string(), (Use::default(), None))),
-        ),
-        GroupBy::HourOfDay if !covered.is_empty() => groups.extend(
-            (0..24)
-                .filter(|h| chosen(*h) && covered.iter().any(|d| spans[d].touches(*h)))
-                .map(|h| (clock(h * 60), (Use::default(), None))),
-        ),
-        _ => {}
-    }
+    // Each measured hour contributes a row, including a measured zero for a
+    // selected app. Missing hours contribute nothing.
     for hour in &hours {
         let local = hour.start.with_timezone(&tz);
         if !covered.contains(&local.date_naive()) || !chosen(local.hour()) {
@@ -589,7 +577,6 @@ pub async fn run(store: &Store, phone: &Phone, input: Input) -> Result<Output, F
         return Err(Fail::new("bad_limit", "limit must be 1 or more."));
     }
     let mut rows = vec![];
-    let mut size = 0;
     for (key, (u, category)) in groups.into_iter().skip(skip).take(limit) {
         let mut row = Row {
             time: spoken(u.seconds),
@@ -615,10 +602,6 @@ pub async fn run(store: &Store, phone: &Phone, input: Input) -> Result<Output, F
                 row.partly_recorded = part.iter().any(|p| p.date == date).then_some(true);
                 row.date = Some(date);
             }
-        }
-        size += serde_json::to_string(&row).context("row")?.len();
-        if size > PAGE_CHARS && !rows.is_empty() {
-            break;
         }
         rows.push(row);
     }
@@ -650,15 +633,12 @@ pub async fn run(store: &Store, phone: &Phone, input: Input) -> Result<Output, F
         if !missing.is_empty() {
             text += &format!(" No data for {}: unknown, not zero.", list_days(&missing));
         }
-        for p in &part {
-            text += &format!(
-                " {} was recorded only from {} to {}.",
-                p.date, p.recorded_from, p.recorded_to
-            );
+        if !part.is_empty() {
+            text += " Some hours are missing. Totals cover recorded intervals only. See partly_recorded_days.";
         }
         text
     };
-    Ok(Output {
+    let mut answer = Output {
         device: phone.name.clone(),
         time_zone: tz.to_string(),
         now: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
@@ -695,7 +675,27 @@ pub async fn run(store: &Store, phone: &Phone, input: Input) -> Result<Output, F
         rows,
         row_count,
         next_cursor: (next < row_count).then(|| next.to_string()),
-    })
+    };
+    // Claude Code moves answers over 50,000 characters to a file. Count the
+    // complete serialized answer and never split an individual row.
+    const CLIENT_CHARS: usize = 50_000;
+    let mut length = serde_json::to_string(&answer)
+        .context("Screen Time answer")?
+        .chars()
+        .count();
+    while length > CLIENT_CHARS && answer.rows.len() > 1 {
+        let last = answer.rows.pop().unwrap();
+        length -= serde_json::to_string(&last).context("row")?.chars().count() + 1;
+        if let Some(cursor) = &answer.next_cursor {
+            length -= cursor.len();
+        } else {
+            length += r#","next_cursor":"""#.len();
+        }
+        let cursor = (skip + answer.rows.len()).to_string();
+        length += cursor.len();
+        answer.next_cursor = Some(cursor);
+    }
+    Ok(answer)
 }
 
 /// The phone meant when none is named: the only one that has sent Screen Time.
@@ -705,7 +705,9 @@ pub fn only_phone(phones: &[Phone]) -> Option<&Phone> {
 }
 
 pub fn tool(phones: &[Phone]) -> Tool {
-    let mut device = String::from("The phone's name.");
+    let mut device = String::from(
+        "The phone’s name. A number in a phone name can refer to the iPhone model. For example, “on my 13” means iPhone 13.",
+    );
     if phones.len() > 1 {
         if let Some(only) = only_phone(phones) {
             device += &format!(" Leave out for {}.", only.name);
@@ -720,7 +722,7 @@ pub fn tool(phones: &[Phone]) -> Tool {
     };
     Tool::new(
         "get_screen_time",
-        "Read how the user's iPhone was used, from Apple's Screen Time: time in apps, categories and websites, pickups and notifications. Returns totals for the days and hours you choose, already added up. Apps can overlap, so rows may not add up to total.\n\nOne call usually answers a question:\n- Time on Instagram this week: apps [\"com.burbn.instagram\"], start_date Monday's date.\n- Most-used apps after midnight: start_hour 0, end_hour 5.\n- Day with the most pickups: group_by day, sort_by pickups.\n- Bedtime scrolling: start_hour 22, end_hour 2.\n\nRead coverage before answering. Days without data are unknown, not zero, and the user should hear about them.",
+        "Read how the user's iPhone was used, from Apple's Screen Time: time in apps, categories and websites, pickups and notifications. Returns totals for the days and hours you choose, already added up. Apps can overlap, so rows may not add up to total.\n\nOne call usually answers a question:\n- Time on Instagram this week: apps [\"com.burbn.instagram\"], start_date Monday's date.\n- Most-used apps after midnight: start_hour 0, end_hour 5.\n- Day with the most pickups: group_by day, sort_by pickups.\n- Bedtime scrolling: start_hour 22, end_hour 2.\n\nFor a date range, group_by day gives both the total and the daily breakdown in one call. An app filter gives the complete recorded app usage. A website query answers a separate question about browsing. Read coverage before answering. Days without data are unknown, not zero, and the user should hear about them.",
         input_schema(
             json!({
                 "device":device_input(phones, &device),
@@ -731,7 +733,7 @@ pub fn tool(phones: &[Phone]) -> Tool {
                 "apps":{"type":"array","items":{"type":"string"},"description":"Count only these apps. Bundle IDs such as com.burbn.instagram, or names as this tool returns them. Leave out for the whole phone."},
                 "group_by":{"type":"string","enum":["app","category","website","day","hour_of_day"],"description":"What each row is. Default app."},
                 "sort_by":{"type":"string","enum":["time","pickups","notifications","order"],"description":"Largest first, or order for clock order. Default order for day and hour_of_day, time for the rest."},
-                "limit":{"type":"integer","minimum":1,"description":"Most rows to return. Leave out for all."},
+                "limit":{"type":"integer","minimum":1,"description":"Most rows to return. Leave out for all. Follow next_cursor if the answer exceeds Claude Code’s 50,000-character message size."},
                 "cursor":{"type":"string","description":"next_cursor from the last answer, with every other input the same."}
             }),
             required,

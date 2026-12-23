@@ -99,11 +99,13 @@ async fn look_up(ids: &[&String]) -> Result<Vec<(String, Option<String>)>> {
 pub async fn resolve(
     store: &Store,
     seen: &BTreeSet<String>,
+    phone_names: &BTreeMap<String, String>,
     asked: &[String],
 ) -> Result<(Vec<String>, BTreeMap<String, String>), Fail> {
     let mut ids = seen.clone();
-    ids.extend(asked.iter().cloned());
-    let names = names(store, &ids).await?;
+    ids.extend(asked.iter().filter(|s| s.contains('.')).cloned());
+    let mut names = phone_names.clone();
+    names.extend(self::names(store, &ids).await?);
     let mut found: Vec<String> = vec![];
     for text in asked {
         let text = text.trim();
