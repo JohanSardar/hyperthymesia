@@ -387,15 +387,18 @@ pub async fn sync(
             if let Some(off) = value["notify"]["permission_lost"].as_bool() {
                 controls.permission_notices.store(off, Ordering::Relaxed);
             }
+            // The pause and never-record rules in this answer hold before its
+            // switch can turn recording on.
+            let notices = controls.adopt(&value);
             if let Some(enabled) = value["enabled"].as_bool() {
                 heard = true;
-                recording.store(enabled, Ordering::Relaxed);
+                recording.store(enabled, Ordering::Release);
                 controls.with(|s| s.enabled = Some(enabled));
                 controls
                     .server_switch
                     .store(if enabled { 1 } else { 2 }, Ordering::Relaxed);
             }
-            for (id, title, body, target) in controls.adopt(&value) {
+            for (id, title, body, target) in notices {
                 hx_macos_sys::notify(&id, &title, &body, target);
             }
         }

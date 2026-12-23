@@ -474,8 +474,16 @@ pub fn run(options: RunOptions) -> Result<()> {
             )
         }))
     };
+    // The Recording switch as this loop acts on it. It follows `recording` only
+    // together with the pause and the rules that came in the same answer.
+    let switched_on = std::cell::Cell::new(options.dry_run);
     let emit = |envelope: Envelope, reply: Option<mpsc::SyncSender<bool>>| {
-        if options.dry_run {
+        if !switched_on.get() && envelope.kind.as_str() != "collector.health" {
+            if let Some(r) = reply {
+                let _ = r.send(true);
+            }
+            Ok(())
+        } else if options.dry_run {
             let result = (|| -> Result<()> {
                 let mut out = std::io::stdout().lock();
                 serde_json::to_writer(&mut out, &envelope)?;
@@ -545,6 +553,8 @@ pub fn run(options: RunOptions) -> Result<()> {
     // A pause is treated like an excluded app: no app, title, text, clicks,
     // input counts or presence are kept, only the content-free gap marker.
     let mut paused_now = false;
+    let mut recorded = options.dry_run;
+    let mut was_off = false;
     let mut pause_checked = Instant::now() - Duration::from_secs(1);
     let mut granted_now = crate::controls::Granted::default();
     let mut permissions_written: Option<(crate::controls::Granted, Instant)> = None;
@@ -610,6 +620,30 @@ pub fn run(options: RunOptions) -> Result<()> {
                     .filter(|_| granted_now.screen)
                     .or_else(|| menu_upload.clone());
                 onboarding.update(menu, warning.as_deref());
+            }
+            let on = recording.load(Ordering::Acquire);
+            if on != switched_on.replace(on) {
+                pause_checked = Instant::now() - Duration::from_secs(1);
+                if on && !recorded {
+                    recorded = true;
+                    emit(producer.calibration(), None)?;
+                    // What was already open while the switch was being asked for
+                    // counts, unless the switch was off or the answer brought a
+                    // pause or a never-record rule that covers it.
+                    let off = was_off || controls.paused_until().is_some();
+                    if off || focus.as_ref().is_some_and(|f| policy.excludes_native(f)) {
+                        (focus, focus_span) = (None, None);
+                    }
+                    if off {
+                        (presence_span, last_state) = (None, None);
+                    }
+                    for span in [&focus_span, &presence_span].into_iter().flatten() {
+                        emit(span.clone(), None)?;
+                    }
+                }
+            }
+            if !on {
+                was_off = controls.switched_off();
             }
             if pause_checked.elapsed() >= Duration::from_secs(1) {
                 pause_checked = Instant::now();
@@ -889,7 +923,7 @@ pub fn run(options: RunOptions) -> Result<()> {
                 emit_gap(gap)?;
                 last_gap_update = Instant::now();
             }
-            let content_allowed = recording.load(Ordering::Relaxed)
+            let content_allowed = switched_on.get()
                 && !paused.load(Ordering::Relaxed)
                 && !locked
                 && !sleeping
