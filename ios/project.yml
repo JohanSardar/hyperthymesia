@@ -18,10 +18,11 @@ targets:
   Hyperthymesia:
     type: application
     platform: iOS
-    sources: [App, Shared, Usage]
+    sources: [App, Control, Shared, Usage]
     dependencies:
       - package: Ghoul
       - target: UsageReport
+      - target: Notify
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.johansardar.hyperthymesia
@@ -48,6 +49,18 @@ targets:
         CODE_SIGN_ENTITLEMENTS: Report.entitlements
         INFOPLIST_FILE: Report.plist
         INFOPLIST_KEY_CFBundleDisplayName: Usage Report
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+  Notify:
+    type: app-extension
+    platform: iOS
+    sources: [Notify, Control, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.johansardar.hyperthymesia.notify
+        CODE_SIGN_ENTITLEMENTS: Notify.entitlements
+        INFOPLIST_FILE: Notify.plist
+        INFOPLIST_KEY_CFBundleDisplayName: Hyperthymesia
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
 schemes:

@@ -94,6 +94,17 @@ async fn look_up(ids: &[&String]) -> Result<Vec<(String, Option<String>)>> {
         .collect())
 }
 
+/// Every app any phone has reported that Apple has a name for.
+pub async fn named(store: &Store) -> Result<BTreeSet<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT id FROM app_names WHERE name IS NOT NULL")
+            .fetch_all(&store.pool)
+            .await?
+            .into_iter()
+            .collect(),
+    )
+}
+
 /// Turn what an agent wrote into bundle IDs. It may give an ID, or the exact name of an
 /// app in `seen`. Returns the names too.
 pub async fn resolve(
