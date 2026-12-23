@@ -227,7 +227,8 @@ fn run_inner(
                 newest = Some(frame);
             }
             if let Some(frame) = newest {
-                // Recheck native focus immediately before recognizing any frame.
+                // Check the page before retaining the frame. By the OCR tick
+                // the browser may already be back on an allowed site.
                 let mut now = hx_macos_sys::frontmost();
                 if let Some(f) = now.as_mut() {
                     f.title = hx_macos_sys::window_title(f);
@@ -242,6 +243,7 @@ fn run_inner(
                         hx_macos_sys::display_asleep(),
                     )
                     || !policy.allows_focus(&s.focus)
+                    || !crate::policy::current_site_allowed(&s.focus)
                     || !hx_macos_sys::permissions().screen
                 {
                     continue;
