@@ -43,7 +43,7 @@ import Foundation
     precondition(batch.count == 3 && batch[0].event == visit)
     let payload = try JSONSerialization.data(withJSONObject: batch.map(Connection.compact))
     let text = String(decoding: payload, as: UTF8.self)
-    precondition(!text.contains("Latitude") && !text.contains("private"))
+    precondition(text.contains("Latitude") && !text.contains("private"))
     let accepted = try await connection.upload(batch)
     let retry = try await connection.upload(batch)
     precondition(accepted == retry && accepted.count == batch.count)
@@ -52,7 +52,7 @@ import Foundation
     let remaining = try journal.pending(keys)
     precondition(remaining.isEmpty)
     print(
-      "5 sources, 3 authorized summaries (\(payload.count) bytes), 0 raw details. Restart, stale acknowledgment and repeated upload passed."
+      "5 sources, 3 authorized summaries (\(payload.count) bytes), full location details. Restart, stale acknowledgment and repeated upload passed."
     )
     let range = DateInterval(start: start.addingTimeInterval(-1), duration: 3600)
     let day = try await connection.day(range)
@@ -80,7 +80,8 @@ import Foundation
     _ = try cli(detail)
     let requests = try await connection.pending()
     precondition(requests.count == 1)
-    try await connection.answer(requests[0], row: journal.record(requests[0].event_id)!)
+    let revision = try journal.record(requests[0].event_id)!
+    try await connection.answer(requests[0], row: revision, details: revision.event.details)
     let answer = try cli(detail)
     precondition(String(describing: answer).contains("Latitude"))
     let record = try await connection.cite(.init(id: id, revision_id: nil))

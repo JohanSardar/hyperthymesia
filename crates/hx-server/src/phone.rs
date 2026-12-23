@@ -98,6 +98,8 @@ struct Activity {
     /// stages, workout statistics, reading values, sources and devices.
     #[serde(default)]
     details: std::collections::BTreeMap<String, String>,
+    measures: Option<Vec<hx_store::measures::Measure>>,
+    time_zone: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -144,7 +146,7 @@ async fn events(
             payload: if event.deleted {
                 json!({})
             } else {
-                json!({"kind":event.kind,"title":event.title,"summary":event.summary,"end":event.end,"details":event.details})
+                json!({"kind":event.kind,"title":event.title,"summary":event.summary,"end":event.end,"details":event.details,"measures":event.measures,"time_zone":event.time_zone})
             },
             blobs: vec![],
         };
