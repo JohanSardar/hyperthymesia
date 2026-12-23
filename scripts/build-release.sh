@@ -31,9 +31,11 @@ if [[ "${GITHUB_REF:-}" == refs/tags/* && "${GITHUB_REF#refs/tags/}" != "v$versi
 fi
 
 scripts/build-web.sh
-cargo build --locked --release -p hx-server
+cargo build --locked --release -p hx-server -p hx-cli
 mkdir "$work/server"
 cp "$CARGO_TARGET_DIR/release/hx-server" "$work/server/"
+cp "$CARGO_TARGET_DIR/release/hx" "$work/server/"
+cp skills/hyperthymesia/SKILL.md "$work/server/"
 cp LICENSE "$work/server/"
 printf 'https://github.com/JohanSardar/hyperthymesia\ncommit %s\n' "$(git rev-parse HEAD)" > "$work/server/SOURCE"
 cargo about generate --locked --workspace --target "$target" --fail \
@@ -51,6 +53,7 @@ if [[ "$platform" == macos-aarch64 ]]; then
         flags+=(--options runtime --timestamp)
     fi
     codesign "${flags[@]}" "$work/server/hx-server"
+    codesign "${flags[@]}" "$work/server/hx"
     codesign "${flags[@]}" "$work/server/hx-vision-ocr"
     cp "$work/server/"{LICENSE,SOURCE,THIRD-PARTY.txt} "$HX_APP_OUTPUT/Contents/Resources/"
     # Resource notices must be present before the final bundle seal.
@@ -63,7 +66,7 @@ if [[ "$platform" == macos-aarch64 ]]; then
         # Notarize the standalone executables as well as the app. A server tar
         # cannot carry a stapled ticket, but Gatekeeper can retrieve it online.
         ditto -c -k --keepParent "$HX_APP_OUTPUT" "$work/notarize.zip"
-        (cd "$work/server" && zip -j "$work/notarize.zip" hx-server hx-vision-ocr)
+        (cd "$work/server" && zip -j "$work/notarize.zip" hx-server hx hx-vision-ocr)
         xcrun notarytool submit "$work/notarize.zip" --wait \
             --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD"
         xcrun stapler staple "$HX_APP_OUTPUT"
