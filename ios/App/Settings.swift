@@ -65,6 +65,7 @@ struct SettingsView: View {
       VStack(alignment: .leading, spacing: GhoulSpace.medium) {
         Text("Settings").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
         Group {
+          SettingDestination(title: "Control", symbol: "shield.lefthalf.filled") { ControlView() }
           Text("Activity sources").font(.headline).padding(.top, GhoulSpace.medium)
             .accessibilityAddTraits(.isHeader)
           Sources(hub: store.hub)
@@ -258,10 +259,10 @@ private struct Sources: View {
       }
     }
     ScreenTimeSetting()
+    SettingDestination(title: "Screen Time names", symbol: "tag") { ActivityNames() }
     if let status = hub.status["screen_time"] {
       Text(status).font(.footnote).foregroundStyle(.secondary).padding(.leading, 36)
     }
-    BlockedApps()
     SettingDestination(title: "Health metrics", symbol: "waveform.path.ecg") {
       HealthMetricsView(hub: hub)
     }

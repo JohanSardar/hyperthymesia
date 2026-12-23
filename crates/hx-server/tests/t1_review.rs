@@ -1118,3 +1118,133 @@ async fn review_timeline_cursor_keeps_pending_writeup_during_rerun() {
         continued["rows"],
     );
 }
+
+#[tokio::test]
+async fn t4_review_offline_undos_keep_each_apps_order() {
+    let (_dir, _store, router, agent, phone) = setup().await;
+    let a = "com.example.alfa";
+    let b = "com.example.bravo";
+    report(&router, &phone, 0, &[]).await;
+    let block = tool(&router, &agent, "block_apps", json!({"apps":[a,b]})).await;
+    let block_id = block["change_id"].as_i64().unwrap();
+    report(&router, &phone, block_id, &[a, b]).await;
+
+    // The owner undoes A while offline. The agent then unblocks and reblocks A.
+    tool(&router, &agent, "unblock_apps", json!({"apps":[a]})).await;
+    let reblock = tool(&router, &agent, "block_apps", json!({"apps":[a]})).await;
+    let reblock_id = reblock["change_id"].as_i64().unwrap();
+    assert!(reblock_id > block_id);
+
+    // The owner next undoes B and reconnects. Each app keeps its own edit time.
+    let wanted = post(
+        &router,
+        "/v1/phone/phone/control",
+        &phone,
+        json!({
+            "applied":block_id,"blocked":[],"time_zone":"UTC",
+            "by_hand":{"blocked":[],"unblocked":[a,b],"at":"2099-01-01T00:00:00Z",
+                       "times":{(a):"2000-01-01T00:00:00Z",(b):"2099-01-01T00:00:00Z"}}
+        }),
+    )
+    .await;
+    assert_eq!(
+        wanted["blocked"],
+        json!([{"id":a,"name":a}]),
+        "The newer agent change for A should win while the owner's undo of B should persist. Actual: {wanted}"
+    );
+}
+
+#[tokio::test]
+async fn t4_review_retry_remove_follows_original_action() {
+    let (_dir, _store, router, agent, phone) = setup().await;
+    report(&router, &phone, 0, &[]).await;
+    let rule = tool(
+        &router,
+        &agent,
+        "set_screen_time",
+        json!({"settings":{"domains":["example.org"]}}),
+    )
+    .await;
+    let id = rule["change_id"].as_i64().unwrap();
+    let first = tool(&router, &agent, "set_screen_time", json!({"remove":id})).await;
+    assert_eq!(first["status"], "waiting_for_phone", "{first}");
+    let retry = tool(&router, &agent, "set_screen_time", json!({"remove":id})).await;
+    assert_eq!(
+        retry["change_id"], first["change_id"],
+        "Retry after a lost response should follow the same removal. Actual: {retry}"
+    );
+}
+
+#[tokio::test]
+async fn t4_review_unblock_follows_confirmed_clear_all() {
+    let (_dir, _store, router, agent, phone) = setup().await;
+    let app = "com.example.alfa";
+    report(&router, &phone, 0, &[]).await;
+    let first_block = tool(&router, &agent, "block_apps", json!({"apps":[app]})).await;
+    report(
+        &router,
+        &phone,
+        first_block["change_id"].as_i64().unwrap(),
+        &[app],
+    )
+    .await;
+    let first_unblock = tool(&router, &agent, "unblock_apps", json!({"apps":[app]})).await;
+    report(
+        &router,
+        &phone,
+        first_unblock["change_id"].as_i64().unwrap(),
+        &[],
+    )
+    .await;
+    let second_block = tool(&router, &agent, "block_apps", json!({"apps":[app]})).await;
+    let second_block_id = second_block["change_id"].as_i64().unwrap();
+    report(&router, &phone, second_block_id, &[app]).await;
+
+    let clear = tool(&router, &agent, "set_screen_time", json!({"clear":true})).await;
+    let clear_id = clear["change_id"].as_i64().unwrap();
+    assert!(clear_id > second_block_id, "{clear}");
+    let cleared = post(
+        &router,
+        "/v1/phone/phone/control",
+        &phone,
+        json!({"applied":clear_id,"blocked":[],"time_zone":"UTC",
+               "receipts":{(clear_id.to_string()):{"ok":true,"message":"Controls removed."}}}),
+    )
+    .await;
+    assert_eq!(cleared["blocked"], json!([]));
+
+    let now = tool(&router, &agent, "unblock_apps", json!({"apps":[app]})).await;
+    assert_eq!(
+        now["status"], "confirmed",
+        "The phone already confirmed this app as unblocked: {now}"
+    );
+}
+
+#[tokio::test]
+async fn t4_review_unblock_follow_up_detects_reblock_after_pending_clear() {
+    let (_dir, _store, router, agent, phone) = setup().await;
+    let app = "com.example.alfa";
+    report(&router, &phone, 0, &[]).await;
+    let block = tool(&router, &agent, "block_apps", json!({"apps":[app]})).await;
+    report(
+        &router,
+        &phone,
+        block["change_id"].as_i64().unwrap(),
+        &[app],
+    )
+    .await;
+
+    let clear = tool(&router, &agent, "set_screen_time", json!({"clear":true})).await;
+    assert_eq!(clear["status"], "waiting_for_phone", "{clear}");
+    let unblock = tool(&router, &agent, "unblock_apps", json!({"apps":[app]})).await;
+    assert_eq!(unblock["status"], "waiting_for_phone", "{unblock}");
+    let follow = json!({"change_id":unblock["change_id"].as_i64().unwrap()});
+
+    let reblock = tool(&router, &agent, "block_apps", json!({"apps":[app]})).await;
+    assert_eq!(reblock["status"], "waiting_for_phone", "{reblock}");
+    let lookup = tool(&router, &agent, "get_action", follow).await;
+    assert_eq!(
+        lookup["status"], "replaced",
+        "The returned action ID must track the app unblock after a reblock: {lookup}"
+    );
+}

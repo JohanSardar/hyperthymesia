@@ -74,7 +74,18 @@ fn login() -> Result<Option<String>> {
 /// Tell the phone that `version` is ready. Its notification extension fetches the
 /// change and rewrites this text, which shows only when that fails.
 pub async fn wake(to: &PushAddress, version: i64) -> Sent {
-    match send(to, version).await {
+    let (alert, background) = tokio::join!(deliver(to, version, false), deliver(to, version, true));
+    if alert == Sent::Yes || background == Sent::Yes {
+        Sent::Yes
+    } else if alert == Sent::Gone || background == Sent::Gone {
+        Sent::Gone
+    } else {
+        alert
+    }
+}
+
+async fn deliver(to: &PushAddress, version: i64, background: bool) -> Sent {
+    match send(to, version, background).await {
         Ok(sent) => sent,
         Err(e) => {
             tracing::error!("push failed: {e:#}");
@@ -83,7 +94,7 @@ pub async fn wake(to: &PushAddress, version: i64) -> Sent {
     }
 }
 
-async fn send(to: &PushAddress, version: i64) -> Result<Sent> {
+async fn send(to: &PushAddress, version: i64, background: bool) -> Result<Sent> {
     let Some(login) = login()? else {
         return Ok(Sent::NoKey);
     };
@@ -96,27 +107,35 @@ async fn send(to: &PushAddress, version: i64) -> Result<Sent> {
     } else {
         "api.push.apple.com"
     };
-    let answer = HTTP
+    let request = HTTP
         .post(format!("https://{host}/3/device/{}", to.token))
         .bearer_auth(login)
-        .header("apns-topic", &to.topic)
-        .header("apns-push-type", "alert")
-        .header("apns-priority", "10")
-        // The app may apply the change first and show its own notification. The same
-        // identifier makes this one replace it instead of repeating it.
-        .header("apns-collapse-id", format!("control-{version}"))
-        .json(&json!({
-            "aps": {
-                "alert": {
-                    "title": "An agent asked for a change",
-                    "body": "Open Hyperthymesia to apply it.",
+        .header("apns-topic", &to.topic);
+    let request = if background {
+        request
+            .header("apns-push-type", "background")
+            .header("apns-priority", "5")
+            .header("apns-collapse-id", "control-refresh")
+            .json(&json!({"aps":{"content-available":1},"version":version}))
+    } else {
+        request
+            .header("apns-push-type", "alert")
+            .header("apns-priority", "10")
+            // The app may apply the change first and show its own notification. The same
+            // identifier makes this one replace it instead of repeating it.
+            .header("apns-collapse-id", format!("control-{version}"))
+            .json(&json!({
+                "aps": {
+                    "alert": {
+                        "title": "An agent asked for a change",
+                        "body": "Open Hyperthymesia to apply it.",
+                    },
+                    "mutable-content": 1,
                 },
-                "mutable-content": 1,
-            },
-            "version": version,
-        }))
-        .send()
-        .await?;
+                "version": version,
+            }))
+    };
+    let answer = request.send().await?;
     let status = answer.status();
     if status.is_success() {
         return Ok(Sent::Yes);

@@ -282,7 +282,7 @@ pub fn tables() -> Vec<Table> {
         ),
         Table::new(
             "control_log",
-            "id:i device:s kind:s apps:j asked_by:s at:t",
+            "id:i device:s kind:s apps:j asked_by:s at:t payload:j result:j retired_by:i request_id:s",
             "id",
             false,
         ),

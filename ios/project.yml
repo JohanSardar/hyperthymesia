@@ -23,16 +23,18 @@ targets:
       - package: Ghoul
       - target: UsageReport
       - target: Notify
+      - target: Monitor
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.johansardar.hyperthymesia
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_ENTITLEMENTS: Phone.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: App/HealthBridge.h
         INFOPLIST_FILE: Info.plist
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_NSHealthShareUsageDescription: Review your workouts, sleep and activity in your personal health journal.
-        INFOPLIST_KEY_NSHealthUpdateUsageDescription: Hyperthymesia reads Health data for your activity journal. It does not write or change Health data.
+        INFOPLIST_KEY_NSHealthUpdateUsageDescription: Save entries requested by your agents to Apple Health and remove entries saved by Hyperthymesia.
         INFOPLIST_KEY_NSLocationWhenInUseUsageDescription: Identify places you visit in your activity timeline.
         INFOPLIST_KEY_NSLocationAlwaysAndWhenInUseUsageDescription: Record arrivals, departures and trips even when your journal is closed.
         INFOPLIST_KEY_NSMotionUsageDescription: Track movement, walking and exercise in your activity journal.
@@ -60,6 +62,18 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.johansardar.hyperthymesia.notify
         CODE_SIGN_ENTITLEMENTS: Notify.entitlements
         INFOPLIST_FILE: Notify.plist
+        INFOPLIST_KEY_CFBundleDisplayName: Hyperthymesia
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+  Monitor:
+    type: app-extension
+    platform: iOS
+    sources: [Monitor, Control, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.johansardar.hyperthymesia.monitor
+        CODE_SIGN_ENTITLEMENTS: Monitor.entitlements
+        INFOPLIST_FILE: Monitor.plist
         INFOPLIST_KEY_CFBundleDisplayName: Hyperthymesia
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES

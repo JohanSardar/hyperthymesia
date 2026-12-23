@@ -3,7 +3,9 @@ import UserNotifications
 
 /// Gives the server an address to reach this phone at while the app is closed.
 @MainActor
-final class PushRegistration: NSObject, UIApplicationDelegate, @preconcurrency UNUserNotificationCenterDelegate {
+final class PushRegistration: NSObject, UIApplicationDelegate,
+  @preconcurrency UNUserNotificationCenterDelegate
+{
   func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil
@@ -14,24 +16,30 @@ final class PushRegistration: NSObject, UIApplicationDelegate, @preconcurrency U
 
   private static var refreshing = false
 
-  /// iOS runs the extension only for notifications it may show, so without that
-  /// permission there is no address to give.
+  /// Silent pushes also work when the owner has disabled alerts.
   static func refresh() async {
     guard !refreshing, PhoneStore.shared.connection != nil else { return }
     refreshing = true
     defer { refreshing = false }
-    guard await PhoneControl.screenTimeAccess() else { return }
+    UIApplication.shared.registerForRemoteNotifications()
     let center = UNUserNotificationCenter.current()
     if await center.notificationSettings().authorizationStatus == .notDetermined {
       print("Hyperthymesia push: waiting for the iOS notification permission prompt.")
       _ = try? await center.requestAuthorization(options: [.alert])
     }
-    if await center.notificationSettings().authorizationStatus == .authorized {
-      print("Hyperthymesia push: notifications authorized, registering with Apple.")
-      UIApplication.shared.registerForRemoteNotifications()
-    } else {
-      print("Hyperthymesia push: notification alerts not authorized.")
-      await save(nil)
+  }
+
+  func application(
+    _ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+    fetchCompletionHandler completion: @escaping (UIBackgroundFetchResult) -> Void
+  ) {
+    Task { @MainActor in
+      guard let connection = PhoneStore.shared.connection else {
+        completion(.noData)
+        return
+      }
+      await AppBlock.shared.checkIn(connection)
+      completion(AppBlock.shared.note == nil ? .newData : .failed)
     }
   }
 
@@ -75,5 +83,14 @@ final class PushRegistration: NSObject, UIApplicationDelegate, @preconcurrency U
 
   func userNotificationCenter(
     _ center: UNUserNotificationCenter, willPresent notification: UNNotification
-  ) async -> UNNotificationPresentationOptions { [.banner, .list] }
+  ) async -> UNNotificationPresentationOptions {
+    // iOS can present the original alert without running the service extension.
+    // Check in on that path too, and never feed a local notification back in.
+    if notification.request.trigger is UNPushNotificationTrigger,
+      let connection = PhoneStore.shared.connection
+    {
+      Task { await AppBlock.shared.checkIn(connection, notify: false) }
+    }
+    return [.banner, .list]
+  }
 }
