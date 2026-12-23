@@ -29,6 +29,7 @@ pub fn router() -> Router<Store> {
         .route("/v1/phone/{device}/events", post(events))
         .route("/v1/phone/{device}/pending", get(pending))
         .route("/v1/phone/{device}/answer", post(answer))
+        .route("/v1/phone/{device}/control", post(control))
         .layer(axum::middleware::map_response(
             |mut r: Response| async move {
                 r.headers_mut().insert(
@@ -228,6 +229,17 @@ pub async fn request(store: &Store, id: i64) -> Result<Value> {
         Some(None) => json!({"status":"pending","next":"Wait for the next iPhone sync."}),
         Some(Some(detail)) => json!({"status":"ready","detail":detail}),
     })
+}
+
+/// The phone says what is blocked on it and learns what should be.
+async fn control(
+    State(store): State<Store>,
+    Path(device): Path<String>,
+    headers: HeaderMap,
+    Json(report): Json<crate::control::Report>,
+) -> ApiResult<Json<crate::control::Wanted>> {
+    authorize(&store, &headers, &device).await?;
+    Ok(Json(crate::control::report(&store, &device, report).await?))
 }
 
 async fn pending(

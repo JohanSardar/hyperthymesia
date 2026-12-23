@@ -261,6 +261,18 @@ pub fn tables() -> Vec<Table> {
             false,
         ),
         Table::new("app_names", "id:s name:s", "id", false),
+        Table::new(
+            "phone_control",
+            "device:s version:i wanted:j applied_version:i applied_at:t reported:j reported_at:t problem:s time_zone:s push:j",
+            "device",
+            false,
+        ),
+        Table::new(
+            "control_log",
+            "id:i device:s kind:s apps:j asked_by:s at:t",
+            "id",
+            false,
+        ),
     ]
 }
 pub fn target_table(table: &Table) -> Table {
