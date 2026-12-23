@@ -88,7 +88,7 @@ final class SensorHub: NSObject, ObservableObject {
             switch source {
             case "health":
                 guard HKHealthStore.isHealthDataAvailable() else { throw SensorError.unavailable }
-                try await healthStore.requestAuthorization(toShare: [], read: HealthFeed.types)
+                try await HealthWriter.authorize(healthStore, read: HealthFeed.types)
                 enabled[source] = enabled[source] ?? Date()
                 startHealth()
             case "motion":
@@ -204,7 +204,7 @@ final class SensorHub: NSObject, ObservableObject {
         feed.start()
         // Types added in an update need the owner's answer first; returns at once once asked.
         Task {
-            do { try await healthStore.requestAuthorization(toShare: [], read: HealthFeed.types) } catch {
+            do { try await HealthWriter.authorize(healthStore, read: HealthFeed.types) } catch {
                 feed.permissionFailure = "Health permission: \(error.localizedDescription)"
                 print("HXHEALTH", error)
             }

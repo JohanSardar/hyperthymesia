@@ -22,5 +22,5 @@ GhoulAction("Read from Apple Health") { fetch() }
 ToolbarItem { Button("Save") { save() } }
 Button("Save") { save() }.buttonStyle(.borderedProminent)
 SWIFT
-"$check" "$scratch/Allowed.swift" App/*.swift App/*/*.swift Shared/*.swift Usage/*.swift Report/*.swift Vendor/Ghoul/Sources/Ghoul/*.swift
+"$check" "$scratch/Allowed.swift" App/*.swift App/*/*.swift Shared/*.swift Control/*.swift Monitor/*.swift Notify/*.swift Usage/*.swift Report/*.swift Vendor/Ghoul/Sources/Ghoul/*.swift
 echo 'PASS Ghoul Swift controls and all iOS app sources'

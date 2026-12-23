@@ -258,6 +258,7 @@ private struct Sources: View {
       }
     }
     ScreenTimeSetting()
+    SettingDestination(title: "Screen Time names", symbol: "tag") { ActivityNames() }
     if let status = hub.status["screen_time"] {
       Text(status).font(.footnote).foregroundStyle(.secondary).padding(.leading, 36)
     }

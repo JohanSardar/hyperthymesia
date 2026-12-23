@@ -21,18 +21,14 @@ struct Hyperthymesia: App {
         .onReceive(AuthorizationCenter.shared.$authorizationStatus.removeDuplicates()) { _ in
           Task { await PushRegistration.refresh() }
         }
-        .task {
-          // Developer launch commands from a paired Mac: --block id,id or --unblock.
-          let args = ProcessInfo.processInfo.arguments
-          if args.contains("--unblock") { await AppBlock.shared.unblock() }
-          if let i = args.firstIndex(of: "--block"), i + 1 < args.count {
-            await AppBlock.shared.block(Set(args[i + 1].split(separator: ",").map(String.init)))
-          }
-        }
         .onChange(of: phase, initial: true) { _, phase in
           if phase == .active {
             // An unanswered notification prompt must not hold up uploads.
             Task { await PushRegistration.refresh() }
+            Task {
+              await Targets.refresh()
+              if let connection = store.connection { await AppBlock.shared.checkIn(connection) }
+            }
             Task {
               await store.hub.refresh()
               await store.sync()
@@ -44,6 +40,9 @@ struct Hyperthymesia: App {
     }
     .backgroundTask(.appRefresh(Self.refreshID)) {
       await Self.schedule()
+      if let connection = await PhoneStore.shared.connection {
+        await AppBlock.shared.checkIn(connection)
+      }
       await PhoneStore.shared.hub.refresh()
       await PhoneStore.shared.sync()
     }
