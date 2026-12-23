@@ -99,8 +99,9 @@ impl Store {
     }
     pub async fn authenticate(&self, secret: &str) -> Result<Option<Token>> {
         let r =
-            sqlx::query("SELECT prefixes,scopes FROM device_tokens WHERE hash=$1 AND NOT revoked")
+            sqlx::query("SELECT prefixes,scopes FROM device_tokens WHERE hash=$1 AND NOT revoked AND NOT EXISTS (SELECT 1 FROM account_sessions WHERE token_hash=$1 AND expires_at <= $2)")
                 .bind(hash(secret.as_bytes()))
+                .bind(Ts::now())
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(r.map(|r| Token {
@@ -283,6 +284,17 @@ impl Store {
             let text = match e.kind.as_str() {
                 "text.snapshot" | "agent.message" => {
                     e.payload["text"].as_str().unwrap_or("").to_owned()
+                }
+                "phone.activity" => {
+                    let mut text = format!(
+                        "{} {}",
+                        e.payload["title"].as_str().unwrap_or(""),
+                        e.payload["summary"].as_str().unwrap_or("")
+                    );
+                    for (key, value) in e.payload["details"].as_object().into_iter().flatten() {
+                        text.push_str(&format!(" {key} {}", value.as_str().unwrap_or("")));
+                    }
+                    text
                 }
                 "web.visit" => format!(
                     "{} {}",

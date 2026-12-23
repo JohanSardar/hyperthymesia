@@ -29,13 +29,30 @@ pub struct PairCodeInfo {
     pub revoked: bool,
 }
 
+// Domain separation makes a phone pairing code unusable for a Mac or vice versa.
+// Preserve existing Mac hashes, including outstanding codes across an upgrade.
+fn pair_hash(code: &str, phone: bool) -> String {
+    let code = code.to_ascii_lowercase();
+    if phone {
+        hash(format!("ios:{code}").as_bytes())
+    } else {
+        hash(code.as_bytes())
+    }
+}
+
 impl Store {
     pub async fn create_pair_code(&self, name: &str) -> Result<String> {
+        self.create_device_code(name, false).await
+    }
+    pub async fn create_phone_code(&self, name: &str) -> Result<String> {
+        self.create_device_code(name, true).await
+    }
+    async fn create_device_code(&self, name: &str, phone: bool) -> Result<String> {
         ensure!(!name.trim().is_empty(), "a device name is required");
         let code = random_secret()?;
         let mut tx = self.begin_write().await?;
         sqlx::query("INSERT INTO pair_codes(hash,name,expires_at) VALUES($1,$2,$3)")
-            .bind(hash(code.as_bytes()))
+            .bind(pair_hash(&code, phone))
             .bind(name)
             .bind(Ts::from(Utc::now() + Duration::minutes(15)))
             .execute(&mut *tx)
@@ -48,6 +65,17 @@ impl Store {
     /// The unlocked lookup is only a hint: recheck under the writer before
     /// consuming the code or issuing a token. A lost response burns the code.
     pub async fn redeem_pair_code(&self, code: &str, device_id: &str) -> Result<Option<String>> {
+        self.redeem_device_code(code, device_id, false).await
+    }
+    pub async fn redeem_phone_code(&self, code: &str, device_id: &str) -> Result<Option<String>> {
+        self.redeem_device_code(code, device_id, true).await
+    }
+    async fn redeem_device_code(
+        &self,
+        code: &str,
+        device_id: &str,
+        phone: bool,
+    ) -> Result<Option<String>> {
         if code.len() != 64
             || !code.bytes().all(|c| c.is_ascii_hexdigit())
             || device_id.is_empty()
@@ -59,7 +87,7 @@ impl Store {
         {
             return Ok(None);
         }
-        let code_hash = hash(code.to_ascii_lowercase().as_bytes());
+        let code_hash = pair_hash(code, phone);
         let available: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pair_codes WHERE hash=$1 AND used_at IS NULL AND NOT revoked AND expires_at>$2)")
             .bind(&code_hash).bind(Ts::now()).fetch_one(&self.pool).await?;
         if !available {
@@ -75,16 +103,21 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await?;
         let Some(name) = name else { return Ok(None) };
-        let prefixes: Vec<_> = [
-            "macos-agent",
-            "macos-media",
-            "companion:browser",
-            "companion:editor",
-            "companion:shell",
-        ]
-        .into_iter()
-        .map(|namespace| format!("{namespace}:{device_id}"))
-        .collect();
+        let namespaces: &[&str] = if phone {
+            &["ios"]
+        } else {
+            &[
+                "macos-agent",
+                "macos-media",
+                "companion:browser",
+                "companion:editor",
+                "companion:shell",
+            ]
+        };
+        let prefixes: Vec<_> = namespaces
+            .iter()
+            .map(|namespace| format!("{namespace}:{device_id}"))
+            .collect();
         // Exact prefix membership, not starts_with: a legacy namespace-wide
         // token doesn't reserve a device. Any live exact prefix does.
         let claimed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM device_tokens t,json_each(t.prefixes) p WHERE NOT t.revoked AND p.value IN (SELECT value FROM json_each($1)))")
@@ -133,14 +166,34 @@ impl Store {
     /// API keys and paired devices are credentials, not history: a restore keeps
     /// them as they are now, so a Mac paired after the backup keeps uploading and a
     /// key revoked since stays revoked. Runs before the server opens the restored
-    /// state, so it checks no schema version: every version has this table.
+    /// state. Keep account ownership, revocations and session expiry together.
     pub async fn carry_tokens(prior_state: &Path, restored_state: &Path) -> Result<()> {
         let mut prior = readonly(&prior_state.join("core.sqlite")).await?;
         let tokens: Vec<(String, String, String, String, i64)> =
             sqlx::query_as("SELECT hash,name,prefixes,scopes,revoked FROM device_tokens")
                 .fetch_all(&mut prior)
                 .await?;
+        let accounts: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='account_owner' AND type='table')")
+            .fetch_one(&mut prior).await?;
+        let mut sessions: Vec<(String, Option<String>, Option<i64>)> = Vec::new();
+        let mut owner: Option<(String, String)> = None;
+        if accounts {
+            sessions =
+                sqlx::query_as("SELECT token_hash,reader_hash,expires_at FROM account_sessions")
+                    .fetch_all(&mut prior)
+                    .await?;
+            owner = sqlx::query_as(
+                "SELECT issuer,subject FROM account_owner WHERE subject IS NOT NULL",
+            )
+            .fetch_optional(&mut prior)
+            .await?;
+        }
         prior.close().await?;
+        if owner.is_some() || !sessions.is_empty() {
+            // An older snapshot lacks the session table. Never copy expiring
+            // credentials into it as permanent tokens.
+            Self::migrate(restored_state).await?.pool.close().await;
+        }
         let store =
             Self::connect(&restored_state.join("core.sqlite"), SqliteJournalMode::Wal).await?;
         let result = async {
@@ -157,6 +210,14 @@ impl Store {
                 .bind(revoked)
                 .execute(&mut *tx)
                 .await?;
+            }
+            if let Some((issuer,subject))=owner {
+                sqlx::query("INSERT OR REPLACE INTO account_owner(singleton,issuer,subject) VALUES(1,?,?)")
+                    .bind(issuer).bind(subject).execute(&mut *tx).await?;
+            }
+            for (token,reader,expires) in sessions {
+                sqlx::query("INSERT OR REPLACE INTO account_sessions(token_hash,reader_hash,expires_at) VALUES(?,?,?)")
+                    .bind(token).bind(reader).bind(expires).execute(&mut *tx).await?;
             }
             tx.commit().await
         }
@@ -183,6 +244,8 @@ impl Store {
             .await?
             .rows_affected()
             == 1;
+        sqlx::query("UPDATE device_tokens SET revoked=1 WHERE hash=(SELECT reader_hash FROM account_sessions WHERE token_hash=$1)")
+            .bind(id).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(changed)
     }

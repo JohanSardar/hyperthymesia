@@ -30,6 +30,10 @@ pub async fn asset(
             Err(error)
         };
     }
+    serve_asset(path).await
+}
+
+pub(crate) async fn serve_asset(path: String) -> ApiResult<Response> {
     if std::path::Path::new(&path)
         .components()
         .any(|c| !matches!(c, Component::Normal(_)))

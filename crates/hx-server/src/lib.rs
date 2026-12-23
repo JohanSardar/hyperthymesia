@@ -1,4 +1,5 @@
 //! Authenticated ingest, evidence API, and a local, escaped day view.
+pub mod account;
 pub mod admin_api;
 mod agent_sql;
 mod app;
@@ -13,6 +14,7 @@ mod live;
 pub mod mcp;
 mod oauth;
 pub mod ocr;
+pub mod phone;
 mod preferences;
 pub mod processing;
 pub mod pull;
@@ -122,6 +124,8 @@ pub fn router(store: Store, policy: DisclosurePolicy) -> Router {
         .merge(setup_api::router())
         .merge(recording::router())
         .merge(day_api::router())
+        .merge(phone::router())
+        .merge(account::router())
         .merge(connection_api::router())
         .route(
             "/connect/oauth",

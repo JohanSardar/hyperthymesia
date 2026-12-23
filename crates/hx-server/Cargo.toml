@@ -19,6 +19,7 @@ hx-jobs.workspace = true
 hx-compile.workspace = true
 hx-interpret.workspace = true
 anyhow.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
