@@ -422,12 +422,11 @@ owner session refreshes at server startup to include `ios:`. An existing
 manually issued reader without that prefix still cannot see phone evidence
 or entries that depend on it.
 
-Only sync location visits, Shortcut events and manual entries the owner
-chooses to share. HealthKit, Motion & Fitness and Screen Time records stay
-on the phone. Under the default laptop policy the configured model can see
-synced summaries and explicitly requested details, potentially including exact
-location. Set `HX_EGRESS_SENSITIVE=redact` to withhold this content from the
-broker, or `HX_DISCLOSURE=off` to withhold phone activity under the base policy.
+The phone sends only the kinds its owner chose to share: places and trips,
+movement, health, Screen Time, Shortcuts and manual entries. Under the default
+laptop policy the configured model can see synced summaries and explicitly
+requested details, potentially including exact location. Set
+`HX_EGRESS_SENSITIVE=redact` to withhold this content from the broker, or `HX_DISCLOSURE=off` to withhold phone activity under the base policy.
 Custom disclosure files can grant `phone.activity` on `ios:`. Local owner CLI
 access and host bash are outside this model disclosure boundary.
 
