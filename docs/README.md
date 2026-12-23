@@ -10,6 +10,7 @@ or correct model-generated claims.
 - [Mac permissions and pairing](mac-pairing.md)
 - [Guided setup for AI agents](setup-for-agents.md)
 - [Server, authentication, API and disclosure policy](../crates/hx-server/README.md)
+- [Connect Claude Code or Codex to your iPhone's data](../crates/hx-server/README.md#ai-agents)
 - [Provider limitations](provider-limitations.md)
 - [Garbage-collection safety](gc-safety.md)
 - [Legacy PostgreSQL migration](moving-to-sqlite.md)
