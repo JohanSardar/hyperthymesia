@@ -5,6 +5,34 @@
 Captured from every public command's real `--help` with an empty HOME/environment.
 Installer-only server commands are included separately; do not invoke them manually.
 
+## hx
+
+```text
+hx — Hyperthymesia for scripts and agents
+
+hx connect '<one-time link>'       Use HX_TOKEN and HX_URL instead for an existing login
+hx status                           Discover devices, sources and dates
+hx timeline --from DAY --to DAY     End is exclusive. Use --time-zone America/New_York
+hx search WORDS [--field window_title]
+hx screen-time --group-by day --start-date DAY --end-date DAY  (inclusive)
+hx health [MEASURE] [--format summary|records]
+hx records [--kind KIND] [--all]    Follow next_cursor with --cursor or --all
+hx record ID [--blob SHA256] [--all]
+hx block APP... [--device NAME] [--dry-run]
+hx unblock APP... | --all
+hx action [CHANGE_ID]
+hx actions [QUERY]                  List owner controls with parameter descriptions
+hx run NAME [--arguments JSON|-] [--device NAME] [--all]
+hx schema [COMMAND]                 Show the MCP schema, including all named flags
+hx mcp                              Serve Claude Desktop over JSON-RPC stdio
+
+Use --json for compact JSON. With --all each page is one JSON line.
+Use --raw with --all to concatenate export or record fragments.
+Use --input JSON or --input - to supply a complete MCP arguments object.
+Login file defaults to ~/.config/hx/login.json. Override with HX_CONFIG.
+Exit 0 done, 2 usage, 3 login, 4 missing, 5 unconfirmed, 1 other error.
+```
+
 ## hx-server
 
 ```text

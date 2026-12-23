@@ -1102,6 +1102,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hx-cli"
+version = "0.1.0"
+dependencies = [
+ "hx-agent-api",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "hx-compile"
 version = "0.1.0"
 dependencies = [

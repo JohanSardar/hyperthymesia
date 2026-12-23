@@ -17,7 +17,7 @@ Production variable names and their implementation references. See [configuratio
 | `FX_PERMISSION_MODE` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs) |
 | `FX_PROVIDER` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs) |
 | `FX_SOUND` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs) |
-| `HOME` | [crates/hx-agent/src/config.rs](../../crates/hx-agent/src/config.rs), [crates/hx-agent/src/first_run.rs](../../crates/hx-agent/src/first_run.rs), [crates/hx-agent/src/native_messaging.rs](../../crates/hx-agent/src/native_messaging.rs), [crates/hx-agent/src/startup.rs](../../crates/hx-agent/src/startup.rs), [crates/hx-connector-sdk/src/lib.rs](../../crates/hx-connector-sdk/src/lib.rs), [crates/hx-server/src/admin_api.rs](../../crates/hx-server/src/admin_api.rs), [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs), [crates/hx-server/src/guided_setup.rs](../../crates/hx-server/src/guided_setup.rs), [crates/hx-server/src/main.rs](../../crates/hx-server/src/main.rs), [crates/hx-sources/src/host.rs](../../crates/hx-sources/src/host.rs) |
+| `HOME` | [crates/hx-agent/src/config.rs](../../crates/hx-agent/src/config.rs), [crates/hx-agent/src/first_run.rs](../../crates/hx-agent/src/first_run.rs), [crates/hx-agent/src/native_messaging.rs](../../crates/hx-agent/src/native_messaging.rs), [crates/hx-agent/src/startup.rs](../../crates/hx-agent/src/startup.rs), [crates/hx-cli/src/client.rs](../../crates/hx-cli/src/client.rs), [crates/hx-connector-sdk/src/lib.rs](../../crates/hx-connector-sdk/src/lib.rs), [crates/hx-server/src/admin_api.rs](../../crates/hx-server/src/admin_api.rs), [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs), [crates/hx-server/src/guided_setup.rs](../../crates/hx-server/src/guided_setup.rs), [crates/hx-server/src/main.rs](../../crates/hx-server/src/main.rs), [crates/hx-sources/src/host.rs](../../crates/hx-sources/src/host.rs) |
 | `HX_ACCOUNT_ORIGIN` | [crates/hx-server/src/account.rs](../../crates/hx-server/src/account.rs) |
 | `HX_APNS_KEY` | [crates/hx-server/src/push.rs](../../crates/hx-server/src/push.rs) |
 | `HX_APNS_KEY_ID` | [crates/hx-server/src/push.rs](../../crates/hx-server/src/push.rs) |
@@ -25,6 +25,7 @@ Production variable names and their implementation references. See [configuratio
 | `HX_APP` | [crates/hx-server/src/guided_setup.rs](../../crates/hx-server/src/guided_setup.rs) |
 | `HX_APPLE_TOKEN` | [crates/hx-connector-sdk/src/lib.rs](../../crates/hx-connector-sdk/src/lib.rs) |
 | `HX_APP_DIST` | [crates/hx-server/src/app.rs](../../crates/hx-server/src/app.rs) |
+| `HX_CONFIG` | [crates/hx-cli/src/client.rs](../../crates/hx-cli/src/client.rs) |
 | `HX_DISCLOSURE` | [crates/hx-server/src/disclosure.rs](../../crates/hx-server/src/disclosure.rs) |
 | `HX_EGRESS_SENSITIVE` | [crates/hx-server/src/processing.rs](../../crates/hx-server/src/processing.rs) |
 | `HX_FX_BINARY` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs), [scripts/install.sh](../../scripts/install.sh) |
@@ -57,7 +58,8 @@ Production variable names and their implementation references. See [configuratio
 | `HX_SUPABASE_PUBLISHABLE_KEY` | [crates/hx-server/src/account.rs](../../crates/hx-server/src/account.rs) |
 | `HX_SUPABASE_URL` | [crates/hx-server/src/account.rs](../../crates/hx-server/src/account.rs) |
 | `HX_SUPERVISED` | [crates/hx-server/src/admin_api.rs](../../crates/hx-server/src/admin_api.rs) |
-| `HX_TOKEN` | [crates/hx-connector-sdk/src/lib.rs](../../crates/hx-connector-sdk/src/lib.rs) |
+| `HX_TOKEN` | [crates/hx-cli/src/client.rs](../../crates/hx-cli/src/client.rs), [crates/hx-connector-sdk/src/lib.rs](../../crates/hx-connector-sdk/src/lib.rs) |
+| `HX_URL` | [crates/hx-cli/src/client.rs](../../crates/hx-cli/src/client.rs) |
 | `HX_VISION_HELPER` | [crates/hx-visual/src/lib.rs](../../crates/hx-visual/src/lib.rs) |
 | `LANG` | [crates/hx-sources/src/host.rs](../../crates/hx-sources/src/host.rs) |
 | `PATH` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs), [crates/hx-sources/src/host.rs](../../crates/hx-sources/src/host.rs) |
