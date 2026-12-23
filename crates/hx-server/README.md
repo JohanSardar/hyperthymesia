@@ -449,6 +449,33 @@ An owner erase removes matching requests and replies. Source edits and
 tombstones supersede earlier revisions without physically erasing history.
 See the [phone API](../../docs/reference/api.md#phone-sync).
 
+### AI agents
+
+An agent such as Claude Code or Codex connects to `/mcp` and answers questions about
+the iPhone's Screen Time. Give each agent its own login:
+
+    hx-server token create --name "Claude Code" --scopes agent
+
+That login is the only gate. Behind it an agent can use every tool. `hx-server token
+revoke <id>` ends it. Keep the login in an environment variable, here
+`HYPERTHYMESIA_LOGIN`, and use the address the phone is paired with.
+
+Claude Code:
+
+    claude mcp add --scope user --transport http hyperthymesia https://<private-host>/mcp --header "Authorization: Bearer $HYPERTHYMESIA_LOGIN"
+
+Codex:
+
+    codex mcp add hyperthymesia --url https://<private-host>/mcp --bearer-token-env-var HYPERTHYMESIA_LOGIN
+
+Then ask in plain words, such as "which apps do I use most after midnight?" The phone
+must share Screen Time first. An answer says which days have no data. Those days are
+unknown, not zero.
+
+The phone reports apps by ID. The server asks Apple's public app lookup for their names,
+once per app, and sends nothing but the IDs.
+See [how the tools were designed](../../docs/maintainers/agent-access-research.md).
+
 ### Web app and Today
 
 `/app` serves the React build from `app/dist`, including nested client routes.

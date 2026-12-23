@@ -45,6 +45,10 @@ impl Token {
 
 pub use hx_schema::{Rejected, UploadAck, UploadBatch};
 
+/// `agent` is a login for an AI agent. It opens `/mcp`, where it can read and do
+/// everything, and nothing else opens that.
+const SCOPES: [&str; 4] = ["ingest", "read_l3", "read_raw", "agent"];
+
 pub fn hash(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -78,13 +82,11 @@ impl Store {
         prefixes: Vec<String>,
         scopes: Vec<String>,
     ) -> Result<String> {
-        if prefixes.is_empty() || prefixes.iter().any(String::is_empty) {
+        // An agent login reaches everything, so it has no prefixes to name.
+        if prefixes.is_empty() && scopes != ["agent"] || prefixes.iter().any(String::is_empty) {
             bail!("nonempty namespace prefixes required");
         }
-        if scopes
-            .iter()
-            .any(|s| !["ingest", "read_l3", "read_raw"].contains(&s.as_str()))
-        {
+        if scopes.iter().any(|s| !SCOPES.contains(&s.as_str())) {
             bail!("unknown scope");
         }
         let secret = random_secret()?;

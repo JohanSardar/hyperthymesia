@@ -340,13 +340,13 @@ Options:
 ## hx-server token create
 
 ```text
-Usage: hx-server token create [OPTIONS] --name <NAME> --prefix <PREFIX> --scopes <SCOPES>
+Usage: hx-server token create [OPTIONS] --name <NAME> --scopes <SCOPES>
 
 Options:
       --name <NAME>
       --state-dir <STATE_DIR>  Local state folder; required for every command except doctor and version [env: HX_STATE_DIR=]
-      --prefix <PREFIX>
-      --scopes <SCOPES>
+      --prefix <PREFIX>        Which sources the login covers. Not needed for --scopes agent
+      --scopes <SCOPES>        ingest, read_l3, read_raw, or agent for an AI agent that connects to /mcp
   -h, --help                   Print help
 ```
 
