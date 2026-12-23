@@ -9,18 +9,25 @@
 /* Begin PBXBuildFile section */
 		1322CF717ADD733B62435EB6 /* KnownPlacesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A78DD288BC7D853FCD05793 /* KnownPlacesView.swift */; };
 		1C16603F6BDE1E7517B09949 /* PhoneControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E75CDE84DE5903604FB4383 /* PhoneControl.swift */; };
+		1F5C1A0BFD9EAD77DDF75E1E /* Journal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01FDC886206CAE4CE0B36597 /* Journal.swift */; };
+		1FF92865073399845451F625 /* HealthWriter.swift in Sources */ = {isa = PBXBuildFile; fileRef = F65A03CCF6822B2E751D1842 /* HealthWriter.swift */; };
+		261F6E99CD96B581F35E45A0 /* MacDay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 835CA43CA24C2B3CD7938551 /* MacDay.swift */; };
 		27D44919395360A05F18D69C /* Notify.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 96F1FD96C061BD16688640BD /* Notify.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		2B6B35C8C6A835071C053E56 /* HealthMetricsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F313ACA8D51D1E446C5D846 /* HealthMetricsView.swift */; };
+		2FA2A9A789B7216024D4E084 /* ActivityMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D4E04ECB640559B04C12173 /* ActivityMonitor.swift */; };
 		2FBD4AEBFBBDE522FEE0AE8E /* PhoneEvent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AC0DE6F36D585ADC963D729 /* PhoneEvent.swift */; };
 		348CB75BA54DE2ECA16939E0 /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D086CFC5C0875A2D3A45902 /* Keychain.swift */; };
+		3CE2B35098DF272BC6237128 /* Connection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 920D86C9D99FD727190E2DE2 /* Connection.swift */; };
 		3DD3B79D960BD0B11D918B1C /* ScreenTimeFeed.swift in Sources */ = {isa = PBXBuildFile; fileRef = 195B04410561B9C1DDBC5B67 /* ScreenTimeFeed.swift */; };
 		40F6EA948C03667CBE2EA364 /* EntryRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = B80F7CF9A4BE600EFD557C03 /* EntryRow.swift */; };
 		457F22C55C8B6607338C07D4 /* HealthTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4479C2D60FD83F43056F5EB2 /* HealthTypes.swift */; };
 		47A91B47E0AF0F7399071A63 /* Samples.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2BE43478CDD5CCC7DE091E79 /* Samples.swift */; };
 		4B8291065A3801602D050202 /* PhoneControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E75CDE84DE5903604FB4383 /* PhoneControl.swift */; };
+		52601EF8492950CB28A682D8 /* Rules.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4A58AF3D97D2D812923D369 /* Rules.swift */; };
 		55903B4A5053C2FD58FE8C56 /* Activity.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4B27080A783563DB19805B6 /* Activity.swift */; };
 		567D647F88197719D5EE2E37 /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF6C13AE38266C53AAA98A70 /* NotificationService.swift */; };
 		56F681E240357003DAE91755 /* InsightsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69841E14BC2F6ADD86FCC5DE /* InsightsView.swift */; };
+		5A62BD793C91F9F2F7E367B8 /* HealthBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = EA92954380998FEA1569FC9B /* HealthBridge.m */; };
 		5D64AB92BF91F12D9510ADD6 /* Journal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01FDC886206CAE4CE0B36597 /* Journal.swift */; };
 		5F131701111DC4FBE68B0017 /* PairScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = F96F37F5BDB9EDF5B12198D9 /* PairScanner.swift */; };
 		6078B7BDBD69A44704728AD1 /* HealthFeed.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5CF09A9C0B6E541BCAB97DCF /* HealthFeed.swift */; };
@@ -29,16 +36,22 @@
 		6DAEB90DAB587FC2EFBD6A1B /* DayIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE098AD5149E0E7306D4AA59 /* DayIndex.swift */; };
 		7494A30AF2D7539E5836219E /* Report.swift in Sources */ = {isa = PBXBuildFile; fileRef = F99CEE845F24E541BC829A71 /* Report.swift */; };
 		7681774245C0795A1DDBBED7 /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D086CFC5C0875A2D3A45902 /* Keychain.swift */; };
+		7E2E55298E133CFC884A68A2 /* Rules.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4A58AF3D97D2D812923D369 /* Rules.swift */; };
+		85DD5BDFCC4EF379101CE8EE /* PhoneControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E75CDE84DE5903604FB4383 /* PhoneControl.swift */; };
+		8938E312B51D0663BCB8E6C9 /* Monitor.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = E5AB79E123244490D0847B0F /* Monitor.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		8CB16BED3E1B5D61C6E7C721 /* Journal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01FDC886206CAE4CE0B36597 /* Journal.swift */; };
 		8D15337FD5E2A4CA60D75706 /* Settings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 799F802E66B39ED40F535439 /* Settings.swift */; };
 		8D7C0BEFBAAF69B4DB712232 /* Hyperthymesia.swift in Sources */ = {isa = PBXBuildFile; fileRef = 55E6EB8E8D6BA7761884D850 /* Hyperthymesia.swift */; };
 		8FB06BE42818A6E8CDA78423 /* Connection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 920D86C9D99FD727190E2DE2 /* Connection.swift */; };
 		97D8CA022CCC475FC10AF96E /* AppBlock.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB1F8C669D9EFEBABF994833 /* AppBlock.swift */; };
+		9AAAACB55A43491CA6C21B11 /* Rules.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4A58AF3D97D2D812923D369 /* Rules.swift */; };
 		9B27A9F12EA21B5A23BC5A83 /* Marks.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E83216532FC5056726F3CD40 /* Marks.xcassets */; };
 		9B90A8118493ABB77DBD0172 /* PushRegistration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 802E30859D2455846C32DCCF /* PushRegistration.swift */; };
 		A283A41F0309D6DF0D09E639 /* ActivityParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAAF1E17639C1D5B4F30139B /* ActivityParser.swift */; };
 		AFE39BA285870CFD23366BF0 /* SensorHub.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D101A5A20FEA9C8B658E27B /* SensorHub.swift */; };
+		B3A2527363071DBCB15E42D0 /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D086CFC5C0875A2D3A45902 /* Keychain.swift */; };
 		B4677ACD10AFDF0302CA5D7D /* UsageTotals.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A806FE4DAAE885D6228CEC2 /* UsageTotals.swift */; };
+		B717367F0E567F62C5D5ECE7 /* PhoneEvent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AC0DE6F36D585ADC963D729 /* PhoneEvent.swift */; };
 		B88019ECE3C475F424D013B9 /* Activity.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4B27080A783563DB19805B6 /* Activity.swift */; };
 		B88338AB19672C82DD564AE6 /* UsageTotals.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A806FE4DAAE885D6228CEC2 /* UsageTotals.swift */; };
 		C0114DDC9B5E07AB63763D6F /* PhoneStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A145EE284E289278AF1B39FF /* PhoneStore.swift */; };
@@ -51,6 +64,13 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
+		2E4CA2464EB676F40F49D2C2 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 61B635BB9B7311EB222A1D77 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 9E6261904A59BC566E183D66;
+			remoteInfo = Monitor;
+		};
 		3F469610D0618D6AB59310A6 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 61B635BB9B7311EB222A1D77 /* Project object */;
@@ -86,6 +106,7 @@
 			dstSubfolderSpec = 13;
 			files = (
 				27D44919395360A05F18D69C /* Notify.appex in Embed Foundation Extensions */,
+				8938E312B51D0663BCB8E6C9 /* Monitor.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -95,6 +116,7 @@
 /* Begin PBXFileReference section */
 		01FDC886206CAE4CE0B36597 /* Journal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Journal.swift; sourceTree = "<group>"; };
 		0D101A5A20FEA9C8B658E27B /* SensorHub.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SensorHub.swift; sourceTree = "<group>"; };
+		0D4E04ECB640559B04C12173 /* ActivityMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivityMonitor.swift; sourceTree = "<group>"; };
 		0F7745AEAD4E67F56850B557 /* DaybookView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DaybookView.swift; sourceTree = "<group>"; };
 		195B04410561B9C1DDBC5B67 /* ScreenTimeFeed.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenTimeFeed.swift; sourceTree = "<group>"; };
 		2A78DD288BC7D853FCD05793 /* KnownPlacesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KnownPlacesView.swift; sourceTree = "<group>"; };
@@ -119,12 +141,17 @@
 		AA46E8037A2BC71E2604B883 /* ScreenTime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenTime.swift; sourceTree = "<group>"; };
 		AD9FF82B22D5D26F454A0C84 /* Hyperthymesia.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Hyperthymesia.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B80F7CF9A4BE600EFD557C03 /* EntryRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EntryRow.swift; sourceTree = "<group>"; };
+		C4A58AF3D97D2D812923D369 /* Rules.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Rules.swift; sourceTree = "<group>"; };
 		CE098AD5149E0E7306D4AA59 /* DayIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DayIndex.swift; sourceTree = "<group>"; };
+		E5AB79E123244490D0847B0F /* Monitor.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = Monitor.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		E83216532FC5056726F3CD40 /* Marks.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Marks.xcassets; sourceTree = "<group>"; };
+		EA92954380998FEA1569FC9B /* HealthBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = HealthBridge.m; sourceTree = "<group>"; };
 		EF6C13AE38266C53AAA98A70 /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
 		F4B27080A783563DB19805B6 /* Activity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Activity.swift; sourceTree = "<group>"; };
+		F65A03CCF6822B2E751D1842 /* HealthWriter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthWriter.swift; sourceTree = "<group>"; };
 		F96F37F5BDB9EDF5B12198D9 /* PairScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairScanner.swift; sourceTree = "<group>"; };
 		F99CEE845F24E541BC829A71 /* Report.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Report.swift; sourceTree = "<group>"; };
+		FA798A1AAC4D8B40A348CFF0 /* HealthBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = HealthBridge.h; sourceTree = "<group>"; };
 		FAAF1E17639C1D5B4F30139B /* ActivityParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivityParser.swift; sourceTree = "<group>"; };
 		FB1F8C669D9EFEBABF994833 /* AppBlock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppBlock.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -175,6 +202,7 @@
 			children = (
 				8D086CFC5C0875A2D3A45902 /* Keychain.swift */,
 				3E75CDE84DE5903604FB4383 /* PhoneControl.swift */,
+				C4A58AF3D97D2D812923D369 /* Rules.swift */,
 			);
 			path = Control;
 			sourceTree = "<group>";
@@ -198,10 +226,19 @@
 			path = Shared;
 			sourceTree = "<group>";
 		};
+		B881D7093E64D035E6D18E65 /* Monitor */ = {
+			isa = PBXGroup;
+			children = (
+				0D4E04ECB640559B04C12173 /* ActivityMonitor.swift */,
+			);
+			path = Monitor;
+			sourceTree = "<group>";
+		};
 		CB09764BE4FFE923C2DB3AD9 /* Products */ = {
 			isa = PBXGroup;
 			children = (
 				AD9FF82B22D5D26F454A0C84 /* Hyperthymesia.app */,
+				E5AB79E123244490D0847B0F /* Monitor.appex */,
 				96F1FD96C061BD16688640BD /* Notify.appex */,
 				59D956A65A0ED5E2AC0AE652 /* UsageReport.appex */,
 			);
@@ -213,6 +250,7 @@
 			children = (
 				D3164E1553666A91A3A5A72F /* App */,
 				594570956D883EAC9D256297 /* Control */,
+				B881D7093E64D035E6D18E65 /* Monitor */,
 				5AAE9048350CFC4CEC7A1041 /* Notify */,
 				D598853FE8C04A661D9B2EC6 /* Packages */,
 				54D15EDC46C65DD6F9E80CC4 /* Report */,
@@ -226,6 +264,8 @@
 			isa = PBXGroup;
 			children = (
 				FB1F8C669D9EFEBABF994833 /* AppBlock.swift */,
+				FA798A1AAC4D8B40A348CFF0 /* HealthBridge.h */,
+				EA92954380998FEA1569FC9B /* HealthBridge.m */,
 				55E6EB8E8D6BA7761884D850 /* Hyperthymesia.swift */,
 				F96F37F5BDB9EDF5B12198D9 /* PairScanner.swift */,
 				A145EE284E289278AF1B39FF /* PhoneStore.swift */,
@@ -254,6 +294,7 @@
 				5CF09A9C0B6E541BCAB97DCF /* HealthFeed.swift */,
 				6F313ACA8D51D1E446C5D846 /* HealthMetricsView.swift */,
 				4479C2D60FD83F43056F5EB2 /* HealthTypes.swift */,
+				F65A03CCF6822B2E751D1842 /* HealthWriter.swift */,
 				2A78DD288BC7D853FCD05793 /* KnownPlacesView.swift */,
 				195B04410561B9C1DDBC5B67 /* ScreenTimeFeed.swift */,
 				0D101A5A20FEA9C8B658E27B /* SensorHub.swift */,
@@ -279,6 +320,7 @@
 			dependencies = (
 				F807C2DB2B6CAD04EE807718 /* PBXTargetDependency */,
 				BBDCFE051B7D150CE540D57F /* PBXTargetDependency */,
+				50EAE32F5479C0765584B0B5 /* PBXTargetDependency */,
 			);
 			name = Hyperthymesia;
 			packageProductDependencies = (
@@ -322,6 +364,23 @@
 			productReference = 96F1FD96C061BD16688640BD /* Notify.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
+		9E6261904A59BC566E183D66 /* Monitor */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 2EF9BE634D98F30B66881AAD /* Build configuration list for PBXNativeTarget "Monitor" */;
+			buildPhases = (
+				533B96162CBD77804C731E4E /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Monitor;
+			packageProductDependencies = (
+			);
+			productName = Monitor;
+			productReference = E5AB79E123244490D0847B0F /* Monitor.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -338,6 +397,9 @@
 						DevelopmentTeam = "";
 					};
 					566998D0DE669D55B7ABD7C1 = {
+						DevelopmentTeam = "";
+					};
+					9E6261904A59BC566E183D66 = {
 						DevelopmentTeam = "";
 					};
 				};
@@ -360,6 +422,7 @@
 			projectRoot = "";
 			targets = (
 				0A3659FE0E708E7CCCF5A6DC /* Hyperthymesia */,
+				9E6261904A59BC566E183D66 /* Monitor */,
 				566998D0DE669D55B7ABD7C1 /* Notify */,
 				4B269131A68DA5E56DD4DDD0 /* UsageReport */,
 			);
@@ -399,6 +462,22 @@
 				567D647F88197719D5EE2E37 /* NotificationService.swift in Sources */,
 				4B8291065A3801602D050202 /* PhoneControl.swift in Sources */,
 				F7866C86FB48C44E0FA442DC /* PhoneEvent.swift in Sources */,
+				7E2E55298E133CFC884A68A2 /* Rules.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		533B96162CBD77804C731E4E /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				2FA2A9A789B7216024D4E084 /* ActivityMonitor.swift in Sources */,
+				3CE2B35098DF272BC6237128 /* Connection.swift in Sources */,
+				1F5C1A0BFD9EAD77DDF75E1E /* Journal.swift in Sources */,
+				B3A2527363071DBCB15E42D0 /* Keychain.swift in Sources */,
+				261F6E99CD96B581F35E45A0 /* MacDay.swift in Sources */,
+				85DD5BDFCC4EF379101CE8EE /* PhoneControl.swift in Sources */,
+				B717367F0E567F62C5D5ECE7 /* PhoneEvent.swift in Sources */,
+				9AAAACB55A43491CA6C21B11 /* Rules.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -413,9 +492,11 @@
 				6DAEB90DAB587FC2EFBD6A1B /* DayIndex.swift in Sources */,
 				65E177547B9046A769A32CCA /* DaybookView.swift in Sources */,
 				40F6EA948C03667CBE2EA364 /* EntryRow.swift in Sources */,
+				5A62BD793C91F9F2F7E367B8 /* HealthBridge.m in Sources */,
 				6078B7BDBD69A44704728AD1 /* HealthFeed.swift in Sources */,
 				2B6B35C8C6A835071C053E56 /* HealthMetricsView.swift in Sources */,
 				457F22C55C8B6607338C07D4 /* HealthTypes.swift in Sources */,
+				1FF92865073399845451F625 /* HealthWriter.swift in Sources */,
 				8D7C0BEFBAAF69B4DB712232 /* Hyperthymesia.swift in Sources */,
 				56F681E240357003DAE91755 /* InsightsView.swift in Sources */,
 				5D64AB92BF91F12D9510ADD6 /* Journal.swift in Sources */,
@@ -427,6 +508,7 @@
 				2FBD4AEBFBBDE522FEE0AE8E /* PhoneEvent.swift in Sources */,
 				C0114DDC9B5E07AB63763D6F /* PhoneStore.swift in Sources */,
 				9B90A8118493ABB77DBD0172 /* PushRegistration.swift in Sources */,
+				52601EF8492950CB28A682D8 /* Rules.swift in Sources */,
 				47A91B47E0AF0F7399071A63 /* Samples.swift in Sources */,
 				E23B60EE5EAC6662CF74395A /* ScreenTime.swift in Sources */,
 				3DD3B79D960BD0B11D918B1C /* ScreenTimeFeed.swift in Sources */,
@@ -439,6 +521,11 @@
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
+		50EAE32F5479C0765584B0B5 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 9E6261904A59BC566E183D66 /* Monitor */;
+			targetProxy = 2E4CA2464EB676F40F49D2C2 /* PBXContainerItemProxy */;
+		};
 		BBDCFE051B7D150CE540D57F /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = 566998D0DE669D55B7ABD7C1 /* Notify */;
@@ -452,6 +539,25 @@
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
+		2B4849593E7946E5FADCAEB6 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Monitor.entitlements;
+				INFOPLIST_FILE = Monitor.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Hyperthymesia;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.johansardar.hyperthymesia.monitor;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 		2E59CD727A8B39C33118E286 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -462,7 +568,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = Hyperthymesia;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Scan the pairing code displayed by your Mac.";
 				INFOPLIST_KEY_NSHealthShareUsageDescription = "Review your workouts, sleep and activity in your personal health journal.";
-				INFOPLIST_KEY_NSHealthUpdateUsageDescription = "Hyperthymesia reads Health data for your activity journal. It does not write or change Health data.";
+				INFOPLIST_KEY_NSHealthUpdateUsageDescription = "Save entries requested by your agents to Apple Health and remove entries saved by Hyperthymesia.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Sync approved entries with your paired Hyperthymesia Mac.";
 				INFOPLIST_KEY_NSLocationAlwaysAndWhenInUseUsageDescription = "Record arrivals, departures and trips even when your journal is closed.";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Identify places you visit in your activity timeline.";
@@ -475,6 +581,7 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.johansardar.hyperthymesia;
 				SDKROOT = iphoneos;
+				SWIFT_OBJC_BRIDGING_HEADER = App/HealthBridge.h;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
@@ -569,7 +676,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = Hyperthymesia;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Scan the pairing code displayed by your Mac.";
 				INFOPLIST_KEY_NSHealthShareUsageDescription = "Review your workouts, sleep and activity in your personal health journal.";
-				INFOPLIST_KEY_NSHealthUpdateUsageDescription = "Hyperthymesia reads Health data for your activity journal. It does not write or change Health data.";
+				INFOPLIST_KEY_NSHealthUpdateUsageDescription = "Save entries requested by your agents to Apple Health and remove entries saved by Hyperthymesia.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Sync approved entries with your paired Hyperthymesia Mac.";
 				INFOPLIST_KEY_NSLocationAlwaysAndWhenInUseUsageDescription = "Record arrivals, departures and trips even when your journal is closed.";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Identify places you visit in your activity timeline.";
@@ -582,6 +689,7 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.johansardar.hyperthymesia;
 				SDKROOT = iphoneos;
+				SWIFT_OBJC_BRIDGING_HEADER = App/HealthBridge.h;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
@@ -674,6 +782,25 @@
 			};
 			name = Debug;
 		};
+		95D60BB6D01FF7E89A798184 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Monitor.entitlements;
+				INFOPLIST_FILE = Monitor.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Hyperthymesia;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.johansardar.hyperthymesia.monitor;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
 		9C5DAEF2350FFDBE3066F9F9 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -719,6 +846,15 @@
 			buildConfigurations = (
 				8DD72E69C131956CD02B1FB4 /* Debug */,
 				9C5DAEF2350FFDBE3066F9F9 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		2EF9BE634D98F30B66881AAD /* Build configuration list for PBXNativeTarget "Monitor" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				95D60BB6D01FF7E89A798184 /* Debug */,
+				2B4849593E7946E5FADCAEB6 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

@@ -101,3 +101,35 @@ private struct ScreenTimeReport: View {
         }
     }
 }
+
+// Outside Apple's direct data access regions a picker token is opaque. The name
+// attached here lets an agent refer to the same selection without receiving it.
+struct ActivityNames: View {
+    @State private var selection = FamilyActivitySelection()
+    @State private var name = ""
+    @State private var message: String?
+    var body: some View {
+        VStack(alignment:.leading,spacing:GhoulSpace.medium) {
+            Text("Name an app, category or website for Screen Time limits and shields when Apple keeps its identity private.")
+                .foregroundStyle(GhoulColor.secondary)
+            TextField("App ID, category name or domain",text:$name)
+                .textFieldStyle(.roundedBorder).textInputAutocapitalization(.never).autocorrectionDisabled()
+            FamilyActivityPicker(selection:$selection)
+            GhoulAction("Save name") {
+                do {
+                    var targets = try Targets.item.read() ?? Targets()
+                    let key = name.lowercased()
+                    if let app = selection.applicationTokens.first {targets.applications[key] = app}
+                    if let group = selection.categoryTokens.first {targets.categories[key] = group}
+                    if let site = selection.webDomainTokens.first {targets.domains[key] = site}
+                    try Targets.item.save(targets)
+                    message = "Saved \(name)."
+                    name = ""
+                    selection = FamilyActivitySelection()
+                    if let connection = PhoneStore.shared.connection {Task {await AppBlock.shared.checkIn(connection)}}
+                } catch {message = error.localizedDescription}
+            }.disabled(name.isEmpty || selection.applicationTokens.count + selection.categoryTokens.count + selection.webDomainTokens.count != 1)
+            if let message {Text(message).font(.footnote)}
+        }.padding().navigationTitle("Screen Time names").navigationBarTitleDisplayMode(.inline)
+    }
+}

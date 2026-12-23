@@ -10,7 +10,9 @@
 	<true/>
 	<key>com.apple.developer.healthkit.background-delivery</key>
 	<true/>
-	<key>keychain-access-groups</key>
+	<key>com.apple.security.application-groups</key>
+    <array><string>group.com.johansardar.hyperthymesia</string></array>
+    <key>keychain-access-groups</key>
 	<array>
 		<string>$(AppIdentifierPrefix)com.johansardar.hyperthymesia</string>
 	</array>
