@@ -9,8 +9,10 @@ additive fields may appear. Do not depend on dashboard form internals.
 Use `Authorization: Bearer TOKEN`, or the dashboard's `hx_token` cookie.
 `read_raw` also permits reader operations. All reader operations enforce literal
 connector namespaces. A dashboard login verifies the supplied token and sets an
-HttpOnly, SameSite Strict cookie for twelve hours. Token creation, listing and
-revocation are CLI commands, not HTTP endpoints.
+HttpOnly, SameSite Strict cookie for twelve hours. For optional owner sign-in see [Hyperthymesia accounts](../../accounts/README.md).
+The public account configuration contains a publishable key. The session endpoint
+exchanges a destination-bound ticket for a browser cookie or phone credentials.
+The logout endpoint revokes the current account session and its linked reader.
 
 Errors normally contain `{"error":"message"}`: 400 invalid input, 401 missing or
 invalid credentials, 403 missing scope, 404 absent/out-of-namespace evidence.
@@ -49,6 +51,28 @@ The canonical transport types are in
 [core kinds](../../crates/hx-schema/src/kinds.rs), and
 [server handlers](../../crates/hx-server/src/lib.rs). JSON schemas and tests
 check the envelope/companion contracts. See the [complete route inventory](routes.md).
+
+## Phone sync
+
+Pair with an iOS-specific link from `hx-server pair --phone`. The remaining
+routes require an ingest bearer authorized for `ios:{device}`. Use a separate
+reader token for day history and citations. Responses use `Cache-Control: no-store`.
+
+| Route | Request | Result |
+| --- | --- | --- |
+| POST `/v1/phone/pair` | `code`, `device_id` | `token` or 410 on refusal |
+| POST `/v1/phone/{device}/events` | `events` array of summaries | `accepted` array of event IDs, including idempotent retries |
+| GET `/v1/phone/{device}/pending` | No body | `requests` array of `id`, `event_id`, `revision` |
+| POST `/v1/phone/{device}/answer` | Request `id` and string `detail` | `status: ready` or 409 if stale, mismatched or already answered differently |
+
+Each summary has stable string `id`, immutable string `revision`, `kind`
+(`location`, `shortcut` or `manual`), `start`, optional `end`, `observed_at`,
+`title`, `summary` and optional boolean `deleted`. Times are RFC3339. Use
+increasing observation times for revisions and replay an identical revision
+on retry. If omitted, observation time defaults to server receipt. Detail
+is requested by evidence ID through the [CLI or window broker](../../crates/hx-server/README.md#iphone).
+A raw-owner `GET /v1/cite/{id}` includes an already cached answer as
+`record.phone_detail` without enqueuing work.
 
 ## Source administration
 

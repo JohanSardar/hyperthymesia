@@ -692,9 +692,7 @@ async fn login_link(store: &Store) -> Result<String> {
     let secret = store
         .create_token(
             DASHBOARD_TOKEN,
-            ["source:", "macos-agent:", "macos-media:", "companion:"]
-                .map(String::from)
-                .to_vec(),
+            crate::desktop::OWNER_PREFIXES.map(String::from).to_vec(),
             vec!["read_raw".into(), "read_l3".into()],
         )
         .await?;

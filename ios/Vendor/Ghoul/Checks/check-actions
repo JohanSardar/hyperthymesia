@@ -1,0 +1,4 @@
+#!/bin/bash
+set -euo pipefail
+lib="$(dirname "$(xcrun -f swiftc)")/../lib/swift/host"
+xcrun swift -I "$lib" -L "$lib" -Xlinker -rpath -Xlinker "$lib" "$(dirname "$0")/Actions.swift" "$@"

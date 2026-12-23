@@ -92,6 +92,8 @@ enum Command {
         #[command(subcommand)]
         command: TokenCommand,
     },
+    /// Authorize the first Hyperthymesia account to claim this server.
+    AccountLink,
     /// Print a single-use pairing link, valid for 15 minutes.
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Pair {
@@ -101,6 +103,24 @@ enum Command {
         url: String,
         #[arg(long, required = true)]
         name: Option<String>,
+        /// Issue an iOS-only ingest credential instead of a Mac credential.
+        #[arg(long)]
+        phone: bool,
+    },
+    /// List phone activity for an interval, or request detail for one evidence ID.
+    Phone {
+        #[arg(
+            long,
+            requires = "to",
+            required_unless_present = "detail",
+            conflicts_with = "detail"
+        )]
+        from: Option<DateTime<Utc>>,
+        #[arg(long, requires = "from")]
+        to: Option<DateTime<Utc>>,
+        /// Queue or read one current event. Pending means wait for phone sync.
+        #[arg(long)]
+        detail: Option<i64>,
     },
     /// Set up this computer: pair the Mac app, guide the few steps only you can
     /// do (macOS permissions, model sign-in), then open the dashboard signed in.
@@ -404,6 +424,7 @@ async fn main() -> Result<()> {
                     scopes,
                 },
         } => println!("{}", store.create_token(&name, prefix, scopes).await?),
+        Command::AccountLink => println!("{}", hx_server::account::link(&store).await?),
         Command::Token {
             command: TokenCommand::List,
         } => {
@@ -442,6 +463,7 @@ async fn main() -> Result<()> {
             command: None,
             url,
             name,
+            phone,
         } => {
             let server =
                 url::Url::parse(&url).map_err(|_| anyhow::anyhow!("invalid server URL"))?;
@@ -463,14 +485,30 @@ async fn main() -> Result<()> {
                     "pairing requires a server URL with HTTPS (or loopback HTTP), without credentials, query or fragment"
                 );
             }
-            let code = store
-                .create_pair_code(&name.context("--name is required")?)
-                .await?;
+            let name = name.context("--name is required")?;
+            let code = if phone {
+                store.create_phone_code(&name).await?
+            } else {
+                store.create_pair_code(&name).await?
+            };
             let mut link = url::Url::parse("hyperthymesia://pair")?;
             link.query_pairs_mut()
                 .append_pair("server", server.as_str().trim_end_matches('/'))
                 .append_pair("code", &code);
             println!("{link}");
+        }
+        Command::Phone { from, to, detail } => {
+            let out = if let Some(id) = detail {
+                hx_server::phone::request(&store, id).await?
+            } else {
+                hx_server::phone::summaries(
+                    &store,
+                    from.context("--from required")?,
+                    to.context("--to required")?,
+                )
+                .await?
+            };
+            println!("{out}");
         }
         Command::Gc => unreachable!("gc is refused before opening the store"),
         Command::Setup {

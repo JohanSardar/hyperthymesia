@@ -397,7 +397,9 @@ impl Broker {
         // Project the readable union first. Duplicated raw OCR geometry and AX
         // text must not crowd the actual screen content out of the packet.
         let screen_text = e.kind.as_str() == "text.snapshot" && e.payload.get("ocr").is_some();
-        let text = if screen_text {
+        let text = if e.kind.as_str() == "phone.activity" {
+            json!({"device":e.device,"start":e.time.source_start,"activity":e.payload,"operation":e.operation}).to_string()
+        } else if screen_text {
             json!({"connector_instance":e.connector_instance,"time":e.time,
                 "app_bundle_id":e.payload["app_bundle_id"],"window_title":e.payload["window_title"],
                 "text":e.payload["text"],"completeness":e.payload["completeness"],
@@ -1292,6 +1294,22 @@ impl Broker {
                     )
                 } else {
                     let e: Envelope = serde_json::from_value(value["envelope"].clone())?;
+                    if args["phone_detail"] == true {
+                        ensure!(
+                            e.kind.as_str() == "phone.activity"
+                                && e.connector_instance.as_str().starts_with("ios:"),
+                            "phone activity required"
+                        );
+                        let mut detail = crate::phone::request(&self.store, id).await?;
+                        if let Some(text) = detail["detail"].as_str() {
+                            let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+                            let page: String = text.chars().skip(offset).take(4096).collect();
+                            let end = offset.saturating_add(page.chars().count());
+                            let total = text.chars().count();
+                            detail = json!({"status":"ready","detail":page,"offset":offset,"total_chars":total,"next_offset":(end<total).then_some(end)});
+                        }
+                        return Ok(json!({"evidence":self.project(id,&e).await?,"phone":detail}));
+                    }
                     if e.kind.as_str() == "text.snapshot" && e.payload.get("ocr").is_some() {
                         let offset = args["offset"].as_u64().unwrap_or(0) as usize;
                         let text = e.payload["text"].as_str().unwrap_or_default();
