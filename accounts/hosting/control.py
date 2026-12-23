@@ -548,9 +548,17 @@ class Host:
                         or request.method == "DELETE"
                         or (
                             request.path == "/mcp"
-                            and request.headers.get("Mcp-Method")
-                            in (None, "tools/call")
-                            and request.headers.get("Mcp-Name") in (None, "run_action")
+                            and (
+                                # Earlier MCP versions do not validate routing headers.
+                                request.headers.get("MCP-Protocol-Version", "")
+                                < "2026-07-28"
+                                or (
+                                    request.headers.get("Mcp-Method")
+                                    in (None, "tools/call")
+                                    and request.headers.get("Mcp-Name")
+                                    in (None, "run_action")
+                                )
+                            )
                         )
                     )
                 ):
