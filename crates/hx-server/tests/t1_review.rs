@@ -361,3 +361,118 @@ async fn omitted_limit_does_not_impose_a_hidden_row_limit() {
     }
     assert_eq!(first, 800);
 }
+
+#[tokio::test]
+async fn retry_unblock_all_resends_when_phone_still_reports_a_block() {
+    let (_dir, _store, router, agent, phone) = setup().await;
+    report(&router, &phone, 0, &["com.example.app"]).await;
+    let first = tool(&router, &agent, "unblock_apps", json!({"all":true})).await;
+    let id = first["change_id"].as_i64().unwrap();
+    report(&router, &phone, id, &["com.example.app"]).await;
+    let retry = tool(&router, &agent, "unblock_apps", json!({"all":true})).await;
+    assert!(
+        retry["change_id"].as_i64().is_some_and(|next| next > id),
+        "first change {id}; retry must send a new revision: {retry}"
+    );
+}
+
+#[tokio::test]
+async fn sparse_coverage_can_continue_with_a_single_aggregate_row() {
+    let (_dir, _store, router, agent, phone) = setup().await;
+    report(&router, &phone, 0, &[]).await;
+    let start = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    for batch in 0..4 {
+        let mut events = Vec::new();
+        for day in batch * 25..(batch + 1) * 25 {
+            let date = start + chrono::Days::new(day);
+            for hour in (0..24).step_by(3) {
+                let from = format!("{date}T{hour:02}:00:00Z");
+                let to = format!("{date}T{:02}:00:00Z", hour + 1);
+                events.push(json!({
+                    "id":format!("screen_time.{from}"),"kind":"screen_time","revision":"r1",
+                    "start":from,"end":to,"observed_at":to,"title":"Screen Time",
+                    "summary":"One hour of app use",
+                    "details":{
+                        "Total (s)":"30",
+                        "App: Example (com.example.app)":"30 s · 0 pickups · 0 notifications · Productivity"
+                    }
+                }));
+            }
+        }
+        let ack = post(
+            &router,
+            "/v1/phone/phone/events",
+            &phone,
+            json!({"events":events}),
+        )
+        .await;
+        assert_eq!(ack["accepted"].as_array().unwrap().len(), 200);
+    }
+    let answer = tool(
+        &router,
+        &agent,
+        "get_screen_time",
+        json!({
+            "start_date":"2026-01-01","end_date":"2026-04-10","group_by":"app"
+        }),
+    )
+    .await;
+    assert_eq!(answer["row_count"], 1);
+    assert_eq!(answer["total"]["seconds"], 24_000);
+    let chars = answer.to_string().chars().count();
+    assert!(
+        chars <= 50_000,
+        "{chars} chars with one short aggregate row; next_cursor={}",
+        answer["next_cursor"]
+    );
+}
+
+#[tokio::test]
+async fn partial_coverage_distinguishes_the_two_one_am_hours() {
+    let coverage = async |from: &str, to: &str| {
+        let (_dir, _store, router, agent, phone) = setup().await;
+        post(
+            &router,
+            "/v1/phone/phone/control",
+            &phone,
+            json!({
+                "applied":0,"blocked":[],"time_zone":"America/New_York"
+            }),
+        )
+        .await;
+        let ack = post(
+            &router,
+            "/v1/phone/phone/events",
+            &phone,
+            json!({
+                "events":[{
+                    "id":format!("screen_time.{from}"),"kind":"screen_time","revision":"r1",
+                    "start":from,"end":to,"observed_at":"2026-11-01T08:00:00Z",
+                    "title":"Screen Time","summary":"One of the two 1 AM hours",
+                    "details":{"Total (s)":"35","Pickups":"2","Notifications":"1"}
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(ack["accepted"].as_array().unwrap().len(), 1);
+        let answer = tool(
+            &router,
+            &agent,
+            "get_screen_time",
+            json!({
+                "start_date":"2026-11-01","end_date":"2026-11-01",
+                "start_hour":1,"end_hour":2,"group_by":"hour_of_day"
+            }),
+        )
+        .await;
+        assert_eq!(answer["total"]["seconds"], 35);
+        assert_eq!(answer["coverage"]["data"], "partial");
+        answer["coverage"].clone()
+    };
+    let before_fallback = coverage("2026-11-01T05:00:00Z", "2026-11-01T06:00:00Z").await;
+    let after_fallback = coverage("2026-11-01T06:00:00Z", "2026-11-01T07:00:00Z").await;
+    assert_ne!(
+        before_fallback, after_fallback,
+        "the two UTC intervals must be distinguishable in coverage"
+    );
+}
