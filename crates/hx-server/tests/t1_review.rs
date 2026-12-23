@@ -1219,3 +1219,32 @@ async fn t4_review_unblock_follows_confirmed_clear_all() {
         "The phone already confirmed this app as unblocked: {now}"
     );
 }
+
+#[tokio::test]
+async fn t4_review_unblock_follow_up_detects_reblock_after_pending_clear() {
+    let (_dir, _store, router, agent, phone) = setup().await;
+    let app = "com.example.alfa";
+    report(&router, &phone, 0, &[]).await;
+    let block = tool(&router, &agent, "block_apps", json!({"apps":[app]})).await;
+    report(
+        &router,
+        &phone,
+        block["change_id"].as_i64().unwrap(),
+        &[app],
+    )
+    .await;
+
+    let clear = tool(&router, &agent, "set_screen_time", json!({"clear":true})).await;
+    assert_eq!(clear["status"], "waiting_for_phone", "{clear}");
+    let unblock = tool(&router, &agent, "unblock_apps", json!({"apps":[app]})).await;
+    assert_eq!(unblock["status"], "waiting_for_phone", "{unblock}");
+    let follow = json!({"change_id":unblock["change_id"].as_i64().unwrap()});
+
+    let reblock = tool(&router, &agent, "block_apps", json!({"apps":[app]})).await;
+    assert_eq!(reblock["status"], "waiting_for_phone", "{reblock}");
+    let lookup = tool(&router, &agent, "get_action", follow).await;
+    assert_eq!(
+        lookup["status"], "replaced",
+        "The returned action ID must track the app unblock after a reblock: {lookup}"
+    );
+}

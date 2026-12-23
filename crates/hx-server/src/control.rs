@@ -187,7 +187,7 @@ async fn log(
 
 pub enum Asked {
     /// The change to follow, and whether the phone still has to be told. ID 0 means
-    /// no change ever asked for this, because it was already so.
+    /// the phone already reports the requested state and no matching action is needed.
     Change { id: i64, tell_phone: bool },
     /// Apple's limit: this many would be blocked.
     TooMany(usize),
@@ -225,17 +225,20 @@ pub async fn ask(
             == b.iter().map(|a| &a.id).collect::<BTreeSet<_>>()
     };
     if same(&wanted, &row.wanted) {
-        // Follow the change that already asked for this.
-        let id = sqlx::query_scalar(
-            "SELECT coalesce(max(l.id),0) FROM control_log l, json_each(l.apps) a, json_each($3) i
-             WHERE l.device=$1 AND (l.kind=$2 OR ($2='unblock' AND l.kind='remove'))
-             AND a.value->>'id'=i.value",
+        // Only reuse the latest action touching these apps if get_action would
+        // track the same request. Clear-all has its own independent receipt.
+        let last: Option<Change> = sqlx::query_as(
+            "SELECT l.* FROM control_log l, json_each(l.apps) a
+             WHERE l.device=$1 AND a.value->>'id' IN (SELECT value FROM json_each($2))
+             ORDER BY l.id DESC LIMIT 1",
         )
         .bind(device)
-        .bind(kind)
         .bind(Json(&ids))
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
+        let id = last
+            .filter(|change| change.kind == kind && same(&change.apps, apps))
+            .map_or(0, |change| change.id);
         let pending = row.applied_version < id;
         let satisfied = row.problem.is_none()
             && ids
