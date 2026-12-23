@@ -27,6 +27,13 @@ final class PhoneStore: ObservableObject {
     do {
       journal = try Journal(url: SensorCheckpoint.path("Journal.sqlite"))
       connection = try KeychainItem.connection.read()
+      // Apply before launch-time sync, including the first background upload.
+      let args = ProcessInfo.processInfo.arguments
+      if let i = args.firstIndex(of: "--move-home"), i + 1 < args.count, let current = connection {
+        let moved = try current.moved(to: args[i + 1])
+        try KeychainItem.connection.save(moved)
+        connection = moved
+      }
       if let connection {
         sources = Set(
           UserDefaults.standard.stringArray(forKey: connection.device + ".sources") ?? [])

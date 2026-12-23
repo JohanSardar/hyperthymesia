@@ -12,13 +12,19 @@ struct PairLink {
       let code = items.first(where: { $0.name == "code" })?.value,
       code.utf8.count == 64, code.allSatisfy(\.isHexDigit),
       let address = items.first(where: { $0.name == "server" })?.value,
-      let url = URL(string: address), let host = url.host, !host.isEmpty,
-      url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
-      url.scheme == "https"
-        || (url.scheme == "http" && ["127.0.0.1", "[::1]", "localhost"].contains(host))
+      let url = Self.home(address)
     else { throw invalid }
     self.server = url
     self.code = code
+  }
+
+  static func home(_ address: String) -> URL? {
+    guard let url = URL(string: address), let host = url.host, !host.isEmpty,
+      url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+      url.scheme == "https"
+        || (url.scheme == "http" && ["127.0.0.1", "[::1]", "localhost"].contains(host))
+    else { return nil }
+    return url
   }
 }
 
@@ -41,6 +47,17 @@ struct Connection: Codable, Equatable, Sendable {
   private static let session = URLSession(
     configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
   private var path: String { "v1/phone/\(device)" }
+
+  // A trusted development launch can point an existing installation at a
+  // restored copy of its home. No new identity or delivery reset is needed.
+  func moved(to address: String) throws -> Self {
+    guard let url = PairLink.home(address) else {
+      throw JournalError.invalid("Use the HTTPS address of the restored home.")
+    }
+    var copy = self
+    copy.server = url
+    return copy
+  }
 
   static func pair(_ link: PairLink) async throws -> Self {
     var value = Self(server: link.server, device: UUID().uuidString.lowercased(), token: "")
