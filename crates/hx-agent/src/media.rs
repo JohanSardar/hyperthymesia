@@ -87,7 +87,7 @@ fn run_inner(
     let mut last_hash = String::new();
     let mut last_health = Instant::now() - Duration::from_secs(45);
     let mut last_screen = None;
-    let mut retry = Instant::now() - Duration::from_secs(60);
+    let mut failed_at: Option<Instant> = None;
     // An untitled front window that the screen cannot be read from, such as
     // the desktop or a system panel: nothing to read, not a broken recorder.
     let mut unreadable: Option<Focus> = None;
@@ -171,43 +171,50 @@ fn run_inner(
         if !allowed || changed {
             session = None;
         }
-        if allowed && session.is_none() && retry.elapsed() >= Duration::from_secs(10) {
-            retry = Instant::now();
-            if let Some(f) = &focus {
-                match ScreenStream::start(f) {
-                    Ok(stream) => {
-                        session = Some(Session {
-                            stream,
-                            focus: f.clone(),
-                            stills: StillFrames::new(),
-                        });
-                        unreadable = None;
-                        last_hash.clear();
+        if allowed
+            && session.is_none()
+            && failed_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(10))
+            && let Some(f) = &focus
+        {
+            match ScreenStream::start(f) {
+                Ok(stream) => {
+                    failed_at = None;
+                    session = Some(Session {
+                        stream,
+                        focus: f.clone(),
+                        stills: StillFrames::new(),
+                    });
+                    unreadable = None;
+                    last_hash.clear();
+                }
+                // A changing or busy window isn't a failed capture. Let
+                // the next loop resolve the new focus without backoff.
+                Err(error) if error == hx_macos_sys::WINDOW_IN_TRANSITION => {}
+                Err(error)
+                    if f.title.as_deref().is_none_or(str::is_empty)
+                        && [
+                            hx_macos_sys::NO_WINDOW_BOUNDS,
+                            hx_macos_sys::NO_MATCHING_WINDOW,
+                        ]
+                        .contains(&error.as_str()) =>
+                {
+                    failed_at = Some(Instant::now());
+                    if unreadable.is_none() {
+                        send_health(
+                            &mut producer,
+                            &tx,
+                            &live,
+                            CollectorStatus::Paused,
+                            UNREADABLE.into(),
+                            0,
+                        )?;
                     }
-                    Err(error)
-                        if f.title.as_deref().is_none_or(str::is_empty)
-                            && [
-                                hx_macos_sys::NO_WINDOW_BOUNDS,
-                                hx_macos_sys::NO_MATCHING_WINDOW,
-                            ]
-                            .contains(&error.as_str()) =>
-                    {
-                        if unreadable.is_none() {
-                            send_health(
-                                &mut producer,
-                                &tx,
-                                &live,
-                                CollectorStatus::Paused,
-                                UNREADABLE.into(),
-                                0,
-                            )?;
-                        }
-                        unreadable = Some(f.clone());
-                    }
-                    Err(error) => {
-                        failure = Some(error.clone());
-                        send_health(&mut producer, &tx, &live, CollectorStatus::Failed, error, 0)?;
-                    }
+                    unreadable = Some(f.clone());
+                }
+                Err(error) => {
+                    failed_at = Some(Instant::now());
+                    failure = Some(error.clone());
+                    send_health(&mut producer, &tx, &live, CollectorStatus::Failed, error, 0)?;
                 }
             }
         }
@@ -271,6 +278,9 @@ fn run_inner(
                 .stills
                 .take_sample(Instant::now(), profile.screen_text_pace_s())
             {
+                if !crate::policy::current_site_allowed(&s.focus) {
+                    continue;
+                }
                 // Encoding, hashing and OCR happen only for the selected frame.
                 let nanos = frame.nanos;
                 let bytes = frame.jpeg().map_err(anyhow::Error::msg)?;
@@ -298,6 +308,7 @@ fn run_inner(
                         hx_macos_sys::display_asleep(),
                     )
                     || !policy.allows_focus(&s.focus)
+                    || !crate::policy::current_site_allowed(&s.focus)
                 {
                     continue;
                 }

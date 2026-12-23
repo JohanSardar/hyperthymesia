@@ -3,7 +3,7 @@ use block2::RcBlock;
 use crossbeam_queue::ArrayQueue;
 use objc2::{MainThreadMarker, Message, rc::Retained, runtime::ProtocolObject};
 use objc2_app_kit::{NSApplication, NSWorkspace};
-use objc2_application_services::{AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
+use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFRetained, CFRunLoop, CFString, CFType, CGPoint, CGRect, CGSize,
     kCFRunLoopDefaultMode,
@@ -244,12 +244,18 @@ fn enable_accessibility(focus: &Focus) {
     }
 }
 fn attribute(element: &AXUIElement, name: &str) -> Option<CFRetained<CFType>> {
+    read_attribute(element, name).ok()
+}
+fn read_attribute(element: &AXUIElement, name: &str) -> Result<CFRetained<CFType>, AXError> {
     let mut value = std::ptr::null();
     // Owned CF value is returned only on success, checked before adoption.
     unsafe {
         element.set_messaging_timeout(0.025);
-        element.copy_attribute_value(&CFString::from_str(name), NonNull::from(&mut value));
-        NonNull::new(value.cast_mut()).map(|p| CFRetained::from_raw(p))
+        let result =
+            element.copy_attribute_value(&CFString::from_str(name), NonNull::from(&mut value));
+        NonNull::new(value.cast_mut())
+            .map(|p| CFRetained::from_raw(p))
+            .ok_or(result)
     }
 }
 fn string_attr(element: &AXUIElement, name: &str) -> Option<String> {
@@ -259,11 +265,16 @@ fn string_attr(element: &AXUIElement, name: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 fn focused_window(pid: i32) -> Option<CFRetained<AXUIElement>> {
+    read_focused_window(pid).ok()
+}
+fn read_focused_window(pid: i32) -> Result<CFRetained<AXUIElement>, AXError> {
     if !permissions().accessibility {
-        return None;
+        return Err(AXError::APIDisabled);
     }
     let app = unsafe { AXUIElement::new_application(pid) };
-    attribute(&app, "AXFocusedWindow")?.downcast().ok()
+    read_attribute(&app, "AXFocusedWindow")?
+        .downcast()
+        .map_err(|_| AXError::NoValue)
 }
 fn window_bounds(window: &AXUIElement) -> Option<CGRect> {
     let position = attribute(window, "AXPosition")?
@@ -773,7 +784,7 @@ impl Drop for AxObserver {
 mod media;
 mod text_walk;
 mod window_match;
-pub use media::{Frame, NO_MATCHING_WINDOW, NO_WINDOW_BOUNDS, ScreenStream};
+pub use media::{Frame, NO_MATCHING_WINDOW, NO_WINDOW_BOUNDS, ScreenStream, WINDOW_IN_TRANSITION};
 
 pub fn session_locked() -> Option<bool> {
     let dictionary = CGSessionCopyCurrentDictionary()?;

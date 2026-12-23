@@ -51,6 +51,12 @@ pub fn site_excluded(site: &str, rules: &[String]) -> bool {
 fn never_site(url: Option<&str>) -> bool {
     excluded_url(url, &NEVER.read().expect("never-record rules").1)
 }
+/// Recheck at capture time as a navigation may have happened since the poll.
+pub(crate) fn current_site_allowed(focus: &hx_macos_sys::Focus) -> bool {
+    !hx_macos_sys::is_browser(&focus.bundle_id)
+        || !sites_active()
+        || !never_site(hx_macos_sys::browser_url(focus).as_deref())
+}
 fn excluded_url(url: Option<&str>, sites: &[String]) -> bool {
     if sites.is_empty() {
         return false;

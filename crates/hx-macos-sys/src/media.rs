@@ -58,6 +58,8 @@ define_class!(
 /// opposed to capture itself failing.
 pub const NO_WINDOW_BOUNDS: &str = "focused window bounds unavailable";
 pub const NO_MATCHING_WINDOW: &str = "no matching focused window";
+/// AX was busy or focus moved during setup. Retry from the next observation.
+pub const WINDOW_IN_TRANSITION: &str = "focused window changing or busy";
 /// The windows on screen, front to back. ScreenCaptureKit's own list has no
 /// such order.
 fn window_order() -> Vec<CGWindowID> {
@@ -118,9 +120,20 @@ impl ScreenStream {
         let pid = focus.pid;
         let title = focus.title.clone();
         enable_accessibility(focus);
-        let focused = focused_window(pid).ok_or(NO_WINDOW_BOUNDS)?;
-        let bounds = window_bounds(&focused).ok_or(NO_WINDOW_BOUNDS)?;
-        let id = window_id(&focused);
+        let focused = read_focused_window(pid).map_err(|error| match error {
+            AXError::CannotComplete => WINDOW_IN_TRANSITION,
+            _ => NO_WINDOW_BOUNDS,
+        })?;
+        // An exact ID needs no additional AX calls. During a switch the app
+        // can be too busy to return position or size, or still be moving.
+        enum Target {
+            Id(CGWindowID),
+            Bounds(CGRect),
+        }
+        let target = match window_id(&focused) {
+            Some(id) => Target::Id(id),
+            None => Target::Bounds(window_bounds(&focused).ok_or(NO_WINDOW_BOUNDS)?),
+        };
         let block = RcBlock::new(
             move |content: *mut SCShareableContent, error: *mut NSError| {
                 let result = (|| -> Result<_, String> {
@@ -133,34 +146,44 @@ impl ScreenStream {
                     }
                     unsafe {
                         let content = &*content;
-                        let windows: Vec<_> = content
-                            .windows()
-                            .iter()
-                            .filter(|w| id.is_none_or(|id| w.windowID() == id))
-                            .collect();
-                        let front_to_back = window_order();
-                        let candidates: Vec<_> = windows
-                            .iter()
-                            .map(|w| super::window_match::WindowCandidate {
-                                pid: w.owningApplication().map_or(-1, |a| a.processID()),
-                                layer: w.windowLayer() as i32,
-                                on_screen: w.isOnScreen(),
-                                bounds: w.frame(),
-                                title: w.title().map(|t| t.to_string()),
-                                depth: front_to_back
+                        let windows = content.windows();
+                        let window = match target {
+                            Target::Id(id) => windows
+                                .iter()
+                                .find(|w| {
+                                    w.windowID() == id
+                                        && w.windowLayer() == 0
+                                        && w.isOnScreen()
+                                        && w.owningApplication()
+                                            .is_some_and(|a| a.processID() == pid)
+                                })
+                                .ok_or(NO_MATCHING_WINDOW)?,
+                            Target::Bounds(bounds) => {
+                                let front_to_back = window_order();
+                                let candidates: Vec<_> = windows
                                     .iter()
-                                    .position(|id| *id == w.windowID())
-                                    .unwrap_or(usize::MAX),
-                            })
-                            .collect();
-                        let index = super::window_match::select_window(
-                            &candidates,
-                            pid,
-                            bounds,
-                            title.as_deref(),
-                        )
-                        .ok_or(NO_MATCHING_WINDOW)?;
-                        let window = windows[index].clone();
+                                    .map(|w| super::window_match::WindowCandidate {
+                                        pid: w.owningApplication().map_or(-1, |a| a.processID()),
+                                        layer: w.windowLayer() as i32,
+                                        on_screen: w.isOnScreen(),
+                                        bounds: w.frame(),
+                                        title: w.title().map(|t| t.to_string()),
+                                        depth: front_to_back
+                                            .iter()
+                                            .position(|id| *id == w.windowID())
+                                            .unwrap_or(usize::MAX),
+                                    })
+                                    .collect();
+                                let index = super::window_match::select_window(
+                                    &candidates,
+                                    pid,
+                                    bounds,
+                                    title.as_deref(),
+                                )
+                                .ok_or(NO_MATCHING_WINDOW)?;
+                                windows.objectAtIndex(index)
+                            }
+                        };
                         let display = content
                             .displays()
                             .iter()
@@ -235,7 +258,7 @@ impl ScreenStream {
         };
         // Focus can change while SCK enumerates windows and starts the stream.
         if !capture.has_focus(focus) {
-            return Err(NO_MATCHING_WINDOW.into());
+            return Err(WINDOW_IN_TRANSITION.into());
         }
         Ok(capture)
     }

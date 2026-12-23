@@ -622,22 +622,26 @@ pub fn run(options: RunOptions) -> Result<()> {
                 onboarding.update(menu, warning.as_deref());
             }
             let on = recording.load(Ordering::Acquire);
+            let starting = on && !recorded;
             if on != switched_on.replace(on) {
                 pause_checked = Instant::now() - Duration::from_secs(1);
-                if on && !recorded {
+                if starting {
                     recorded = true;
                     emit(producer.calibration(), None)?;
                     // What was already open while the switch was being asked for
                     // counts, unless the switch was off or the answer brought a
                     // pause or a never-record rule that covers it.
                     let off = was_off || controls.paused_until().is_some();
-                    if off || focus.as_ref().is_some_and(|f| policy.excludes_native(f)) {
+                    if off
+                        || focus.as_ref().is_some_and(|f| {
+                            policy.excludes_native(f) || !crate::policy::current_site_allowed(f)
+                        })
+                    {
                         (focus, focus_span) = (None, None);
                     } else if let Some(f) = &mut focus {
                         // Don't split the span on the next poll if no rule needs its URL.
                         f.url = crate::policy::focus_url(f.url.take(), recorded);
                     }
-                    *capture_context.lock().expect("capture context") = focus.clone();
                     if off {
                         (presence_span, last_state) = (None, None);
                     }
@@ -750,9 +754,11 @@ pub fn run(options: RunOptions) -> Result<()> {
                     NativeEvent::Activation => {
                         changed = true;
                         if let Some(mut activated) = signal.focus {
-                            activated.title = ax.title(&activated, TITLE_WAIT_ON_SWITCH).flatten();
-                            activated.url =
-                                crate::policy::focus_url(ax.url(activated.pid), recorded);
+                            let (title, page) = ax
+                                .window(&activated, TITLE_WAIT_ON_SWITCH)
+                                .unwrap_or_default();
+                            activated.title = title;
+                            activated.url = crate::policy::focus_url(page, recorded);
                             if let Some(span) = focus_span.take() {
                                 emit(
                                     close_span_at(&span, &mut producer, event_time.clone()),
@@ -845,11 +851,14 @@ pub fn run(options: RunOptions) -> Result<()> {
                 }
             }
             let tick = last_tick.elapsed() >= Duration::from_secs(1);
-            if tick || changed {
+            if tick || changed || starting {
                 let mut current = hx_macos_sys::frontmost();
                 if let Some(f) = current.as_mut() {
-                    f.title = resolve_title(ax.title(f, TITLE_WAIT), f, focus.as_ref());
-                    let page = ax.url(f.pid);
+                    let window = ax.window(f, TITLE_WAIT);
+                    let (title, page) = window
+                        .map(|(title, page)| (Some(title), page))
+                        .unwrap_or_default();
+                    f.title = resolve_title(title, f, focus.as_ref());
                     if f.bundle_id != own_bundle && !f.bundle_id.is_empty() {
                         front_app = Some((f.bundle_id.clone(), f.name.clone()));
                         front_site = page
@@ -859,7 +868,12 @@ pub fn run(options: RunOptions) -> Result<()> {
                     }
                     f.url = crate::policy::focus_url(page, recorded);
                 }
-                if current != focus {
+                // A rule can change while the window stays put. Close the
+                // old span under its original policy and reopen it now.
+                let allowed = current
+                    .as_ref()
+                    .is_some_and(|f| !paused_now && policy.allows_focus(f));
+                if current != focus || (current.is_some() && allowed == policy_gap.is_open()) {
                     if current.is_none()
                         && let Some(gap) = policy_gap.observe(false, producer.time(), &mut producer)
                     {
@@ -869,7 +883,6 @@ pub fn run(options: RunOptions) -> Result<()> {
                         emit(close_span(&span, &mut producer), None)?;
                     }
                     if let Some(f) = &current {
-                        let allowed = !paused_now && !policy.excludes_native(f);
                         if let Some(gap) =
                             policy_gap.observe(!allowed, producer.time(), &mut producer)
                         {
@@ -909,7 +922,6 @@ pub fn run(options: RunOptions) -> Result<()> {
                         )?;
                     }
                     focus = current;
-                    *capture_context.lock().expect("capture context") = focus.clone();
                     last_text_at = Instant::now() - Duration::from_secs(3600);
                     last_text_hash.clear();
                 }

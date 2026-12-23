@@ -6,6 +6,10 @@ pub struct PolicyGap {
     open: Option<(String, ObservationTime, u64)>,
 }
 impl PolicyGap {
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
     pub fn observe(
         &mut self,
         excluded: bool,
