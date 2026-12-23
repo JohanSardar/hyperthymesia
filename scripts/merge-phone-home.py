@@ -219,7 +219,7 @@ def transfer(db):
                      AND json_extract(j.payload,'$.sweep_day')=m.day
                      AND NOT EXISTS (
                        SELECT 1 FROM main.jobs other WHERE other.window_start=m.start_at
-                         AND other.generation=m.generation AND other.state!='done'
+                         AND other.generation=m.generation
                          AND json_extract(other.payload,'$.sweep_day')=m.day
                          AND json_extract(other.payload,'$.window.end')!=json_extract(j.payload,'$.window.end')))""")
     job_ids = {}

@@ -605,6 +605,8 @@ class MergePhoneHome(unittest.TestCase):
                 read(self.home, "SELECT * FROM daily_sweeps"), [(day, START, 1, 0)]
             )
             self.assertEqual(read(self.home, "SELECT count(*) FROM jobs"), [(2,)])
+            # The Mac worker can finish after its reserved day without spending the slot.
+            write(self.home, "UPDATE jobs SET state='done' WHERE id=1")
 
     def test_s4_deferred_sweep_can_release_its_start(self):
         window(self.phone, PHONE_START)
