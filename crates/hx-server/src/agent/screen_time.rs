@@ -313,12 +313,24 @@ fn parse(envelope: &serde_json::Value) -> Result<Hour> {
     Ok(hour)
 }
 
-async fn hours(store: &Store, device: &str) -> Result<Vec<Hour>> {
+async fn hours(store: &Store, device: &str, before: i64) -> Result<Vec<Hour>> {
+    // current_phone_events as of the first page. Apply the boundary to both
+    // sides so a later revision cannot displace the one that page counted.
     let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT envelope FROM current_phone_events
-         WHERE connector_instance=$1 AND source_key GLOB 'screen_time.*' ORDER BY source_start",
+        "SELECT e.envelope FROM events e
+         WHERE e.connector_instance=$1 AND e.source_key GLOB 'screen_time.*'
+           AND e.kind='phone.activity' AND e.id < $2
+           AND json_extract(e.envelope,'$.operation') <> 'delete'
+           AND NOT EXISTS (
+             SELECT 1 FROM events newer
+             WHERE newer.connector_instance=e.connector_instance AND newer.source_key=e.source_key
+               AND newer.id < $2
+               AND (newer.observed_at,newer.revision) > (e.observed_at,e.revision)
+           )
+         ORDER BY e.source_start, e.id",
     )
     .bind(format!("ios:{device}"))
+    .bind(before)
     .fetch_all(&store.pool)
     .await?;
     rows.iter()
@@ -369,8 +381,36 @@ fn list_days(missing: &[Missing]) -> String {
 pub async fn run(store: &Store, phone: &Phone, input: Input) -> Result<Output, Fail> {
     let tz = phone.zone;
     let now = Utc::now().with_timezone(&tz);
-    let today = now.date_naive();
-    let hours = hours(store, &phone.device).await?;
+    let bad_cursor = || {
+        Fail::new(
+            "bad_cursor",
+            "That cursor is not from this question. Ask again without cursor to start over.",
+        )
+    };
+    // Keep the first page's evidence and default date across retries, even
+    // when a backfill merges intervals or midnight adds a missing day.
+    let cursor = input.cursor.as_deref().unwrap_or("0");
+    let (position, before, today) = match cursor.split_once('@') {
+        Some((position, snapshot)) => {
+            let (before, day) = snapshot.split_once(':').ok_or_else(bad_cursor)?;
+            (
+                position,
+                before.parse().map_err(|_| bad_cursor())?,
+                day.parse().map_err(|_| bad_cursor())?,
+            )
+        }
+        None => {
+            let before: i64 = sqlx::query_scalar("SELECT next_id FROM evidence_seq")
+                .fetch_one(&store.pool)
+                .await
+                .context("Screen Time snapshot")?;
+            (cursor, before, now.date_naive())
+        }
+    };
+    let (rows, intervals) = position.split_once(':').unwrap_or((position, "0"));
+    let skip = rows.parse::<usize>().map_err(|_| bad_cursor())?;
+    let details = intervals.parse::<usize>().map_err(|_| bad_cursor())?;
+    let hours = hours(store, &phone.device, before).await?;
     let spans = recorded(&hours, tz);
 
     let start = input
@@ -484,9 +524,11 @@ pub async fn run(store: &Store, phone: &Phone, input: Input) -> Result<Output, F
                 let offsets = from.offset() != to.offset() || ambiguous(from) || ambiguous(to);
                 let endpoint = |t: DateTime<Tz>| {
                     if offsets {
-                        t.to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
-                    } else if t.date_naive() != day {
+                        t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false)
+                    } else if t.date_naive() != day && t.time() == chrono::NaiveTime::MIN {
                         "24:00".into()
+                    } else if t.second() != 0 || t.nanosecond() != 0 {
+                        t.format("%H:%M:%S%.f").to_string()
                     } else {
                         t.format("%H:%M").to_string()
                     }
@@ -581,27 +623,12 @@ pub async fn run(store: &Store, phone: &Phone, input: Input) -> Result<Output, F
     });
     let row_count = groups.len();
     let detail_count = missing.len() + part.len();
-    let bad_cursor = || {
-        Fail::new(
-            "bad_cursor",
-            "That cursor is not from this question. Ask again without cursor to start over.",
-        )
-    };
-    let (skip, details) = match input.cursor.as_deref() {
-        None => (0, 0),
-        Some(cursor) => {
-            let (rows, intervals) = cursor.split_once(':').unwrap_or((cursor, "0"));
-            let rows = rows.parse::<usize>().map_err(|_| bad_cursor())?;
-            let intervals = intervals.parse::<usize>().map_err(|_| bad_cursor())?;
-            if rows > row_count
-                || intervals > detail_count
-                || (rows == row_count && intervals == detail_count)
-            {
-                return Err(bad_cursor());
-            }
-            (rows, intervals)
-        }
-    };
+    if skip > row_count
+        || details > detail_count
+        || (input.cursor.is_some() && skip == row_count && details == detail_count)
+    {
+        return Err(bad_cursor());
+    }
     let limit = input.limit.unwrap_or(usize::MAX);
     if limit == 0 {
         return Err(Fail::new("bad_limit", "limit must be 1 or more."));
@@ -720,7 +747,7 @@ pub async fn run(store: &Store, phone: &Phone, input: Input) -> Result<Output, F
         let next_row = skip + answer.rows.len();
         let next_interval = details + gaps.len() + partial.len();
         let more = next_row < row_count || next_interval < detail_count;
-        answer.next_cursor = more.then(|| format!("{next_row}:{next_interval}"));
+        answer.next_cursor = more.then(|| format!("{next_row}:{next_interval}@{before}:{today}"));
         let extra = answer
             .next_cursor
             .as_ref()
