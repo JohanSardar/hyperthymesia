@@ -204,6 +204,24 @@ def transfer(db):
                       (SELECT created_at FROM revisions WHERE id=?))""",
             (ids[old], start, ids[old]),
         )
+    # Reconcile committed releases before copying any new phone jobs. A day,
+    # start and generation alone cannot distinguish a four-hour Mac sweep
+    # from a half-hour phone sweep. Require the staged job's interval too.
+    db.execute("""DELETE FROM main.daily_sweeps AS m WHERE NOT m.started
+                  AND NOT EXISTS (SELECT 1 FROM phone.daily_sweeps p WHERE p.day=m.day)
+                  AND EXISTS (
+                    SELECT 1 FROM main.jobs prior JOIN phone.jobs j
+                      ON prior.output_key IN (j.output_key,'phone-import:'||j.output_key)
+                     AND json_extract(prior.payload,'$.window.end')=json_extract(j.payload,'$.window.end')
+                    WHERE j.kind='interpret' AND j.window_start=m.start_at AND j.generation=m.generation
+                     AND prior.window_start=m.start_at AND prior.generation=m.generation
+                     AND json_extract(prior.payload,'$.sweep_day')=m.day
+                     AND json_extract(j.payload,'$.sweep_day')=m.day
+                     AND NOT EXISTS (
+                       SELECT 1 FROM main.jobs other WHERE other.window_start=m.start_at
+                         AND other.generation=m.generation AND other.state!='done'
+                         AND json_extract(other.payload,'$.sweep_day')=m.day
+                         AND json_extract(other.payload,'$.window.end')!=json_extract(j.payload,'$.window.end')))""")
     job_ids = {}
     for job in rows("jobs"):
         old = job.pop("id")
@@ -256,14 +274,6 @@ def transfer(db):
         )
     db.execute("""UPDATE device_tokens SET revoked=1
                   WHERE hash IN (SELECT hash FROM phone.device_tokens WHERE revoked=1)""")
-    # Empty admission releases an unspent reservation. Match the phone's
-    # sweep job even between the release commit and job completion. A Mac reservation for
-    # some other window or a day already spent is never removed.
-    db.execute("""DELETE FROM main.daily_sweeps AS m WHERE NOT m.started
-                  AND NOT EXISTS (SELECT 1 FROM phone.daily_sweeps p WHERE p.day=m.day)
-                  AND EXISTS (SELECT 1 FROM phone.jobs j WHERE j.kind='interpret'
-                     AND j.window_start=m.start_at AND j.generation=m.generation
-                     AND json_extract(j.payload,'$.sweep_day')=m.day)""")
     db.execute("""UPDATE daily_sweeps AS m SET (start_at,generation,started)=
                   (p.start_at,p.generation,p.started) FROM phone.daily_sweeps p WHERE m.day=p.day""")
     db.execute("""UPDATE pair_codes AS m SET used_at=p.used_at,token_hash=p.token_hash,revoked=max(p.revoked,m.revoked)

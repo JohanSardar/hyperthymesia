@@ -564,14 +564,47 @@ class MergePhoneHome(unittest.TestCase):
         window(self.phone, PHONE_START)
         day = iso(PHONE_START)[:10]
         job(self.phone, PHONE_START)
-        write(self.phone, "UPDATE jobs SET payload=json_set(payload,'$.sweep_day',?)", (day,))
-        write(self.phone, "INSERT INTO daily_sweeps VALUES(?,?,1,0)", (day, PHONE_START))
+        write(
+            self.phone,
+            "UPDATE jobs SET payload=json_set(payload,'$.sweep_day',?)",
+            (day,),
+        )
+        write(
+            self.phone, "INSERT INTO daily_sweeps VALUES(?,?,1,0)", (day, PHONE_START)
+        )
         self.merge(self.phone)
         self.snapshot_delta()
-        write(self.delta, "UPDATE jobs SET state='running',lease_owner='phone',leased_version=1,lease_until=?", (PHONE_START + 1,))
+        write(
+            self.delta,
+            "UPDATE jobs SET state='running',lease_owner='phone',leased_version=1,lease_until=?",
+            (PHONE_START + 1,),
+        )
         write(self.delta, "DELETE FROM daily_sweeps")
         self.merge(self.delta)
         self.assertEqual(read(self.home, "SELECT * FROM daily_sweeps"), [])
+
+    def test_s4_phone_release_keeps_distinct_mac_sweep_at_same_start(self):
+        day = iso(START)[:10]
+        for state, duration in ((self.home, FOUR_HOURS), (self.phone, HALF_HOUR)):
+            window(state, START, duration)
+            job(state, START)
+            write(
+                state,
+                "UPDATE jobs SET payload=json_set(payload,'$.sweep_day',?,'$.window.end',?)",
+                (day, iso(START + duration)),
+            )
+        write(self.home, "INSERT INTO daily_sweeps VALUES(?,?,1,0)", (day, START))
+        write(
+            self.phone,
+            "UPDATE jobs SET state='running',lease_owner='phone',leased_version=1,lease_until=?",
+            (START + 1,),
+        )
+        for _ in range(2):
+            self.merge(self.phone)
+            self.assertEqual(
+                read(self.home, "SELECT * FROM daily_sweeps"), [(day, START, 1, 0)]
+            )
+            self.assertEqual(read(self.home, "SELECT count(*) FROM jobs"), [(2,)])
 
     def test_s4_deferred_sweep_can_release_its_start(self):
         window(self.phone, PHONE_START)
