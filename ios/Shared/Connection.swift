@@ -52,12 +52,14 @@ struct Connection: Codable, Equatable, Sendable {
   }
 
   func request(
-    _ path: String, query: [URLQueryItem] = [], body: [String: Any]? = nil, read: Bool = false
+    _ path: String, query: [URLQueryItem] = [], body: [String: Any]? = nil, read: Bool = false,
+    timeout: TimeInterval = 60
   ) async throws -> Data {
     if read && reader.isEmpty { throw JournalError.invalid("Connect a Mac reader in Settings.") }
     var url = server.appending(path: path)
     if !query.isEmpty { url.append(queryItems: query) }
     var req = URLRequest(url: url)
+    req.timeoutInterval = timeout
     req.cachePolicy = .reloadIgnoringLocalCacheData
     req.httpShouldHandleCookies = false
     let key = read ? reader : token
