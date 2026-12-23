@@ -39,3 +39,35 @@ official after the 2026-07-28 specification that changes them.
 | apple-health-mcp [issue 40](https://github.com/neiltron/apple-health-mcp/issues/40), 2026-09-20 | | Times lost their time zone. Here every day and hour is the phone's own, and the answer names the zone. |
 
 No code was taken from any of them.
+
+## Delivering a change
+
+| Source, checked 2026-12-22 | Decision | Alternative left out |
+| --- | --- | --- |
+| [rmcp 3.17.0](https://docs.rs/crate/rmcp/3.17.0) | Use the SDK's Streamable HTTP transport, structured results and tool annotations. | A separate agent protocol would require client code. |
+| Apple's [notification service extension](https://developer.apple.com/documentation/usernotifications/unnotificationserviceextension) and [background pushes](https://developer.apple.com/documentation/usernotifications/pushing-background-updates-to-your-app) | Send a mutable alert with a version. The extension fetches the current list, applies it, reports what it reads back and names the agent in the alert. Normal sync also reconciles missed changes. | Silent pushes can be throttled or discarded. APNs acceptance alone proves neither delivery nor enforcement. |
+| Apple's [blocked applications](https://developer.apple.com/documentation/managedsettings/applicationsettings/blockedapplications-swift.property) | Use the existing named Managed Settings store and bundle IDs. Explain Apple's 50-app limit before changing the list. | A shield leaves the icon visible. Reading back the setting cannot establish that the app was installed. |
+
+## Tool contracts
+
+All four use the same agent login. MCP supplies a title, object input and output
+schemas and a read-only hint. Following AWS and Anthropic, each description leads
+with the intent, gives the agent the relevant choices and explains the next step.
+The device choices come from paired phones. Unknown or ambiguous phones return
+the available names. Invalid arguments return a structured tool error with a code
+and correction. An ambiguous app name can be replaced by a bundle ID.
+
+| Tool and description | Inputs | Result and errors | How the guidance applies |
+| --- | --- | --- | --- |
+| `get_screen_time` reads Apple usage, pickups and notifications. | `device`, inclusive `start_date` and `end_date`, local `start_hour` and exclusive `end_hour`, `apps`, `group_by`, `sort_by`, `limit`, `cursor`. Defaults to all recorded days through today and all apps. | Device, zone, local time, filters, coverage, totals when available, rows, count and next cursor. Explains invalid ranges, cursors, app names and figures Apple lacks. | Read-only. Examples cover midnight and rankings. Server aggregation saves calls. Coverage distinguishes missing days from zero. Pagination preserves access to every row within client message sizes. |
+| `block_apps` hides apps until unblocked, preserving their data. | `device` when several phones are paired, plus `apps` by bundle ID or known name. | Change result below. Missing apps, an unregistered phone or a total over Apple's 50 return a correction. Unrecognized IDs can still be sent. | A repeatable write. The agent chooses which apps fit a category. Only the phone can confirm. |
+| `unblock_apps` restores selected apps or every blocked app. | Same device choice, plus either `apps` or `all: true`. | Change result below. An invalid combination returns the current wanted list. An unregistered phone needs to check in. | A repeatable write with an explicit inverse. The owner can also unblock on the phone. |
+| `get_action` checks a change or lists the last reported blocks. | `change_id` from a write, or `device` for the current state. | Same result, immediately. An unknown change ID gets a correction. | Read-only. A plain ID works in both clients without the optional MCP Tasks extension. |
+
+Writes wait up to 30 seconds for a phone report after APNs accepts the push,
+within Codex's 60-second tool timeout. The result names the device and includes
+`status`, `message`, `blocked_now`, `phone_last_reported` and, when applicable,
+`change_id`, `apps` and `note`. Only `confirmed` means the phone reported the
+requested setting. `waiting_for_phone` leaves the change pending, `failed` explains
+a phone problem and `replaced` means a later request superseded it. As in Syncky,
+a reconnect fetches the latest state so it cannot replay an obsolete block.
