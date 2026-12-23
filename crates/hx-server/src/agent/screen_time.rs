@@ -379,24 +379,28 @@ fn list_days(missing: &[Missing]) -> String {
 }
 
 pub async fn run(store: &Store, phone: &Phone, input: Input) -> Result<Output, Fail> {
-    let tz = phone.zone;
-    let now = Utc::now().with_timezone(&tz);
+    let now = Utc::now().with_timezone(&phone.zone);
     let bad_cursor = || {
         Fail::new(
             "bad_cursor",
             "That cursor is not from this question. Ask again without cursor to start over.",
         )
     };
-    // Keep the first page's evidence and default date across retries, even
-    // when a backfill merges intervals or midnight adds a missing day.
+    // Keep the first page's evidence, default date and time zone across
+    // retries. Any of them can change which rows and intervals are on a page.
     let cursor = input.cursor.as_deref().unwrap_or("0");
-    let (position, before, today) = match cursor.split_once('@') {
+    let (position, before, today, tz) = match cursor.split_once('@') {
         Some((position, snapshot)) => {
-            let (before, day) = snapshot.split_once(':').ok_or_else(bad_cursor)?;
+            let (before, date_and_zone) = snapshot.split_once(':').ok_or_else(bad_cursor)?;
+            let (day, tz) = match date_and_zone.split_once(':') {
+                Some((day, zone)) => (day, zone.parse::<Tz>().map_err(|_| bad_cursor())?),
+                None => (date_and_zone, phone.zone),
+            };
             (
                 position,
                 before.parse().map_err(|_| bad_cursor())?,
                 day.parse().map_err(|_| bad_cursor())?,
+                tz,
             )
         }
         None => {
@@ -404,7 +408,7 @@ pub async fn run(store: &Store, phone: &Phone, input: Input) -> Result<Output, F
                 .fetch_one(&store.pool)
                 .await
                 .context("Screen Time snapshot")?;
-            (cursor, before, now.date_naive())
+            (cursor, before, now.date_naive(), phone.zone)
         }
     };
     let (rows, intervals) = position.split_once(':').unwrap_or((position, "0"));
@@ -747,7 +751,8 @@ pub async fn run(store: &Store, phone: &Phone, input: Input) -> Result<Output, F
         let next_row = skip + answer.rows.len();
         let next_interval = details + gaps.len() + partial.len();
         let more = next_row < row_count || next_interval < detail_count;
-        answer.next_cursor = more.then(|| format!("{next_row}:{next_interval}@{before}:{today}"));
+        answer.next_cursor =
+            more.then(|| format!("{next_row}:{next_interval}@{before}:{today}:{tz}"));
         let extra = answer
             .next_cursor
             .as_ref()
