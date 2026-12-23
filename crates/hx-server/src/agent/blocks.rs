@@ -28,7 +28,9 @@ async fn judge(
             .await?
             .iter()
             .any(|later| {
-                later.kind != kind && later.apps.iter().any(|a| apps.iter().any(|b| a.id == b.id))
+                matches!(later.kind, Kind::Block | Kind::Unblock | Kind::Remove)
+                    && (later.kind == Kind::Block) != (kind == Kind::Block)
+                    && later.apps.iter().any(|a| apps.iter().any(|b| a.id == b.id))
             })
     {
         return Ok(Status::Replaced);
@@ -106,6 +108,8 @@ fn output(
             .reported_at
             .with_timezone(&phone.zone)
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+        rules: c.rules.iter().map(|r| json!(r)).collect(),
+        result: None,
         note: None,
     }
 }
@@ -115,6 +119,7 @@ fn say(phone: &Phone, c: &Control, status: Status, kind: Kind, apps: &[App]) -> 
     match (status, kind) {
         (Status::Confirmed, Kind::Block) => format!("{phone} confirmed: {names} blocked."),
         (Status::Confirmed, Kind::Unblock) => format!("{phone} confirmed: {names} unblocked."),
+        (Status::Confirmed, _) => format!("{phone} confirmed the change."),
         (Status::WaitingForPhone, _) => format!(
             "Not done yet: {phone} has not confirmed it. The phone does it when it is next online, and nothing needs asking again. Tell the user it is not confirmed, and check later with get_action."
         ),
@@ -288,21 +293,28 @@ pub async fn status(door: &Door, input: Ask) -> Result<Output, Fail> {
             .await?
             .ok_or_else(|| not_ready(phone))?;
         let wanted: BTreeSet<&String> = c.wanted.iter().map(|a| &a.id).collect();
-        let (status, message) = if c.applied_version < c.version {
+        let (status, message) = if c.applied_version < c.version
+            || c.rules.iter().any(|rule| rule.result.is_none())
+        {
             (
                 Status::WaitingForPhone,
                 format!(
-                    "{} has not confirmed the newest change yet. blocked_now is what it last reported; once it is online these will be blocked: {}.",
-                    phone.name,
-                    if c.wanted.is_empty() {
-                        "nothing".into()
-                    } else {
-                        names(&c.wanted)
-                    }
+                    "{} has not confirmed every setting. See blocked_now and the individual rule results for its last report.",
+                    phone.name
                 ),
             )
         } else if c.problem.is_some() {
             (Status::Failed, SCREEN_TIME_OFF.into())
+        } else if c
+            .rules
+            .iter()
+            .any(|rule| rule.result.as_ref().is_some_and(|r| r["ok"] != true))
+        {
+            (
+                Status::Failed,
+                "Some Screen Time settings were not applied. See the phone result on each rule."
+                    .into(),
+            )
         } else if wanted != c.reported.iter().collect() {
             (
                 Status::Failed,
@@ -314,7 +326,15 @@ pub async fn status(door: &Door, input: Ask) -> Result<Output, Fail> {
         } else {
             (
                 Status::Confirmed,
-                format!("{} blocked on {}.", names(&c.wanted), phone.name),
+                if c.rules.is_empty() {
+                    format!("{} blocked on {}.", names(&c.wanted), phone.name)
+                } else {
+                    format!(
+                        "{} confirmed {} Screen Time rules. See each result for current activity and blocked_now for hidden apps.",
+                        phone.name,
+                        c.rules.len()
+                    )
+                },
             )
         };
         return Ok(output(phone, &c, status, message, 0, vec![]));
@@ -325,7 +345,16 @@ pub async fn status(door: &Door, input: Ask) -> Result<Output, Fail> {
             format!("There is no change {id}. Leave change_id out to see what is blocked now."),
         )
     };
-    let (device, Change { kind, apps, .. }) = control::change(&door.store, id)
+    let (
+        device,
+        Change {
+            kind,
+            apps,
+            result,
+            retired_by,
+            ..
+        },
+    ) = control::change(&door.store, id)
         .await?
         .ok_or_else(unknown)?;
     let phone = door
@@ -343,7 +372,163 @@ pub async fn status(door: &Door, input: Ask) -> Result<Output, Fail> {
     let c = control::load(&door.store, &device)
         .await?
         .ok_or_else(unknown)?;
+    if matches!(kind, Kind::Rule | Kind::Health | Kind::Remove) {
+        let result = result.map(|r| r.0);
+        let (status, message) = if retired_by.is_some() {
+            (Status::Replaced, "This rule was removed.")
+        } else if let Some(r) = &result {
+            let status = if r["ok"] == true {
+                Status::Confirmed
+            } else {
+                Status::Failed
+            };
+            (
+                status,
+                r["message"].as_str().unwrap_or("See the phone result."),
+            )
+        } else {
+            (
+                Status::WaitingForPhone,
+                "Saved. The phone has not confirmed this change yet.",
+            )
+        };
+        let mut out = output(phone, &c, status, message.into(), id, apps);
+        if retired_by.is_none() {
+            out.result = result;
+        }
+        return Ok(out);
+    }
     let status = judge(door, phone, &c, kind, &apps, id).await?;
     let message = say(phone, &c, status, kind, &apps);
     Ok(output(phone, &c, status, message, id, apps))
+}
+
+use hx_agent_api::controls::{Edit, Schedule, Write};
+use serde_json::{Value, json};
+
+fn validate(s: &Schedule, phone: &Phone) -> Result<(), Fail> {
+    use chrono::{NaiveDateTime, NaiveTime};
+    let duration = if let (Ok(start), Ok(end)) = (
+        NaiveTime::parse_from_str(&s.start, "%H:%M"),
+        NaiveTime::parse_from_str(&s.end, "%H:%M"),
+    ) {
+        let minutes = (end - start).num_minutes();
+        if minutes <= 0 {
+            minutes + 1440
+        } else {
+            minutes
+        }
+    } else {
+        let parse = |text: &str| {
+            NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M")
+                .ok()
+                .and_then(|t| t.and_local_timezone(phone.zone).earliest())
+                .ok_or_else(|| {
+                    Fail::new(
+                        "invalid_schedule",
+                        "Use phone local times HH:mm or yyyy-MM-ddTHH:mm for start and end.",
+                    )
+                })
+        };
+        (parse(&s.end)? - parse(&s.start)?).num_minutes()
+    };
+    if duration < 15 {
+        return Err(Fail::new(
+            "short_schedule",
+            "Apple requires a Device Activity schedule of at least 15 minutes.",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn edit(door: &Door, input: Edit) -> Result<Output, Fail> {
+    let phone = door.phone(input.device.as_deref())?;
+    if let Some(schedule) = &input.schedule {
+        validate(schedule, phone)?
+    }
+    let (kind, payload) = match (input.settings, input.remove, input.clear) {
+        (Some(settings), None, false) if !settings.is_empty() => (
+            Kind::Rule,
+            json!({"settings":settings,"schedule":input.schedule,"threshold":input.threshold}),
+        ),
+        (None, remove, clear)
+            if clear != remove.is_some()
+                && input.schedule.is_none()
+                && input.threshold.is_none() =>
+        {
+            (Kind::Remove, json!({"remove":remove,"clear":clear}))
+        }
+        _ => {
+            return Err(Fail::new(
+                "which_control",
+                "Give settings to add a rule, remove with a rule ID, or clear: true.",
+            ));
+        }
+    };
+    submit(door, phone, kind, payload, None).await
+}
+
+pub async fn write(door: &Door, input: Write) -> Result<Output, Fail> {
+    let phone = door.phone(input.device.as_deref())?;
+    submit(
+        door,
+        phone,
+        Kind::Health,
+        Value::Object(input.sample),
+        Some(&input.request_id),
+    )
+    .await
+}
+
+async fn submit(
+    door: &Door,
+    phone: &Phone,
+    kind: Kind,
+    payload: Value,
+    key: Option<&str>,
+) -> Result<Output, Fail> {
+    use control::Submitted;
+    let id = match control::submit(&door.store, &phone.device, &door.name, kind, payload, key)
+        .await?
+    {
+        Submitted::Saved(id) => id,
+        Submitted::NotReady => return Err(not_ready(phone)),
+        Submitted::TooMany(n) => {
+            return Err(Fail::new(
+                "too_many_apps",
+                format!("Apple permits at most {MAX_BLOCKED} hidden apps. This request names {n}."),
+            ));
+        }
+        Submitted::UnknownRule => {
+            return Err(Fail::new(
+                "unknown_change",
+                "No current rule has that ID. Check get_action for current rules.",
+            ));
+        }
+        Submitted::Conflict => {
+            return Err(Fail::new(
+                "request_conflict",
+                "That request_id already identifies a different Health entry. Use a new ID for a new entry.",
+            ));
+        }
+    };
+    let ask = || Ask {
+        device: Some(phone.name.clone()),
+        change_id: Some(id),
+    };
+    let answer = status(door, ask()).await?;
+    if answer.status != Status::WaitingForPhone {
+        return Ok(answer);
+    }
+    if let Some(to) = control::load(&door.store, &phone.device)
+        .await?
+        .and_then(|c| c.push)
+    {
+        match push::wake(&to, id).await {
+            Sent::Gone => control::forget_push(&door.store, &phone.device, &to.token).await?,
+            Sent::Yes => control::wait(&door.store, &phone.device, id, PATIENCE).await?,
+            _ => {}
+        }
+    }
+    status(door, ask()).await
 }

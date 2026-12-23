@@ -33,6 +33,8 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("record", "get_record", "id"),
     ("block", "block_apps", "apps"),
     ("unblock", "unblock_apps", "apps"),
+    ("control", "set_screen_time", "settings"),
+    ("write-health", "write_health", "sample"),
     ("action", "get_action", "change_id"),
     ("actions", "list_actions", "query"),
     ("run", "run_action", "name"),
@@ -49,6 +51,8 @@ hx records [--kind KIND] [--all]    Follow next_cursor with --cursor or --all
 hx record ID [--blob SHA256] [--all]
 hx block APP... [--device NAME] [--dry-run]
 hx unblock APP... | --all
+hx control [SETTINGS_JSON] [--schedule JSON] [--threshold JSON] | --remove ID | --clear
+hx write-health SAMPLE_JSON --request-id ID
 hx action [CHANGE_ID]
 hx actions [QUERY]                  List owner controls with parameter descriptions
 hx run NAME [--arguments JSON|-] [--device NAME] [--all]
