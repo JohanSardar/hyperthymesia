@@ -22,22 +22,29 @@ final class PhoneStore: ObservableObject {
   private var remote = [Date: [(PhoneEntry, [MacDay.Citation])]]()
   private var more = false
   private var started = false
+  private var moveError: String?
 
   private init() {
     do {
       journal = try Journal(url: SensorCheckpoint.path("Journal.sqlite"))
       connection = try KeychainItem.connection.read()
-      // Apply before launch-time sync, including the first background upload.
-      let args = ProcessInfo.processInfo.arguments
-      if let i = args.firstIndex(of: "--move-home"), i + 1 < args.count, let current = connection {
-        let moved = try current.moved(to: args[i + 1])
-        try KeychainItem.connection.save(moved)
-        connection = moved
-      }
       if let connection {
         sources = Set(
           UserDefaults.standard.stringArray(forKey: connection.device + ".sources") ?? [])
         allowsDetails = UserDefaults.standard.bool(forKey: connection.device + ".details")
+      }
+      // Apply before launch-time sync, including the first background upload.
+      let args = ProcessInfo.processInfo.arguments
+      if let i = args.firstIndex(of: "--move-home"), i + 1 < args.count, let current = connection {
+        do {
+          let moved = try current.moved(to: args[i + 1])
+          try KeychainItem.connection.save(moved)
+          connection = moved
+        } catch {
+          let message = "Couldn’t move home. Still using the previous server. " + error.localizedDescription
+          moveError = message
+          status = message
+        }
       }
     } catch { status = error.localizedDescription }
     #if DEBUG
@@ -83,6 +90,7 @@ final class PhoneStore: ObservableObject {
     sources = []
     allowsDetails = false
     connection = nil
+    moveError = nil
     remote.removeAll()
     lastSync = nil
     status = "Disconnected"
@@ -214,9 +222,9 @@ final class PhoneStore: ObservableObject {
         }
         guard self.connection == connection else { return }
         lastSync = Date()
-        status = "Sync complete"
+        status = moveError ?? "Sync complete"
       } while more && !Task.isCancelled
-    } catch { if self.connection == connection { status = error.localizedDescription } }
+    } catch { if self.connection == connection { status = moveError ?? error.localizedDescription } }
     await control
   }
   func refs(for entry: PhoneEntry) -> [MacDay.Citation] { citations[entry.id] ?? [] }
