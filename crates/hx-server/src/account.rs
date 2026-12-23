@@ -14,12 +14,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-struct Config {
-    origin: String,
-    issuer: String,
-    key: String,
+pub(crate) const SESSION_LIFE: Duration = Duration::hours(12);
+
+pub(crate) struct Config {
+    pub(crate) origin: String,
+    pub(crate) issuer: String,
+    pub(crate) key: String,
 }
-fn origin(name: &str) -> Result<String> {
+pub(crate) fn origin(name: &str) -> Result<String> {
     let url = Url::parse(&std::env::var(name).context(name.to_owned())?)?;
     ensure!(
         url.host().is_some()
@@ -35,7 +37,7 @@ fn origin(name: &str) -> Result<String> {
     );
     Ok(url.origin().ascii_serialization())
 }
-fn config() -> Result<Config> {
+pub(crate) fn config() -> Result<Config> {
     let key = std::env::var("HX_SUPABASE_PUBLISHABLE_KEY")?;
     ensure!(
         key.starts_with("sb_publishable_"),
@@ -50,7 +52,7 @@ fn config() -> Result<Config> {
 pub(crate) fn configured() -> bool {
     config().is_ok()
 }
-fn secret() -> Result<String> {
+pub(crate) fn secret() -> Result<String> {
     let mut data = [0u8; 32];
     getrandom::fill(&mut data).map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(hex::encode(data))
@@ -213,7 +215,7 @@ async fn exchange(
         Json(json!({"token":token,"reader":reader,"owner":subject})).into_response()
     } else {
         issue(&mut tx, &token, "Account browser", json!([""]), "read_raw").await?;
-        expiry = Some(Ts::from(Utc::now() + Duration::hours(12)));
+        expiry = Some(Ts::from(Utc::now() + SESSION_LIFE));
         let secure = if cfg.origin.starts_with("https:") {
             "; Secure"
         } else {

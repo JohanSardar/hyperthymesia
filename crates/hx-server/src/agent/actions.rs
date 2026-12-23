@@ -288,7 +288,10 @@ async fn request(
         .merge(crate::sources::router())
         .merge(crate::connection_api::router())
         .with_state(door.store.clone());
-    let response = routes.oneshot(req).await.expect("infallible router");
+    let response = crate::mcp_auth::ACTION
+        .scope((), routes.oneshot(req))
+        .await
+        .expect("infallible router");
     let status = response.status();
     if status.is_success() && a.name == "export" {
         let mut file = new_file()?;

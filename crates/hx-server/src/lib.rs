@@ -14,6 +14,7 @@ pub mod fx;
 pub mod guided_setup;
 mod live;
 pub mod mcp;
+mod mcp_auth;
 mod oauth;
 pub mod ocr;
 pub mod phone;
@@ -90,10 +91,12 @@ pub async fn auth(store: &Store, headers: &HeaderMap, scope: &str) -> ApiResult<
             StatusCode::UNAUTHORIZED,
             "sign in at /login or send a bearer token".into(),
         ))?;
-    let token = store
-        .authenticate(secret)
-        .await?
-        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid token".into()))?;
+    let token = if secret.starts_with("hxo_") && mcp_auth::ACTION.try_with(|_| ()).is_ok() {
+        mcp_auth::login(store, secret).await?.map(|v| v.0)
+    } else {
+        store.authenticate(secret).await?
+    }
+    .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid token".into()))?;
     // Agent bearers have the same owner capabilities in the app handlers
     // reached from run_action. Never expand a browser session or device login.
     if token.has("agent") && headers.contains_key("authorization") && scope == "read_raw" {
@@ -145,7 +148,7 @@ pub fn router(store: Store, policy: DisclosurePolicy) -> Router {
         .merge(recording::router())
         .merge(day_api::router())
         .merge(phone::router())
-        .merge(agent::router())
+        .merge(mcp_auth::router())
         .merge(account::router())
         .merge(connection_api::router())
         .route(
