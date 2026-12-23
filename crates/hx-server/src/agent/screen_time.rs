@@ -338,6 +338,15 @@ async fn hours(store: &Store, device: &str, before: i64) -> Result<Vec<Hour>> {
         .collect()
 }
 
+/// Every app ID this phone has ever reported.
+pub async fn known_apps(store: &Store, device: &str) -> Result<BTreeSet<String>> {
+    Ok(hours(store, device, i64::MAX)
+        .await?
+        .into_iter()
+        .flat_map(|h| h.apps.into_iter().map(|(id, ..)| id))
+        .collect())
+}
+
 fn catalog(hours: &[Hour]) -> (BTreeSet<String>, BTreeMap<String, String>) {
     let ids = hours
         .iter()

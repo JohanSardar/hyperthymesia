@@ -111,6 +111,15 @@ impl Store {
             scopes: r.get::<sqlx::types::Json<Vec<String>>, _>("scopes").0,
         }))
     }
+    /// The name this login was created with, such as "Claude Code".
+    pub async fn token_name(&self, secret: &str) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT name FROM device_tokens WHERE hash=$1")
+                .bind(hash(secret.as_bytes()))
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
     pub async fn ingest(&self, batch: UploadBatch, token: &Token) -> Result<UploadAck> {
         let mut ack = UploadAck {
             batch_id: batch.batch_id,

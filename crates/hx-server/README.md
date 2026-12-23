@@ -474,6 +474,12 @@ unknown, not zero.
 
 The phone reports apps by ID. The server asks Apple's public app lookup for their names,
 once per app, and sends nothing but the IDs.
+The same login can call `block_apps`, `unblock_apps` and `get_action`. For delivery
+while the app is closed, set `HX_APNS_KEY` to the private Apple push key file path,
+`HX_APNS_KEY_ID` to its key ID and `HX_APNS_TEAM_ID` to the signing team. Open
+the paired app once with Screen Time and notifications enabled. Only a phone
+report confirms a change. An offline phone receives the latest list on check-in.
+
 See [how the tools were designed](../../docs/maintainers/agent-access-research.md).
 
 ### Web app and Today

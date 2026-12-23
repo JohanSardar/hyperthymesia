@@ -1,10 +1,12 @@
 import AppIntents
 import BackgroundTasks
+import FamilyControls
 import SwiftUI
 
 @main
 struct Hyperthymesia: App {
   @Environment(\.scenePhase) private var phase
+  @UIApplicationDelegateAdaptor private var push: PushRegistration
   @StateObject private var store = PhoneStore.shared
   static let refreshID = "com.johansardar.hyperthymesia.sync"
   init() { PhoneStore.shared.start() }
@@ -14,10 +16,15 @@ struct Hyperthymesia: App {
       DaybookView(store: store)
         .task(id: store.day) { await store.loadDay() }
         .onChange(of: store.demo) { store.reload() }
+        // Pairing and Screen Time access both make this phone one that agents can reach.
+        .onChange(of: store.connection?.device) { Task { await PushRegistration.refresh() } }
+        .onReceive(AuthorizationCenter.shared.$authorizationStatus.removeDuplicates()) { _ in
+          Task { await PushRegistration.refresh() }
+        }
         .task {
           // Developer launch commands from a paired Mac: --block id,id or --unblock.
           let args = ProcessInfo.processInfo.arguments
-          if args.contains("--unblock") { AppBlock.shared.unblock() }
+          if args.contains("--unblock") { await AppBlock.shared.unblock() }
           if let i = args.firstIndex(of: "--block"), i + 1 < args.count {
             await AppBlock.shared.block(Set(args[i + 1].split(separator: ",").map(String.init)))
           }
@@ -25,6 +32,7 @@ struct Hyperthymesia: App {
         .onChange(of: phase, initial: true) { _, phase in
           if phase == .active {
             Task {
+              await PushRegistration.refresh()
               await store.hub.refresh()
               await store.sync()
             }
