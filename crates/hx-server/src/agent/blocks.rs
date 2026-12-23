@@ -349,7 +349,25 @@ pub async fn unblock(door: &Door, input: Unblock) -> Result<Output, Fail> {
         .await?
         .ok_or_else(|| not_ready(phone))?;
     let apps: Vec<App> = match (input.apps, input.all) {
-        (None, true) => c.wanted.clone(),
+        (None, true) => {
+            // A failed unblock can leave apps on the phone even when the
+            // server already wants an empty list. Retry those settings too.
+            let mut all = c.wanted.clone();
+            let extra: BTreeSet<_> = c
+                .reported
+                .iter()
+                .filter(|id| !c.wanted.iter().any(|a| a.id == **id))
+                .cloned()
+                .collect();
+            if !extra.is_empty() {
+                let names = apps::names(&door.store, &extra).await?;
+                all.extend(extra.into_iter().map(|id| App {
+                    name: names.get(&id).cloned().unwrap_or_else(|| id.clone()),
+                    id,
+                }));
+            }
+            all
+        }
         (Some(asked), false) if !asked.is_empty() => find(door, phone, &c.wanted, &asked).await?.0,
         _ => {
             return Err(Fail::new("which_apps", "Give either apps or all: true.")
@@ -368,7 +386,7 @@ pub async fn unblock(door: &Door, input: Unblock) -> Result<Output, Fail> {
     }
     let not_blocked: Vec<&str> = apps
         .iter()
-        .filter(|a| !c.wanted.iter().any(|w| w.id == a.id))
+        .filter(|a| !c.reported.contains(&a.id) && !c.wanted.iter().any(|w| w.id == a.id))
         .map(|a| a.name.as_str())
         .collect();
     let note = (!not_blocked.is_empty()).then(|| {
