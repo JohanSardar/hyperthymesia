@@ -5842,6 +5842,44 @@ async fn issue_103_review_search_cursor_advances_with_equal_timestamps() {
 }
 
 #[tokio::test]
+async fn issue_103_review_search_reports_the_cut_position() {
+    use hx_server::{mcp::Broker, processing::SensitiveEgress};
+
+    let f = Fixture::new().await;
+    let mut record = event("review-cut-position", 1);
+    let window = hx_store::window_at(record.time.observed_at);
+    let at = window.start + Duration::minutes(5);
+    record.time = ObservationTime::point(at);
+    let records = (0..90)
+        .map(|i| {
+            let mut record = record.clone();
+            record.source_key = SourceKey::new(format!("review-cut-position-{i}"));
+            record.observation_id = ObservationId::generate();
+            record
+        })
+        .collect();
+    let ack = ingest(&f.store, records).await;
+    assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+    let broker = Broker::new(
+        f.store.clone(),
+        DisclosurePolicy::default(),
+        SensitiveEgress::Full,
+        window,
+    );
+    let result = broker
+        .call("search", json!({"query":"synthetic nebula"}))
+        .await
+        .unwrap();
+    let cut_at = result["cut_at"].as_str().unwrap();
+    let expected = at.format("%Y-%m-%dT%H:%M:%S").to_string();
+    assert!(
+        cut_at.contains(&expected),
+        "expected cut at {expected}, got {cut_at}"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
 async fn issue_103_review_read_evidence_offset_preserves_multibyte_text() {
     use hx_server::{mcp::Broker, processing::SensitiveEgress};
 
@@ -6093,6 +6131,41 @@ async fn issue_103_review_search_shows_text_matching_on_a_long_line() {
 }
 
 #[tokio::test]
+async fn issue_103_review_search_shows_match_crossing_text_page_boundary() {
+    use hx_server::{mcp::Broker, processing::SensitiveEgress};
+
+    let f = Fixture::new().await;
+    let mut snapshot = event("review-search-page-boundary", 1);
+    let window = hx_store::window_at(snapshot.time.observed_at);
+    snapshot.kind = Kind::new("text.snapshot");
+    let query = "search-needle";
+    snapshot.payload = json!({
+        "surface":"example.editor","source":"accessibility",
+        "text":format!("{}{}{}", "a".repeat(4095), query, "b".repeat(9000)),
+        "text_sha256":"a".repeat(64),"completeness":"partial"
+    });
+    let ack = ingest(&f.store, vec![snapshot]).await;
+    assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+    let broker = Broker::new(
+        f.store.clone(),
+        DisclosurePolicy::default(),
+        SensitiveEgress::Full,
+        window,
+    );
+    let result = broker.call("search", json!({"query":query})).await.unwrap();
+    let page: Value =
+        serde_json::from_str(result["evidence"][0]["text"].as_str().unwrap()).unwrap();
+    let text = page["text"].as_str().unwrap();
+    assert!(
+        text.contains(query),
+        "returned offset {}, next offset {}, without the complete match {query}",
+        page["offset"],
+        page["next_offset"]
+    );
+    f.close().await;
+}
+
+#[tokio::test]
 async fn issue_103_review_read_evidence_default_first_page_does_not_charge_a_call() {
     use hx_server::{mcp::Broker, processing::SensitiveEgress};
 
@@ -6126,6 +6199,43 @@ async fn issue_103_review_read_evidence_default_first_page_does_not_charge_a_cal
         broker.audit.lock().await.total_calls,
         calls_before,
         "read_evidence charged for a partial first page when offset was omitted"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn issue_103_review_read_evidence_reports_a_complete_snapshot_as_complete() {
+    use hx_server::{mcp::Broker, processing::SensitiveEgress};
+
+    let f = Fixture::new().await;
+    let mut snapshot = event("review-read-complete-snapshot", 1);
+    let window = hx_store::window_at(snapshot.time.observed_at);
+    snapshot.kind = Kind::new("text.snapshot");
+    let expected = "abcdefghij".repeat(500);
+    snapshot.payload = json!({
+        "surface":"example.editor","source":"accessibility",
+        "text":expected,"text_sha256":"a".repeat(64),"completeness":"partial"
+    });
+    let ack = ingest(&f.store, vec![snapshot]).await;
+    assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+    let broker = Broker::new(
+        f.store.clone(),
+        DisclosurePolicy::default(),
+        SensitiveEgress::Full,
+        window,
+    );
+    let first = broker.call("timeline", json!({})).await.unwrap();
+    let result = broker
+        .call("read_evidence", json!({"id":first["evidence"][0]["id"]}))
+        .await
+        .unwrap();
+    let evidence: Value =
+        serde_json::from_str(result["evidence"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(evidence["payload"]["text"], expected);
+    assert!(
+        result["truncated"] != true,
+        "truncated was true for a complete {}-character response with no next_offset",
+        evidence["payload"]["text"].as_str().unwrap().len()
     );
     f.close().await;
 }

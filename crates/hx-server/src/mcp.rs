@@ -1619,13 +1619,15 @@ impl Broker {
                             }]}),
                         )
                     } else {
-                        // A long screen-text record shows its first part
-                        // only: a cut answer like any other.
+                        let evidence = self.project(id, &e).await?;
+                        // A full projection can be longer than one text page.
+                        // Charge according to the answer actually returned.
                         let more = e.kind.as_str() == "text.snapshot"
-                            && e.payload["text"]
-                                .as_str()
-                                .is_some_and(|text| text_page(text, 0).1.is_some());
-                        Ok(json!({"truncated":more,"evidence":self.project(id, &e).await?}))
+                            && evidence.iter().any(|item| {
+                                serde_json::from_str::<Value>(&item.text)
+                                    .is_ok_and(|page| page["next_offset"].is_number())
+                            });
+                        Ok(json!({"truncated":more,"evidence":evidence}))
                     }
                 }
             }
@@ -1722,27 +1724,25 @@ impl Broker {
                                         )
                                     })
                             });
-                            if let (Some(found), Some(body), Some(whole)) = (in_whole, body, &whole)
-                            {
+                            if let (Some(found), Some(body)) = (in_whole, body) {
                                 for item in &mut items {
                                     if item.id == row.id
                                         && !item.text.to_lowercase().contains(query)
                                     {
-                                        // The match lies past the first page:
-                                        // show the page that starts at its line.
-                                        let before = whole[..found].chars().count();
-                                        let line = body
+                                        // Start at the match, even when it straddles a
+                                        // page. Lowercasing can expand a character, so
+                                        // translate the byte position back to the original.
+                                        let mut bytes = 0;
+                                        let start = body
                                             .chars()
-                                            .take(before)
-                                            .enumerate()
-                                            .filter(|(_, c)| *c == '\n')
-                                            .last()
-                                            .map_or(0, |(i, _)| i + 1);
-                                        // A line longer than a page: start
-                                        // at the match itself.
-                                        let shown = text_page(body, line).0.chars().count();
-                                        let start =
-                                            if line + shown > before { line } else { before };
+                                            .take_while(|c| {
+                                                bytes += c
+                                                    .to_lowercase()
+                                                    .map(char::len_utf8)
+                                                    .sum::<usize>();
+                                                bytes <= found
+                                            })
+                                            .count();
                                         if let Some(page) = text_page_projection(&e, start) {
                                             item.text = page;
                                         }
@@ -1791,7 +1791,7 @@ impl Broker {
                 if let Some(next) = &next_from {
                     result["cut_at"] = json!(format!(
                         "Records after {} are not in this answer. Call again with from set to next_from exactly as given.",
-                        next.split('#').next().unwrap_or_default()
+                        next.split('#').nth(1).unwrap_or(next)
                     ));
                 }
                 if name != "search" {
