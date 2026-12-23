@@ -6,7 +6,11 @@ final class PhoneStore: ObservableObject {
   static let shared = PhoneStore()
   @Published var day = Date()
   @Published private(set) var entries: [PhoneEntry] = []
-  @Published var status = ""
+  @Published private var currentStatus = ""
+  var status: String {
+    get { [moveError, currentStatus].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ") }
+    set { currentStatus = newValue }
+  }
   @Published var demo = false
   @Published private(set) var connection: Connection?
   @Published private(set) var queue = 0
@@ -22,6 +26,7 @@ final class PhoneStore: ObservableObject {
   private var remote = [Date: [(PhoneEntry, [MacDay.Citation])]]()
   private var more = false
   private var started = false
+  private var moveError: String?
 
   private init() {
     do {
@@ -31,6 +36,19 @@ final class PhoneStore: ObservableObject {
         sources = Set(
           UserDefaults.standard.stringArray(forKey: connection.device + ".sources") ?? [])
         allowsDetails = UserDefaults.standard.bool(forKey: connection.device + ".details")
+      }
+      // Apply before launch-time sync, including the first background upload.
+      let args = ProcessInfo.processInfo.arguments
+      if let i = args.firstIndex(of: "--move-home"), let current = connection {
+        do {
+          let raw = i + 1 < args.count ? args[i + 1] : ""
+          let moved = try current.moved(to: raw)
+          try KeychainItem.connection.save(moved)
+          connection = moved
+        } catch {
+          let message = "Couldn’t move home. Still using the previous server. " + error.localizedDescription
+          moveError = message
+        }
       }
     } catch { status = error.localizedDescription }
     #if DEBUG
@@ -76,6 +94,7 @@ final class PhoneStore: ObservableObject {
     sources = []
     allowsDetails = false
     connection = nil
+    moveError = nil
     remote.removeAll()
     lastSync = nil
     status = "Disconnected"
