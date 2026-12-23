@@ -5,7 +5,11 @@ its users, so the tools follow published advice on writing tools for agents and 
 then changed by watching real agents use them. This note says what each source
 advised, what was used and what was left out.
 
-Last searched on 2026-12-22.
+On 2026-12-23 I searched for “Model Context Protocol tool specification changes
+after 2026-12-22 server tools latest Streamable HTTP Claude Code Codex structured
+output schema pagination MCP 2026-07-28”. The [specification changelog](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/specification/2026-07-28/changelog.mdx)
+and [schema reference](https://modelcontextprotocol.io/specification/2026-07-28/schema)
+still pointed to July 28. I found no later official change to these contracts.
 
 ## Sources
 
@@ -16,7 +20,7 @@ Last searched on 2026-12-22.
 | Anthropic, [Tool evaluation](https://platform.claude.com/cookbook/tool-evaluation-tool-evaluation), 2025-09-10 | Real questions with known answers, run again after every change to the tools. | An automatic grader. Seven questions can be checked by hand against the database. |
 | Anthropic, [Building agents that reach production systems with MCP](https://claude.com/blog/building-agents-that-reach-production-systems-with-mcp), 2026-04-22 | One remote server for every client. Tools grouped by intent, not by table or endpoint. | A tool that runs the agent's own code. It suits hundreds of operations, not a handful. |
 | OpenAI, [Define tools](https://developers.openai.com/plugins/plan/tools), read 2026-12-22 | Honest hints about what a tool changes. Titles in plain words. Descriptions that state limits. | |
-| [Claude Code](https://code.claude.com/docs/en/mcp) and [Codex](https://developers.openai.com/codex/mcp) MCP documentation, read 2026-12-22 | Claude Code cuts an answer at 25,000 tokens and Codex reads the first 512 characters of the server's instructions on their own. Pages and instructions stay inside those. | |
+| [Claude Code](https://code.claude.com/docs/en/mcp) and [Codex](https://developers.openai.com/codex/mcp) MCP documentation, read 2026-12-22 | Claude Code cuts an answer at 25,000 tokens and Codex reads the first 512 characters of the server's instructions on their own. Count the serialized answer against Claude Code’s 50,000-character file threshold and keep essential instructions first. A cursor continues at the first omitted row. A single row stays intact even when the client must save it to a file. | |
 | AWS, [MCP tool design](https://aws.amazon.com/blogs/machine-learning/mcp-tool-design-practical-approaches-and-tradeoffs/), 2026-07-09 | Fixed choices and good defaults in the schema. Error messages that say what to change. | Its limit of about eight inputs. `get_screen_time` has ten, all optional, so that one call can answer a question. |
 | sunpeak, [Designing Claude connector tools](https://sunpeak.ai/blogs/claude-connector-tool-design/), 2026-11-30 | Short names of action and object. An output schema with an object at the top. | App screens inside the chat. |
 | DEV Community, [Claude still rejects the tool](https://dev.to/martinhavel/your-mcp-server-passes-every-test-and-claude-still-rejects-the-tool-2oaa), 2026-06-10 | No `null` types and no `const` in schemas. One team saw a whole tool dropped over them. Leaving them out costs nothing. | |
