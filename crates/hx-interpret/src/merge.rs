@@ -3,7 +3,8 @@
 //! Per-window revisions remain immutable and independently verified against their
 //! own captured evidence. When an episode in window `W_n` explicitly continues a
 //! trailing episode from the immediately preceding window `W_{n-1}`, this module
-//! verifies boundary continuity (zero unknown or away gaps) and merges the
+//! verifies boundary continuity (no unknown, away, locked or asleep time between
+//! them, however far apart they are) and merges the
 //! verified stretches into a single canonical episode with combined intervals,
 //! unified prose, full verified claims, and per-batch citation provenance.
 
@@ -13,12 +14,6 @@ use hx_compile::{CoverageState, EvidenceId, Timeline};
 use hx_schema::Interval;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// Maximum separation (in seconds) between a prior episode's end and a
-/// continuing episode's start across a 30-minute boundary. Even within this
-/// bound, merging is forbidden if any unknown, suppressed, idle, or away gap
-/// occurs between them.
-pub const MAX_CONTINUATION_GAP_S: i64 = 300;
 
 /// A UTC time as the prompts and digests print it: `2026-01-01T09:00:00Z`.
 pub fn utc(at: DateTime<Utc>) -> String {
@@ -136,7 +131,6 @@ pub fn boundary_gap(
             Some(between),
         );
     }
-    let gap_s = (cur_start - prior_end).num_seconds();
     let probe = if cur_start > prior_end {
         between
     } else {
@@ -182,17 +176,6 @@ pub fn boundary_gap(
                 Some(span.interval),
             );
         }
-    }
-
-    // Too far apart to bridge at all. Checked after the lanes above so that an
-    // away or locked stretch, when there is one, is the reason given.
-    if gap_s > MAX_CONTINUATION_GAP_S {
-        return seam_gap(
-            format!(
-                "{gap_s} seconds separate the two stretches; at most {MAX_CONTINUATION_GAP_S} can be bridged"
-            ),
-            Some(between),
-        );
     }
 
     // 3. Collector coverage: focus coverage (when present) must be observed across probe,
@@ -403,9 +386,7 @@ pub fn merge_revisions(revisions: &[RevisionSlice], timeline: Option<&Timeline>)
                         }) {
                             return false;
                         }
-                        if ep_start < prior.end
-                            || (ep_start - prior.end).num_seconds() > MAX_CONTINUATION_GAP_S
-                        {
+                        if ep_start < prior.end {
                             return false;
                         }
                         timeline.is_none_or(|tl| !boundary_has_gap(tl, prior.end, ep_start))
@@ -682,7 +663,7 @@ pub fn continuable_prior_episodes(
             if last_source.window.end != before {
                 return false;
             }
-            if ep.end > before || (before - ep.end).num_seconds() > MAX_CONTINUATION_GAP_S {
+            if ep.end > before {
                 return false;
             }
             boundary_timeline.is_none_or(|tl| !boundary_has_gap(tl, ep.end, before))
@@ -695,7 +676,6 @@ pub fn continuable_prior_episodes(
             let claim_summaries = ep
                 .claims
                 .iter()
-                .take(8)
                 .map(|c| format!("{} {} {} ({})", c.actor, c.action, c.object, c.outcome))
                 .collect();
             let revision_id = ep.sources.last().map(|s| s.revision_id).unwrap_or_default();
