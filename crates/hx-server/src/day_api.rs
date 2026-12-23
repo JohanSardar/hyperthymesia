@@ -344,7 +344,11 @@ async fn day(
         })
         .collect();
     let sources: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT id,connector_instance FROM events WHERE id IN (SELECT value FROM json_each($1))",
+        "WITH cited AS (SELECT value FROM json_each($1))
+         SELECT id,connector_instance FROM events WHERE id IN cited
+         UNION ALL
+         SELECT o.id,e.connector_instance FROM ocr_evidence o
+         JOIN events e ON e.id=o.source_event_id WHERE o.id IN cited",
     )
     .bind(sqlx::types::Json(cited))
     .fetch_all(&store.pool)

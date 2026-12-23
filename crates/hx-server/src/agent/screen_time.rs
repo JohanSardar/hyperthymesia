@@ -322,8 +322,18 @@ pub(crate) async fn describe_hour(
     if payload["kind"] == "screen_time" {
         // An older or partial report can still be read as sent.
         if let Ok(hour) = parse(&serde_json::to_value(envelope)?) {
-            let ids = hour.apps.iter().map(|(id, _, _)| id.clone()).collect();
-            let mut names = apps::names(store, &ids).await?;
+            // A digest reads the phone's own names and the existing Apple
+            // catalog. It must not perform live lookups for each half-hour.
+            let ids: Vec<_> = hour.apps.iter().map(|(id, _, _)| id).collect();
+            let mut names: BTreeMap<String, String> = sqlx::query_as(
+                "SELECT id,name FROM app_names WHERE name IS NOT NULL
+                 AND id IN (SELECT value FROM json_each($1))",
+            )
+            .bind(sqlx::types::Json(ids))
+            .fetch_all(&store.pool)
+            .await?
+            .into_iter()
+            .collect();
             names.extend(hour.names);
             payload["app_names"] = json!(names);
             payload["hour_start"] = json!(hour.start);
