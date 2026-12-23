@@ -610,6 +610,9 @@ impl<P: Provider> Handler for Runner<P> {
                     .await?;
                     return Ok(());
                 }
+                if hx_store::manual_windows()?.contains(&w.start.timestamp_micros()) {
+                    return Ok(());
+                }
                 let ready_at: chrono::DateTime<Utc> = self
                     .store
                     .interpretation_ready_at(w.start, revision24, interpret_settle_s() as f64)
