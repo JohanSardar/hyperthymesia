@@ -313,6 +313,35 @@ fn parse(envelope: &serde_json::Value) -> Result<Hour> {
     Ok(hour)
 }
 
+/// Add Apple's names to the model's copy only. Keep the original figures too.
+pub(crate) async fn describe_hour(
+    store: &Store,
+    envelope: &hx_schema::Envelope,
+) -> Result<serde_json::Value> {
+    let mut payload = envelope.payload.clone();
+    if payload["kind"] == "screen_time" {
+        // An older or partial report can still be read as sent.
+        if let Ok(hour) = parse(&serde_json::to_value(envelope)?) {
+            // A digest reads the phone's own names and the existing Apple
+            // catalog. It must not perform live lookups for each half-hour.
+            let ids: Vec<_> = hour.apps.iter().map(|(id, _, _)| id).collect();
+            let mut names: BTreeMap<String, String> = sqlx::query_as(
+                "SELECT id,name FROM app_names WHERE name IS NOT NULL
+                 AND id IN (SELECT value FROM json_each($1))",
+            )
+            .bind(sqlx::types::Json(ids))
+            .fetch_all(&store.pool)
+            .await?
+            .into_iter()
+            .collect();
+            names.extend(hour.names);
+            payload["app_names"] = json!(names);
+            payload["hour_start"] = json!(hour.start);
+        }
+    }
+    Ok(payload)
+}
+
 async fn hours(store: &Store, device: &str, before: i64) -> Result<Vec<Hour>> {
     // current_phone_events as of the first page. Apply the boundary to both
     // sides so a later revision cannot displace the one that page counted.

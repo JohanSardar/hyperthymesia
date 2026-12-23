@@ -326,6 +326,51 @@ async fn day(
         Some(&timeline),
     )
     .await?;
+    // A phone and a Mac can be active at the same time. Attribute each
+    // write-up to the records it cites, including those across midnight.
+    let cited: Vec<_> = merged
+        .episodes
+        .iter()
+        .flat_map(|ep| {
+            ep.evidence
+                .iter()
+                .copied()
+                .chain(ep.citations.iter().map(|c| c.id))
+                .chain(
+                    ep.claims
+                        .iter()
+                        .flat_map(|c| c.evidence.iter().chain(&c.outcome_evidence).copied()),
+                )
+        })
+        .collect();
+    let sources: Vec<(i64, String)> = sqlx::query_as(
+        "WITH cited AS (SELECT value FROM json_each($1))
+         SELECT id,connector_instance FROM events WHERE id IN cited
+         UNION ALL
+         SELECT o.id,e.connector_instance FROM ocr_evidence o
+         JOIN events e ON e.id=o.source_event_id WHERE o.id IN cited",
+    )
+    .bind(sqlx::types::Json(cited))
+    .fetch_all(&store.pool)
+    .await?;
+    let phones = crate::agent::phone_names(&store).await?;
+    let mut record_sources = BTreeMap::new();
+    for (id, connector) in sources {
+        if !token.allows(&connector) {
+            continue;
+        }
+        if let Some(device) = connector.strip_prefix("ios:") {
+            record_sources.insert(
+                id,
+                json!({"kind":"phone","name":phones.get(device).map_or("iPhone", String::as_str)}),
+            );
+        } else if connector.starts_with("macos-agent:")
+            || connector.starts_with("macos-media:")
+            || connector.starts_with("companion:")
+        {
+            record_sources.insert(id, json!({"kind":"mac","name":"Mac"}));
+        }
+    }
     let windows = store.window_states(w.start, w.end).await?;
     Ok(Json(json!({
         "window": {"start": ms(w.start), "end": ms(w.end)},
@@ -336,6 +381,7 @@ async fn day(
         "activity": activity,
         "aggregates": timeline.aggregates,
         "revisions": revisions,
+        "record_sources": record_sources,
         "episodes": merged.episodes,
         "tasks": merged.tasks,
         "windows": windows,

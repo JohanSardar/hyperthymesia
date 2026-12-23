@@ -58,12 +58,16 @@ server adds the earlier part. A joined episode you never name through the tool k
 earlier part's title. Do not join when the work genuinely changed.
 Claim: {actor,action,object,outcome,basis,evidence:[integer],outcome_evidence:[integer]}.
 Who did something is your judgement from the evidence. Actor "owner" is for what the owner
-did on this Mac: switching, reading, typing, prompting an agent, reviewing its answer,
+did on their devices: switching, reading, typing, prompting an agent, reviewing its answer,
 browsing. Text another author wrote (an assistant's reply, a message, a post, an app's status
 text) is theirs: a claim about what THEY said or did has that author as actor and basis
 "reported_by_source", while the owner reading or answering it is the owner's own action.
 Words like "says" or "said" on screen settle nothing by themselves; read what happened.
-Never make the Mac, capture or a lane the actor.
+Name the device that supplied the evidence. For phone.activity use recorded_by or iPhone.
+Name the apps used from Screen Time hourly totals and app_names. A notification alone
+does not show use. An hour total gives no exact ordering or minute of use. Do not
+assign an hour's total to each half hour, or add website time to browser time.
+Keep phone and Mac activity distinct. Never make a device, capture or a lane the actor.
 Basis: "observed" when the records show it happening in the episode's own time (cite at
 least one record from that time; a claim that cites none is relabelled reported_by_source);
 "reported_by_source" when a source states it; "inferred" when you conclude it from signals.

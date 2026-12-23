@@ -869,7 +869,13 @@ pub(crate) async fn interpret_window_with_settle(
     // Missing legacy add-ons mean [], so unrelated windows keep their identity.
     let manifests: Vec<Value> = sqlx::query_scalar("SELECT interpretation->'input_manifest' FROM revisions WHERE start_at=$1 AND input_generation=$2 AND json_type(interpretation,'$.input_manifest')='object'")
         .bind(hx_store::Ts::from(window.start)).bind(generation).fetch_all(&store.pool).await?;
+    let prompt_hash = hx_store::hash(PROMPT.as_bytes());
     for manifest in manifests {
+        // Earlier manifests may only have a version. When the stored hash
+        // is available, a changed prompt is a different model input.
+        if manifest["prompt_sha256"].as_str().is_some_and(|hash| hash != prompt_hash) {
+            continue;
+        }
         let namespaces: Vec<String> = serde_json::from_value(manifest["input_namespaces"].clone()).unwrap_or_default();
         let expected = serde_json::to_value(crate::setup::active_addons(store, &namespaces).await?)?;
         let stored = manifest.get("source_addons").cloned().unwrap_or(json!([]));
