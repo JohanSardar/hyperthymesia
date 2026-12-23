@@ -336,6 +336,11 @@ async fn day(
                 .iter()
                 .copied()
                 .chain(ep.citations.iter().map(|c| c.id))
+                .chain(
+                    ep.claims
+                        .iter()
+                        .flat_map(|c| c.evidence.iter().chain(&c.outcome_evidence).copied()),
+                )
         })
         .collect();
     let sources: Vec<(i64, String)> = sqlx::query_as(
@@ -351,12 +356,15 @@ async fn day(
             continue;
         }
         if let Some(device) = connector.strip_prefix("ios:") {
-            record_sources.insert(id, phones.get(device).map_or("iPhone", String::as_str));
+            record_sources.insert(
+                id,
+                json!({"kind":"phone","name":phones.get(device).map_or("iPhone", String::as_str)}),
+            );
         } else if connector.starts_with("macos-agent:")
             || connector.starts_with("macos-media:")
             || connector.starts_with("companion:")
         {
-            record_sources.insert(id, "Mac");
+            record_sources.insert(id, json!({"kind":"mac","name":"Mac"}));
         }
     }
     let windows = store.window_states(w.start, w.end).await?;

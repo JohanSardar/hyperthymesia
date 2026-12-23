@@ -47,7 +47,8 @@ struct MacDay: Codable {
   let episodes: [Episode]
   let tasks: [Group]
   let lanes: [Lane]
-  let record_sources: [String: String]?
+  struct Source: Codable { let kind, name: String }
+  let record_sources: [String: Source]?
   struct Point: Codable {
     let kind: String
     let evidence: Int
@@ -100,11 +101,11 @@ struct MacDay: Codable {
               detail: [claim.basis, claim.outcome].joined(separator: " · "), start: nil, end: nil,
               apps: unique(apps)))
         }
-        let sources = unique(refs.compactMap { ref in
-          record_sources?[String(ref.id)] ?? (phoneIDs.contains(ref.id) ? "iPhone" : nil)
-        })
-        let area = sources.isEmpty ? "Mac" : sources.joined(separator: " · ")
-        let phoneOnly = !sources.isEmpty && !sources.contains("Mac")
+        let sources: [Source] = refs.compactMap { ref in
+          record_sources?[String(ref.id)] ?? (phoneIDs.contains(ref.id) ? Source(kind: "phone", name: "iPhone") : nil)
+        }
+        let area = sources.isEmpty ? "Mac" : unique(sources.map(\.name)).joined(separator: " · ")
+        let phoneOnly = !sources.isEmpty && sources.allSatisfy { $0.kind == "phone" }
         let context = phoneOnly ? [] : visible
         for (from, to, span) in context {
           add(span.evidence)
