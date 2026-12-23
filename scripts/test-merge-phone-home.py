@@ -560,6 +560,19 @@ class MergePhoneHome(unittest.TestCase):
             (0, [(1, "ready", None, "interpretation provider failed")]),
         )
 
+    def test_s4_release_committed_while_sweep_still_running(self):
+        window(self.phone, PHONE_START)
+        day = iso(PHONE_START)[:10]
+        job(self.phone, PHONE_START)
+        write(self.phone, "UPDATE jobs SET payload=json_set(payload,'$.sweep_day',?)", (day,))
+        write(self.phone, "INSERT INTO daily_sweeps VALUES(?,?,1,0)", (day, PHONE_START))
+        self.merge(self.phone)
+        self.snapshot_delta()
+        write(self.delta, "UPDATE jobs SET state='running',lease_owner='phone',leased_version=1,lease_until=?", (PHONE_START + 1,))
+        write(self.delta, "DELETE FROM daily_sweeps")
+        self.merge(self.delta)
+        self.assertEqual(read(self.home, "SELECT * FROM daily_sweeps"), [])
+
     def test_s4_deferred_sweep_can_release_its_start(self):
         window(self.phone, PHONE_START)
         day = datetime.now(timezone.utc).date().isoformat()
