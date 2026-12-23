@@ -621,3 +621,500 @@ async fn coverage_cursor_keeps_the_time_zone_when_a_phone_travels() {
         assert_eq!(resumed[field], expected[field], "{field}: {resumed}");
     }
 }
+
+#[tokio::test]
+async fn owner_actions_and_phone_receipts() {
+    let (_dir, store, router, agent, phone) = setup().await;
+    let run = |args| tool(&router, &agent, "run_action", args);
+    let names = tool(&router, &agent, "list_actions", json!({})).await;
+    let actions = names["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), hx_agent_api::actions::catalog().count());
+    let pending = run(json!({"name":"phone_entry","arguments":{"title":"Example","start":"2026-01-03T12:00:00Z"}})).await;
+    assert_eq!(pending["status"], "pending", "{pending}");
+    let id = &pending["record"]["id"];
+    let uri = "/v1/phone/phone/operations";
+    let get = || {
+        router.clone().oneshot(
+            Request::get(uri)
+                .header("authorization", format!("Bearer {phone}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let reply = get()
+        .await
+        .unwrap()
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let queued: Value = serde_json::from_slice(&reply).unwrap();
+    assert_eq!(queued[0]["id"], *id);
+    post(&router, uri, &phone, json!({"id":id,"status":"applied"})).await;
+    let receipt = run(json!({"name":"phone_result","arguments":{"id":id}})).await;
+    assert_eq!(receipt["status"], "applied", "{receipt}");
+    assert_eq!(
+        get()
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+        "[]"
+    );
+    let link = run(
+        json!({"name":"agent_link","arguments":{"name":"Test CLI","server":"http://localhost"}}),
+    )
+    .await;
+    let url = url::Url::parse(link["record"]["link"].as_str().unwrap()).unwrap();
+    let code = url
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+    let login = post(&router, "/v1/agent/connect", "", json!({"code":code})).await;
+    assert!(store.redeem_agent_link(&code).await.unwrap().is_none());
+    let cli = login["token"].as_str().unwrap();
+    let update = tool(
+        &router,
+        cli,
+        "run_action",
+        json!({"name":"update_settings","arguments":{"appearance":"dark"}}),
+    )
+    .await;
+    assert_eq!(
+        update["record"]["settings"]["appearance"], "dark",
+        "{update}"
+    );
+    let repeat =
+        run(json!({"name":"update_settings","arguments":{"appearance":"light"},"cursor":"123"}))
+            .await;
+    assert_eq!(repeat["error"]["code"], "bad_input");
+    assert_eq!(
+        run(json!({"name":"settings"})).await["record"]["settings"]["appearance"],
+        "dark"
+    );
+}
+
+#[tokio::test]
+async fn health_hour_replay_and_title_filter() {
+    let (_dir, _store, router, agent, phone) = setup().await;
+    let send = |revision: &str, value: i64| {
+        post(
+            &router,
+            "/v1/phone/phone/events",
+            &phone,
+            json!({"events":[{
+                "kind":"health","id":"health.hour.steps.100","revision":revision,
+                "title":"Walk","summary":"Hourly steps","start":"2026-01-03T12:00:00Z","end":"2026-01-03T13:00:00Z",
+                "observed_at":"2026-01-03T13:01:00Z","time_zone":"America/New_York",
+                "measures":[{"metric":"HKQuantityTypeIdentifierStepCount","value":value,"unit":"count","category":"hourly"}]
+            }]}),
+        )
+    };
+    send("a", 123).await;
+    send("a", 123).await;
+    send("b", 139).await;
+    let steps = tool(&router, &agent, "get_health", json!({"measure":"steps"})).await;
+    assert_eq!(steps["coverage"]["records"], 1, "{steps}");
+    assert_eq!(steps["coverage"]["totals"][0]["total"], 139.0);
+    let all = tool(&router, &agent, "search", json!({"query":"Walk"})).await;
+    assert_eq!(all["coverage"]["matching_records"], 2, "{all}");
+    let titles = tool(
+        &router,
+        &agent,
+        "search",
+        json!({"query":"Walk","field":"window_title"}),
+    )
+    .await;
+    assert_eq!(titles["coverage"]["matching_records"], 0, "{titles}");
+}
+
+#[tokio::test]
+async fn review_screen_time_uses_numeric_seconds_before_rounding() {
+    let (_dir, _store, router, agent, phone) = setup().await;
+    report(&router, &phone, 0, &[]).await;
+    let events: Vec<_> = (12..14)
+        .map(|hour| {
+            let start = format!("2026-01-03T{hour}:00:00Z");
+            let end = format!("2026-01-03T{}:00:00Z", hour + 1);
+            json!({
+                "kind":"screen_time","id":format!("screen_time.{start}"),"revision":"a",
+                "title":"Screen Time","summary":"Recorded usage","start":start,
+                "end":end,"observed_at":end,
+                "details":{"Total (s)":"1","Pickups":"0","Notifications":"0"},
+                "measures":[
+                    {"metric":"total.seconds","value":1.49,"unit":"s"},
+                    {"metric":"total.pickups","value":0,"unit":"count"},
+                    {"metric":"total.notifications","value":0,"unit":"count"}
+                ]
+            })
+        })
+        .collect();
+    let ack = post(
+        &router,
+        "/v1/phone/phone/events",
+        &phone,
+        json!({"events":events}),
+    )
+    .await;
+    assert_eq!(ack["accepted"].as_array().unwrap().len(), 2);
+    let answer = tool(
+        &router,
+        &agent,
+        "get_screen_time",
+        json!({
+            "start_date":"2026-01-03","end_date":"2026-01-03","group_by":"day"
+        }),
+    )
+    .await;
+    let seconds = answer["total"]["seconds"].as_f64().unwrap();
+    assert_eq!(
+        seconds.round(),
+        3.0,
+        "two Apple observations of 1.49 s totaled {seconds} s"
+    );
+}
+
+#[tokio::test]
+async fn review_health_returns_stored_sleep_duration() {
+    let (_dir, _store, router, agent, phone) = setup().await;
+    let ack = post(
+        &router,
+        "/v1/phone/phone/events",
+        &phone,
+        json!({"events":[{
+            "kind":"health","id":"health.sleep.42","revision":"a",
+            "title":"Sleep","summary":"8h","start":"2026-01-03T00:00:00Z",
+            "end":"2026-01-03T08:00:00Z","observed_at":"2026-01-03T08:01:00Z",
+            "details":{"Asleep (s)":"28800.0","Source":"Apple Health","Stages":"Core"}
+        }]}),
+    )
+    .await;
+    assert_eq!(ack["accepted"].as_array().unwrap().len(), 1);
+    let answer = tool(
+        &router,
+        &agent,
+        "get_health",
+        json!({
+            "measure":"sleep","format":"records","time_zone":"UTC"
+        }),
+    )
+    .await;
+    assert_eq!(
+        answer["rows"][0]["value"].as_f64(),
+        Some(28_800.0),
+        "stored sleep duration returned no numeric value"
+    );
+    assert_eq!(answer["rows"][0]["unit"], "s");
+}
+
+#[tokio::test]
+async fn review_timeline_keeps_history_from_a_merged_device() {
+    let (_dir, store, router, agent, phone) = setup().await;
+    let previous = store
+        .create_token(
+            "Previous phone",
+            vec!["ios:previous".into()],
+            vec!["ingest".into()],
+        )
+        .await
+        .unwrap();
+    for (device, login) in [("phone", &phone), ("previous", &previous)] {
+        let ack = post(&router, &format!("/v1/phone/{device}/events"), login, json!({"events":[{
+            "kind":"manual","id":"manual.fixture","revision":"a","title":"Journal entry","summary":"",
+            "start":"2026-01-03T00:00:00Z","observed_at":"2026-01-03T00:00:00Z"
+        }]})).await;
+        assert_eq!(ack["accepted"].as_array().unwrap().len(), 1);
+    }
+    let merged = tool(
+        &router,
+        &agent,
+        "run_action",
+        json!({
+            "name":"merge","arguments":{"devices":["previous"],"into":"phone"}
+        }),
+    )
+    .await;
+    assert_eq!(merged["record"]["merged"], json!(["previous"]));
+    let app = tool(&router, &agent, "run_action", json!({"name":"devices"})).await;
+    assert_eq!(app["record"]["devices"][0]["records"], 2);
+    let answer = tool(
+        &router,
+        &agent,
+        "get_timeline",
+        json!({"device":"Test phone","kind":"manual"}),
+    )
+    .await;
+    assert_eq!(
+        answer["coverage"]["matching_records"], 2,
+        "filtered agent timeline omitted the merged device"
+    );
+}
+
+#[tokio::test]
+async fn review_timeline_cursor_survives_new_uploads() {
+    let (_dir, _store, router, agent, phone) = setup().await;
+    let upload = |day: u8| {
+        let at = format!("2026-01-{day:02}T00:00:00Z");
+        post(
+            &router,
+            "/v1/phone/phone/events",
+            &phone,
+            json!({"events":[{
+                "kind":"manual","id":format!("manual.{day}"),"revision":"a",
+                "title":format!("Entry {day}"),"summary":"","start":at,"observed_at":at
+            }]}),
+        )
+    };
+    upload(1).await;
+    upload(2).await;
+    let first = tool(
+        &router,
+        &agent,
+        "get_timeline",
+        json!({"kind":"manual","limit":1}),
+    )
+    .await;
+    assert_eq!(first["rows"][0]["source_key"], "manual.2");
+    let cursor = first["next_cursor"].as_str().expect("older entry to read");
+    upload(3).await;
+    let continued = tool(
+        &router,
+        &agent,
+        "get_timeline",
+        json!({
+            "kind":"manual","limit":1,"cursor":cursor
+        }),
+    )
+    .await;
+    assert_eq!(
+        continued["rows"][0]["source_key"], "manual.1",
+        "continuation after a new upload repeated the previously returned activity"
+    );
+}
+
+#[tokio::test]
+async fn review_phone_signout_before_disconnect_is_unconfirmed() {
+    let (_dir, _store, router, agent, phone) = setup().await;
+    let pending = tool(
+        &router,
+        &agent,
+        "run_action",
+        json!({"name":"phone_signout"}),
+    )
+    .await;
+    assert_eq!(pending["status"], "pending");
+    let operation_id = &pending["record"]["id"];
+    assert!(operation_id.is_string());
+    post(
+        &router,
+        "/v1/phone/phone/operations",
+        &phone,
+        json!({"id":operation_id,"status":"signing_out"}),
+    )
+    .await;
+    let receipt = tool(
+        &router,
+        &agent,
+        "run_action",
+        json!({
+            "name":"phone_result","arguments":{"id":operation_id}
+        }),
+    )
+    .await;
+    assert_eq!(receipt["status"], "signing_out");
+    assert_eq!(
+        hx_agent_api::exit_status(&receipt),
+        5,
+        "the CLI marked a pre-sign-out receipt as done"
+    );
+}
+
+#[tokio::test]
+async fn review_archived_phone_keeps_screen_time_totals() {
+    let (_dir, store, router, agent, phone) = setup().await;
+    report(&router, &phone, 0, &[]).await;
+    post(
+        &router,
+        "/v1/phone/phone/events",
+        &phone,
+        json!({"events":[{
+            "kind":"screen_time","id":"screen_time.2026-01-03T12:00:00Z","revision":"a",
+            "title":"Screen Time","summary":"Recorded usage","start":"2026-01-03T12:00:00Z",
+            "end":"2026-01-03T13:00:00Z","observed_at":"2026-01-03T13:00:00Z",
+            "details":{"Total (s)":"35","Pickups":"0","Notifications":"0"}
+        }]}),
+    )
+    .await;
+    let args = json!({"start_date":"2026-01-03","end_date":"2026-01-03","group_by":"day"});
+    let before = tool(&router, &agent, "get_screen_time", args.clone()).await;
+    assert_eq!(before["total"]["seconds"], 35);
+    assert!(
+        store
+            .revoke_token(&hx_store::hash(phone.as_bytes()))
+            .await
+            .unwrap()
+    );
+
+    let history = tool(
+        &router,
+        &agent,
+        "list_records",
+        json!({"device":"phone","kind":"screen_time"}),
+    )
+    .await;
+    assert_eq!(
+        history["coverage"]["matching_records"], 1,
+        "revoking a phone keeps uploaded history"
+    );
+    let after = tool(&router, &agent, "get_screen_time", args).await;
+    assert_eq!(
+        after["total"]["seconds"], 35,
+        "archived Screen Time returned {}",
+        after["error"]["code"]
+    );
+}
+
+async fn review_upload_screen_time(router: &Router, device: &str, login: &str, seconds: u32) {
+    let ack = post(
+        router,
+        &format!("/v1/phone/{device}/events"),
+        login,
+        json!({"events":[{
+            "kind":"screen_time","id":"screen_time.2026-01-03T12:00:00Z","revision":"a",
+            "title":"Screen Time","summary":"","start":"2026-01-03T12:00:00Z",
+            "end":"2026-01-03T13:00:00Z","observed_at":"2026-01-03T13:00:00Z",
+            "details":{"Total (s)":seconds.to_string(),"Pickups":"0","Notifications":"0"}
+        }]}),
+    )
+    .await;
+    assert_eq!(ack["accepted"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn review_archived_phone_preserves_current_screen_time_default() {
+    let (_dir, store, router, agent, phone) = setup().await;
+    let archived = store
+        .create_token(
+            "Old phone",
+            vec!["ios:old-phone".into()],
+            vec!["ingest".into()],
+        )
+        .await
+        .unwrap();
+    review_upload_screen_time(&router, "phone", &phone, 35).await;
+    review_upload_screen_time(&router, "old-phone", &archived, 74).await;
+    assert!(
+        store
+            .revoke_token(&hx_store::hash(archived.as_bytes()))
+            .await
+            .unwrap()
+    );
+
+    let args = json!({"start_date":"2026-01-03","end_date":"2026-01-03","group_by":"day"});
+    let mut archived_args = args.clone();
+    archived_args["device"] = json!("Old phone");
+    let historical = tool(&router, &agent, "get_screen_time", archived_args).await;
+    assert_eq!(historical["total"]["seconds"], 74);
+
+    let current = tool(&router, &agent, "get_screen_time", args).await;
+    assert_eq!(
+        current["total"]["seconds"], 35,
+        "current default returned {}",
+        current["error"]["code"]
+    );
+}
+
+#[tokio::test]
+async fn review_archived_phone_does_not_rename_paired_phone_for_controls() {
+    let (_dir, store, router, agent, _phone) = setup().await;
+    let archived = store
+        .create_token(
+            "Test phone",
+            vec!["ios:old-phone".into()],
+            vec!["ingest".into()],
+        )
+        .await
+        .unwrap();
+    review_upload_screen_time(&router, "old-phone", &archived, 74).await;
+    assert!(
+        store
+            .revoke_token(&hx_store::hash(archived.as_bytes()))
+            .await
+            .unwrap()
+    );
+
+    let result = tool(
+        &router,
+        &agent,
+        "run_action",
+        json!({"name":"phone_settings","device":"Test phone"}),
+    )
+    .await;
+    assert_eq!(
+        result["status"], "pending",
+        "existing device name returned {}",
+        result["error"]["code"]
+    );
+}
+
+#[tokio::test]
+async fn review_timeline_cursor_keeps_pending_writeup_during_rerun() {
+    let (_dir, store, router, agent, _) = setup().await;
+    let older = hx_store::window_at("2026-01-03T12:00:00Z".parse().unwrap());
+    let newer = hx_store::window_at("2026-01-04T12:00:00Z".parse().unwrap());
+    let old_generation = store.generation(older).await.unwrap();
+    let new_generation = store.generation(newer).await.unwrap();
+    let (original, published) = store
+        .publish_revision_key(
+            older,
+            old_generation,
+            json!({"summary":"Original write-up"}),
+            "review-original",
+        )
+        .await
+        .unwrap();
+    assert!(published);
+    let (_, published) = store
+        .publish_revision_key(
+            newer,
+            new_generation,
+            json!({"summary":"Newer window"}),
+            "review-newer",
+        )
+        .await
+        .unwrap();
+    assert!(published);
+
+    let args = json!({"kind":"revision","limit":1});
+    let first = tool(&router, &agent, "get_timeline", args.clone()).await;
+    assert_eq!(first["coverage"]["matching_records"], 2);
+    let cursor = first["next_cursor"]
+        .as_str()
+        .expect("older write-up on page two");
+    let (rerun, published) = store
+        .publish_revision_key(
+            older,
+            old_generation,
+            json!({"summary":"Rerun write-up"}),
+            "review-rerun",
+        )
+        .await
+        .unwrap();
+    assert!(published);
+    let mut continued_args = args;
+    continued_args["cursor"] = json!(cursor);
+    let continued = tool(&router, &agent, "get_timeline", continued_args).await;
+    assert!(
+        [format!("revision:{original}"), format!("revision:{rerun}")]
+            .iter()
+            .any(|id| continued["rows"][0]["id"] == *id),
+        "the older write-up disappeared from the traversal: {}",
+        continued["rows"],
+    );
+}

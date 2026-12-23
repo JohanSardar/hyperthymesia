@@ -94,6 +94,33 @@ pub fn window_at(t: DateTime<Utc>) -> Interval {
     }
 }
 impl Store {
+    pub async fn agent_link(&self, name: &str) -> Result<String> {
+        let code = random_secret()?;
+        sqlx::query("INSERT INTO agent_links(hash,name) VALUES($1,$2)")
+            .bind(hash(code.as_bytes()))
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(code)
+    }
+    pub async fn redeem_agent_link(&self, code: &str) -> Result<Option<String>> {
+        let mut tx = self.begin_write().await?;
+        let name: Option<String> =
+            sqlx::query_scalar("DELETE FROM agent_links WHERE hash=$1 RETURNING name")
+                .bind(hash(code.as_bytes()))
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(name) = name else { return Ok(None) };
+        let token = random_secret()?;
+        sqlx::query("INSERT INTO device_tokens(hash,name,prefixes,scopes) VALUES($1,$2,'[]',$3)")
+            .bind(hash(token.as_bytes()))
+            .bind(name)
+            .bind(json!(["agent"]))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(token))
+    }
     pub async fn create_token(
         &self,
         name: &str,

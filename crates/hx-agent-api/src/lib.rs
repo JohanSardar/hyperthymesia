@@ -5,14 +5,17 @@ use schemars::{JsonSchema, Schema, generate::SchemaSettings, transform::transfor
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
+pub mod actions;
 pub mod blocks;
 mod reads;
 pub mod screen_time;
 
 pub fn tools(phones: &[Phone]) -> Vec<Tool> {
     let mut tools = vec![screen_time::tool(phones)];
-    tools.extend(blocks::tools(phones));
+    let paired: Vec<_> = phones.iter().filter(|p| p.paired).cloned().collect();
+    tools.extend(blocks::tools(&paired));
     tools.extend(reads::tools());
+    tools.extend(actions::tools());
     tools
 }
 
@@ -33,6 +36,7 @@ pub struct Phone {
     pub zone: Tz,
     /// Whether it has ever sent Screen Time.
     pub sends_screen_time: bool,
+    pub paired: bool,
 }
 
 fn device_input(phones: &[Phone], description: &str) -> Value {
@@ -122,7 +126,7 @@ pub fn exit_status(answer: &Value) -> u8 {
         Some("server_error" | "action_failed") => 1,
         Some(_) => 2,
         None => match answer["status"].as_str() {
-            Some("waiting_for_phone" | "pending" | "replaced") => 5,
+            Some("waiting_for_phone" | "pending" | "replaced" | "signing_out" | "locating") => 5,
             Some("failed") => 1,
             _ => 0,
         },

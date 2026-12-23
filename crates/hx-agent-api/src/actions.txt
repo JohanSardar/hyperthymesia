@@ -1,0 +1,92 @@
+recording GET recording|Recording state, pause and exclusions
+pause PUT recording/pause|Pause Mac capture. until is an RFC3339 instant
+resume PUT recording/pause|Resume recording now
+never_record PUT recording/never-record|Replace recording exclusions with apps [{bundle_id,name}] and sites [host]
+settings GET settings|Read every preference, storage and logins
+update_settings PUT settings|Set any preference. Pass changed settings as fields. Read settings for current keys, including nested objects. retention and shortcuts replace their whole maps
+models GET models|Available models. Optional provider
+check_model POST model/check|Check the current configured model
+set_gateway_key PUT settings/gateway-key|Save gateway key in key
+remove_gateway_key DELETE settings/gateway-key|Remove the gateway key
+providers GET providers|Available sign-ins
+signin POST providers/{id}/signin|Start provider sign-in for id
+signin_status GET providers/{id}/signin|Read sign-in progress for id
+signin_cancel DELETE providers/{id}/signin|Cancel sign-in for id
+runs GET runs|Run history. Optional before, pass_before, pull_before and limit
+agent_runs GET agent-runs|List write-up runs with optional before
+run_detail GET agent-runs/{id}|Read write-up run id
+rerun POST agent-runs/{id}/rerun|Queue a pass id again using the configured model. As in Runs, unchanged inputs and model settings can produce skipped. Check agent_runs for the outcome
+devices GET devices|List devices, labels and merges
+rename PUT devices/{id}|Set device id to name, null resets
+merge POST devices/merge|Merge devices array into device ID in into
+unmerge POST devices/{id}/unmerge|Undo merge of device id
+pair_mac POST devices/pair|Pair a Mac by name and optional reach (local or remote)
+storage GET storage|Inspect storage, retention and disk usage
+clean_up POST storage/clean-up|Run retention cleanup
+backups GET backups|List backups and restore state
+backup POST backups|Back up this home
+delete_backup DELETE backups/{id}|Delete named backup id
+restore POST backups/{id}/restore|Restore named backup id on server restart
+erase_plan POST erase/plan|Count affected records for RFC3339 start and end
+erase POST erase|Erase history from RFC3339 start through exclusive end, including dependent write-ups outside that range and all agent tables. See erase_plan
+erase_log GET erase/log|Read deletion history
+export GET export|Export original JSON lines for RFC3339 from and to
+server GET server|Inspect server status and paths
+logs GET server/logs|Read server logs
+repair POST server/repair|Repair server jobs
+restart POST server/restart|Restart the managed home
+setup GET setup|Read setup progress
+permissions POST setup/permissions|Open Mac permission setup
+proof GET setup/proof|Check capture proof
+pair_elsewhere POST setup/pair-elsewhere|Connect to another home using link
+catalog GET connections/catalog|Discover connection types
+connections GET connections|List connections
+connect POST connections|Supply exactly one of catalog_id, connection or import_config. Use connection {kind: api, base_url, probe_path, method, headers, body}, {kind: mcp, transport, url or argv}, or {kind: cli, argv}. The probe must return JSON. Optional name, description, key, variables, history_days, cli_home, import_name
+source POST sources|Create a source with name, description, optional key, probe, cli_home
+connection GET connections/{id}|Inspect source id
+update_source PATCH connections/{id}|Change enabled or key for source id
+setup_source POST connections/{id}/setup|Run setup for source id
+reconnect POST connections/{id}/reconnect|Reconnect source id with optional key
+entries GET connections/{id}/entries|Read entries for source id, optional before
+oauth POST connections/oauth|Start OAuth with a source ID in source or supply name, description, history_days and config {client_id, client_secret, authorization_url, token_url, redirect_uri, scopes (string), origins (array of URLs)}
+oauth_finish POST connections/oauth/finish|Finish OAuth with state and redirected_url
+recipes GET recipes|List recipes, optional source ID in source
+set_recipe PATCH recipes/{id}|Set enabled for recipe id
+retry_recipe POST recipes/{id}/retry|Retry pull for recipe id
+addons GET addons|List add-ons, optional source ID in source
+set_addon PATCH addons/{id}|Set enabled for add-on id
+agent GET agent|Read agent configuration
+agent_tables GET agent-tables|Inspect agent tables
+logins GET settings/tokens|List all logins and revocations
+revoke_login DELETE settings/tokens/{id}|Revoke login id
+create_login LOCAL -|Create a login with name. Default scopes [agent], optional prefixes and scopes
+pair_phone LOCAL -|Pair an iPhone using name and server URL
+pair_codes LOCAL -|List pairing codes by id
+revoke_pair LOCAL -|Revoke pairing code id
+account_link LOCAL -|Create an account link
+phone_detail LOCAL -|Request extra detail for an evidence id
+agent_link LOCAL -|Create single-use hx connect link with name and server URL
+phone_sensor PHONE -|Enable or disable source health, motion, location or screen_time with enabled
+phone_share PHONE -|Change sharing for source health, location, motion, manual, screen_time or shortcut with enabled
+phone_details PHONE -|Set extra detail sharing with enabled
+phone_sync PHONE -|Refresh sensors and sync now
+phone_resend PHONE -|Reset delivery and resend journal
+phone_entry PHONE -|Create manual entry with title, start (RFC3339), optional end, project and note
+phone_shortcut PHONE -|Log a Shortcuts event using title, action (open, close or event) and start
+phone_places PHONE -|List saved places
+phone_add_place PHONE -|Request a place at the phone's present location using name and radius in meters
+phone_remove_place PHONE -|Remove saved place by id
+phone_reader PHONE -|Set reader login with token
+phone_settings PHONE -|Report sensors, sharing and connection state
+phone_disconnect PHONE -|Disconnect the paired phone
+phone_signout PHONE -|Sign out of the connected account
+phone_result LOCAL -|Read result of a phone operation using id
+phone_sample PHONE -|Show or hide sample data with enabled
+phone_portal PHONE -|Set the account portal using server URL
+doctor LOCAL -|Check state, database schema and current interpretation leases
+backup_to LOCAL -|Write an online snapshot to server path to
+restore_to LOCAL -|Restore backup from server path from into absent or empty path to
+compile LOCAL -|Compile windows between RFC3339 from and to
+interpret LOCAL -|Interpret windows between RFC3339 from and to using the configured model
+tables LOCAL -|List original tables and columns. Set database to core or agent
+table LOCAL -|Export any table in full as JSON Lines, with database (core or agent) and table name in table. Binary cells use base64. Continue with next_cursor

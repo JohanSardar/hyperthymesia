@@ -16,6 +16,12 @@ enum Format {
     Records,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SearchField {
+    WindowTitle,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Input {
@@ -28,6 +34,7 @@ struct Input {
     id: Option<Value>,
     blob: Option<String>,
     query: Option<String>,
+    field: Option<SearchField>,
     measure: Option<String>,
     activity: Option<String>,
     format: Option<Format>,
@@ -114,14 +121,21 @@ pub async fn run(door: &Door, name: &str, args: Value) -> Result<Value, Fail> {
         }
     }
     let mut input: Input = parse(args)?;
-    let skip = input
-        .cursor
-        .as_deref()
-        .unwrap_or("0")
-        .parse::<usize>()
-        .ok()
-        .filter(|n| *n <= i64::MAX as usize)
-        .ok_or_else(|| bad("Use next_cursor from the previous page."))?;
+    let invalid = || bad("Use next_cursor from the previous page.");
+    let mut snapshot = None;
+    let skip = match (name, input.cursor.as_deref()) {
+        (_, None) => 0,
+        ("get_record" | "get_status", Some(n)) => n.parse::<usize>().map_err(|_| invalid())?,
+        (_, Some(encoded)) => {
+            let cursor: Cursor = serde_json::from_str(encoded).map_err(|_| invalid())?;
+            let skip = cursor.offset;
+            snapshot = Some(cursor);
+            skip
+        }
+    };
+    if skip > i64::MAX as usize {
+        return Err(invalid());
+    }
     let limit = input.limit.unwrap_or(usize::MAX);
     if limit == 0 {
         return Err(bad("limit must be at least one"));
@@ -132,7 +146,7 @@ pub async fn run(door: &Door, name: &str, args: Value) -> Result<Value, Fail> {
     if name == "get_record" {
         return record(&door.store, &input, skip).await;
     }
-    let phone = door.phones.iter().find(|p| {
+    let phone = door.history.iter().find(|p| {
         input
             .device
             .as_ref()
@@ -162,35 +176,96 @@ pub async fn run(door: &Door, name: &str, args: Value) -> Result<Value, Fail> {
     }
     let mut result = answer();
     result["showing"] = json!({"from":input.from,"to_exclusive":input.to,"time_zone":tz.name(),"device":input.device,"source":input.source,"kind":input.kind,"order":"newest first","omitted_filters":"all recorded"});
+    let devices = match &input.device {
+        Some(device) => {
+            let mut ids = vec![device.clone()];
+            for (original, kept) in crate::admin_api::device_aliases(&door.store).await? {
+                if &kept == device {
+                    ids.push(original);
+                }
+            }
+            Some(sqlx::types::Json(ids))
+        }
+        None => None,
+    };
+    let mut cursor = if let Some(cursor) = snapshot {
+        cursor
+    } else {
+        let (before, last_revision): (i64, i64) = sqlx::query_as(
+            "SELECT next_id,coalesce((SELECT max(id) FROM revisions),0) FROM evidence_seq",
+        )
+        .fetch_one(&door.store.pool)
+        .await
+        .context("read snapshot")?;
+        Cursor {
+            before,
+            last_revision,
+            offset: 0,
+            at: None,
+            id: Value::Null,
+        }
+    };
     let range = Range {
         from,
         to,
         tz,
         skip,
         limit,
+        devices,
+        cursor: &cursor,
     };
-    if name == "get_health" {
-        health(&door.store, &input, range, result).await
+    let mut response = if name == "get_health" {
+        health(&door.store, &input, range, result).await?
     } else {
-        records(&door.store, name, &input, range, result).await
+        records(&door.store, name, &input, range, result).await?
+    };
+    if response.get("next_cursor").is_some() {
+        let rows = response["rows"].as_array().context("page rows")?;
+        cursor.offset += rows.len();
+        if name != "get_health" {
+            let last = rows.last().context("page end")?;
+            cursor.at = boundary(last["at"].as_str(), tz)?;
+            // A timeline entry belongs to its window even when a rerun
+            // replaces the write-up or fills a previously empty window.
+            cursor.id = if name == "get_timeline" && last["id"].is_string() {
+                json!(format!("window:{}", cursor.at.context("window time")?))
+            } else {
+                last["id"].clone()
+            };
+        }
+        response["next_cursor"] = json!(json!(cursor).to_string());
     }
+    Ok(response)
 }
 
-struct Range {
+// Freeze the evidence sequence on the first page. For activity use a keyset
+// as well, so erasing an earlier row cannot shift later ones past the cursor.
+#[derive(Deserialize, serde::Serialize)]
+struct Cursor {
+    before: i64,
+    last_revision: i64,
+    offset: usize,
+    at: Option<i64>,
+    id: Value,
+}
+
+struct Range<'a> {
     from: i64,
     to: i64,
     tz: Tz,
     skip: usize,
     limit: usize,
+    devices: Option<sqlx::types::Json<Vec<String>>>,
+    cursor: &'a Cursor,
 }
 
 async fn status(door: &Door, skip: usize, limit: usize) -> Result<Value, Fail> {
     let store = &door.store;
     let labels = crate::admin_api::device_labels(store).await?;
     let mut rows = Vec::new();
-    for p in &door.phones {
+    for p in &door.history {
         let c = crate::control::load(store, &p.device).await?;
-        rows.push(json!({"device":p.device,"name":p.name,"time_zone":p.zone.name(),"blocked":c.as_ref().map(|x|&x.reported),"reported_at":c.map(|x|x.reported_at)}));
+        rows.push(json!({"device":p.device,"name":p.name,"paired":p.paired,"time_zone":p.zone.name(),"blocked":c.as_ref().map(|x|&x.reported),"reported_at":c.map(|x|x.reported_at)}));
     }
     type Group = (String, Option<String>, String, i64, i64, i64, i64);
     let groups:Vec<Group>=sqlx::query_as(
@@ -203,9 +278,12 @@ async fn status(door: &Door, skip: usize, limit: usize) -> Result<Value, Fail> {
         .fetch_all(&store.pool).await.context("inventory")?;
     for (source, device, kind, count, start, end, sync) in groups {
         let label = device.as_ref().and_then(|d| {
-            labels
-                .get(d)
-                .or_else(|| door.phones.iter().find(|p| &p.device == d).map(|p| &p.name))
+            labels.get(d).or_else(|| {
+                door.history
+                    .iter()
+                    .find(|p| &p.device == d)
+                    .map(|p| &p.name)
+            })
         });
         rows.push(json!({"source":source,"device":device,"name":label,"kind":kind,"records":count,"first":instant(start),"last":instant(end),"last_received":instant(sync)}));
     }
@@ -315,7 +393,7 @@ async fn records(
     store: &Store,
     name: &str,
     i: &Input,
-    r: Range,
+    r: Range<'_>,
     mut result: Value,
 ) -> Result<Value, Fail> {
     let Range {
@@ -324,6 +402,8 @@ async fn records(
         tz,
         skip,
         limit,
+        devices,
+        cursor,
     } = r;
     let search = name == "search";
     if search && i.query.as_deref().is_none_or(|q| q.trim().is_empty()) {
@@ -335,32 +415,37 @@ async fn records(
     let sql = r#"
       WITH matches AS MATERIALIZED (
         SELECT e.id id,e.source_start at FROM events e
-         WHERE e.source_start<$2 AND (e.source_start>=$1 OR e.source_end>$1)
-         AND ($4 IS NULL OR e.device=$4) AND ($5 IS NULL OR e.connector_instance=$5)
-         AND ($6 IS NULL OR e.kind=$6 OR (e.kind='phone.activity' AND
+         WHERE e.id<$10 AND e.source_start<$2 AND (e.source_start>=$1 OR e.source_end>$1)
+         AND ($4 IS NULL OR e.device IN (SELECT value FROM json_each($4))) AND ($5 IS NULL OR e.connector_instance=$5)
+         AND ($6 IS NULL OR (e.kind=$6 AND (e.kind<>'phone.activity' OR e.envelope->>'$.payload.kind' IS NULL)) OR (e.kind='phone.activity' AND
               (e.envelope->>'$.payload.kind'=$6 OR substr(e.source_key,1,length($6)+1)=$6||'.')))
-         AND ($3=0 OR e.kind<>'phone.activity' OR EXISTS (SELECT 1 FROM current_phone_events c WHERE c.id=e.id))
-         AND ($7 IS NULL OR e.id IN (SELECT rowid FROM normalized_fts WHERE normalized_fts MATCH $8)
-              OR instr(lower(e.envelope),lower($7)))
+         AND ($3=0 OR e.kind<>'phone.activity' OR (e.envelope->>'$.operation'<>'delete' AND NOT EXISTS (
+             SELECT 1 FROM events newer WHERE newer.connector_instance=e.connector_instance AND newer.source_key=e.source_key
+             AND newer.id<$10 AND (newer.observed_at,newer.revision)>(e.observed_at,e.revision))))
+         AND (CASE WHEN $11 THEN instr(lower(e.envelope->>'$.payload.window_title'),lower($7)) ELSE ($7 IS NULL OR e.id IN (SELECT rowid FROM normalized_fts WHERE normalized_fts MATCH $8)
+              OR instr(lower(e.envelope),lower($7))) END)
         UNION ALL
         SELECT o.id,e.source_start FROM ocr_evidence o JOIN events e ON e.id=o.source_event_id
-          WHERE e.source_start>=$1 AND e.source_start<$2 AND ($6 IS NULL OR $6='ocr.text')
-          AND ($4 IS NULL OR e.device=$4) AND ($5 IS NULL OR e.connector_instance=$5)
+          WHERE NOT $11 AND o.id<$10 AND e.source_start>=$1 AND e.source_start<$2 AND ($6 IS NULL OR $6='ocr.text')
+          AND ($4 IS NULL OR e.device IN (SELECT value FROM json_each($4))) AND ($5 IS NULL OR e.connector_instance=$5)
           AND ($7 IS NULL OR EXISTS (SELECT 1 FROM ocr_derived d WHERE d.id=o.id AND instr(lower(d.envelope),lower($7))))
         UNION ALL
-        SELECT id,created_at FROM live_snapshots WHERE created_at>=$1 AND created_at<$2
+        SELECT id,created_at FROM live_snapshots WHERE id<$10 AND created_at>=$1 AND created_at<$2
           AND $4 IS NULL AND ($5 IS NULL OR connector_instance=$5) AND ($6 IS NULL OR envelope->>'kind'=$6)
-          AND ($7 IS NULL OR instr(lower(envelope),lower($7)))
+          AND (CASE WHEN $11 THEN instr(lower(envelope->>'$.payload.window_title'),lower($7)) ELSE ($7 IS NULL OR instr(lower(envelope),lower($7))) END)
         UNION ALL
         SELECT 'revision:'||r.id,r.start_at FROM revisions r JOIN windows w ON w.start_at=r.start_at
-          WHERE r.start_at<$2 AND w.end_at>$1 AND ($3=0 OR w.canonical_revision=r.id)
+          WHERE NOT $11 AND r.start_at<$2 AND w.end_at>$1
+          AND (CASE WHEN $3 THEN w.canonical_revision=r.id ELSE r.id<=$12 END)
           AND $4 IS NULL AND ($5 IS NULL OR $5='home') AND ($6 IS NULL OR $6='revision')
           AND ($7 IS NULL OR instr(lower(r.interpretation),lower($7)))
         UNION ALL
         SELECT 'window:'||start_at,start_at FROM windows WHERE $3 AND canonical_revision IS NULL
           AND start_at<$2 AND end_at>$1 AND $4 IS NULL AND ($5 IS NULL OR $5='home') AND ($6 IS NULL OR $6='no_write_up')
       ), selected AS (
-        SELECT id,at FROM matches ORDER BY at DESC,id DESC LIMIT $9 OFFSET $10
+        SELECT id,at FROM matches
+        WHERE $13 IS NULL OR (at,CASE WHEN $3 AND typeof(id)='text' THEN 'window:'||at ELSE id END)<($13,json_extract($14,'$'))
+        ORDER BY at DESC,id DESC LIMIT $9
       )
       SELECT (SELECT count(*) FROM matches),json_object('id',p.id,'start',p.at,
         'kind',coalesce(e.kind,CASE WHEN o.id IS NOT NULL THEN 'ocr.text'
@@ -384,7 +469,7 @@ async fn records(
         .bind(from)
         .bind(to)
         .bind(timeline)
-        .bind(&i.device)
+        .bind(&devices)
         .bind(&i.source)
         .bind(&i.kind)
         .bind(&i.query)
@@ -392,7 +477,11 @@ async fn records(
             i.query.as_deref().unwrap_or(""),
         ))
         .bind(batch as i64 + 1)
-        .bind(skip as i64)
+        .bind(cursor.before)
+        .bind(i.field.is_some())
+        .bind(cursor.last_revision)
+        .bind(cursor.at)
+        .bind(sqlx::types::Json(&cursor.id))
         .fetch_all(&store.pool)
         .await
         .context("page original evidence")?;
@@ -438,13 +527,15 @@ struct Reading {
     observed: i64,
     zone: Option<String>,
 }
-async fn health(store: &Store, i: &Input, r: Range, mut result: Value) -> Result<Value, Fail> {
+async fn health(store: &Store, i: &Input, r: Range<'_>, mut result: Value) -> Result<Value, Fail> {
     let Range {
         from,
         to,
         tz,
         skip,
         limit,
+        devices,
+        cursor,
     } = r;
     let measure = match i.measure.as_deref() {
         Some("steps") => Some("HKQuantityTypeIdentifierStepCount"),
@@ -463,11 +554,14 @@ async fn health(store: &Store, i: &Input, r: Range, mut result: Value) -> Result
     let mut observed_by_day = BTreeMap::new();
     let data:Vec<Reading>=sqlx::query_as("SELECT e.id,coalesce(device,connector_instance) device,metric,item,category,value,unit,
             source_start start,source_end finish,observed_at observed,envelope->>'$.payload.time_zone' zone
-        FROM measures m JOIN current_phone_events e ON e.id=m.event_id
+        FROM measures m JOIN events e ON e.id=m.event_id
         WHERE source_key GLOB 'health.*' AND source_start>=$1 AND source_start<$2
-          AND ($3 IS NULL OR device=$3) AND ($4 IS NULL OR metric=$4 COLLATE NOCASE)
-          AND ($5 IS NULL OR item=$5 COLLATE NOCASE) ORDER BY source_start DESC,e.id DESC")
-        .bind(from).bind(to).bind(&i.device).bind(measure).bind(&i.activity).fetch_all(&store.pool).await.context("health measures")?;
+          AND e.id<$6 AND e.envelope->>'$.operation'<>'delete' AND NOT EXISTS (
+            SELECT 1 FROM events newer WHERE newer.connector_instance=e.connector_instance AND newer.source_key=e.source_key
+            AND newer.id<$6 AND (newer.observed_at,newer.revision)>(e.observed_at,e.revision))
+          AND ($3 IS NULL OR device IN (SELECT value FROM json_each($3))) AND ($4 IS NULL OR metric=$4 COLLATE NOCASE)
+          AND ($5 IS NULL OR item=$5 COLLATE NOCASE) ORDER BY source_start DESC,e.id DESC,m.ordinal")
+        .bind(from).bind(to).bind(&devices).bind(measure).bind(&i.activity).bind(cursor.before).fetch_all(&store.pool).await.context("health measures")?;
     let mut days = BTreeSet::new();
     let mut counts = BTreeMap::new();
     let mut totals: BTreeMap<_, BTreeMap<_, f64>> = BTreeMap::new();

@@ -15,7 +15,7 @@ pub fn tools() -> Vec<Tool> {
         (
             "search",
             "Search Hyperthymesia",
-            "Find words in Mac or phone evidence, screen text, metadata and write-ups. Query is literal text. Open the result with get_record.",
+            "Find words in Mac or phone evidence, screen text, metadata and write-ups. Use field window_title to search only titles. Query is literal text. Open the result with get_record.",
         ),
         (
             "get_health",
@@ -55,6 +55,7 @@ pub fn tools() -> Vec<Tool> {
                 &["id"]
             }
             "search" => {
+                fields["field"] = json!({"type":"string","enum":["window_title"],"description":"Search just window titles. Omit for all fields."});
                 fields["query"] = json!({"type":"string"});
                 &["query"]
             }
