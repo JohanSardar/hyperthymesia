@@ -23,6 +23,11 @@ fn never_app(bundle: &str) -> bool {
 pub fn sites_active() -> bool {
     !NEVER.read().expect("never-record rules").1.is_empty()
 }
+/// The first settings reply can bring site rules the Mac hasn't seen yet.
+/// Keep the observed address in memory until the open span is checked.
+pub(crate) fn focus_url(page: Option<String>, recorded: bool) -> Option<String> {
+    page.filter(|_| !recorded || sites_active())
+}
 fn host_of(url: &str) -> Option<String> {
     let url = reqwest::Url::parse(url).ok()?;
     url.host_str()
@@ -44,12 +49,20 @@ pub fn site_excluded(site: &str, rules: &[String]) -> bool {
 /// excluded, a browser page whose address could not be read counts as
 /// excluded too: a missing address must never let a private page through.
 fn never_site(url: Option<&str>) -> bool {
-    let rules = NEVER.read().expect("never-record rules");
-    if rules.1.is_empty() {
+    excluded_url(url, &NEVER.read().expect("never-record rules").1)
+}
+/// Recheck at capture time as a navigation may have happened since the poll.
+pub(crate) fn current_site_allowed(focus: &hx_macos_sys::Focus) -> bool {
+    !hx_macos_sys::is_browser(&focus.bundle_id)
+        || !sites_active()
+        || !never_site(hx_macos_sys::browser_url(focus).as_deref())
+}
+fn excluded_url(url: Option<&str>, sites: &[String]) -> bool {
+    if sites.is_empty() {
         return false;
     }
     let Some(url) = url else { return true };
-    host_of(url).is_some_and(|host| site_excluded(&host, &rules.1))
+    host_of(url).is_some_and(|host| site_excluded(&host, sites))
 }
 #[derive(Clone)]
 pub struct Policy {
@@ -166,4 +179,14 @@ pub fn persist(
         return Ok(false);
     }
     outbox.capture(envelope, blobs)
+}
+
+#[test]
+fn allowed_startup_url_survives_delayed_site_exclusions() {
+    // The recorder has observed the page but has no site rules yet.
+    let page = focus_url(Some("https://docs.example.org/notes".into()), false);
+    let other = ["private.example.org".into()];
+    assert!(!excluded_url(page.as_deref(), &other));
+    assert!(excluded_url(page.as_deref(), &["example.org".into()]));
+    assert!(excluded_url(None, &other));
 }

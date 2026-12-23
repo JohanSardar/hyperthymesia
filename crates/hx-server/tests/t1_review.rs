@@ -376,10 +376,7 @@ async fn retry_unblock_all_resends_when_phone_still_reports_a_block() {
     );
 }
 
-#[tokio::test]
-async fn sparse_coverage_can_continue_with_a_single_aggregate_row() {
-    let (_dir, _store, router, agent, phone) = setup().await;
-    report(&router, &phone, 0, &[]).await;
+async fn seed_sparse_history(router: &Router, phone: &str) {
     let start = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
     for batch in 0..4 {
         let mut events = Vec::new();
@@ -400,14 +397,21 @@ async fn sparse_coverage_can_continue_with_a_single_aggregate_row() {
             }
         }
         let ack = post(
-            &router,
+            router,
             "/v1/phone/phone/events",
-            &phone,
+            phone,
             json!({"events":events}),
         )
         .await;
         assert_eq!(ack["accepted"].as_array().unwrap().len(), 200);
     }
+}
+
+#[tokio::test]
+async fn sparse_coverage_can_continue_with_a_single_aggregate_row() {
+    let (_dir, _store, router, agent, phone) = setup().await;
+    report(&router, &phone, 0, &[]).await;
+    seed_sparse_history(&router, &phone).await;
     let answer = tool(
         &router,
         &agent,
@@ -475,4 +479,145 @@ async fn partial_coverage_distinguishes_the_two_one_am_hours() {
         before_fallback, after_fallback,
         "the two UTC intervals must be distinguishable in coverage"
     );
+}
+
+#[tokio::test]
+async fn coverage_cursor_does_not_skip_an_interval_when_the_phone_backfills_a_gap() {
+    let (_dir, _store, router, agent, phone) = setup().await;
+    report(&router, &phone, 0, &[]).await;
+    seed_sparse_history(&router, &phone).await;
+
+    let mut args = json!({
+        "start_date":"2026-01-01","end_date":"2026-04-10","group_by":"app"
+    });
+    let page_one = tool(&router, &agent, "get_screen_time", args.clone()).await;
+    args["cursor"] = page_one["next_cursor"].clone();
+    assert!(args["cursor"].is_string());
+    let expected_next = tool(&router, &agent, "get_screen_time", args.clone()).await
+        ["coverage"]["partly_recorded_days"][0]
+        .clone();
+    assert!(expected_next.is_object());
+
+    let events: Vec<_> = [1, 2]
+        .into_iter()
+        .map(|hour| {
+            let from = format!("2026-01-01T{hour:02}:00:00Z");
+            let to = format!("2026-01-01T{:02}:00:00Z", hour + 1);
+            json!({
+                "id":format!("screen_time.{from}"),"kind":"screen_time",
+                "revision":"r1","start":from,"end":to,"observed_at":to,
+                "title":"Screen Time","summary":"Previously unreported hour",
+                "details":{"Total (s)":"30"}
+            })
+        })
+        .collect();
+    let ack = post(
+        &router,
+        "/v1/phone/phone/events",
+        &phone,
+        json!({"events":events}),
+    )
+    .await;
+    assert_eq!(ack["accepted"].as_array().unwrap().len(), 2);
+
+    let page_two = tool(&router, &agent, "get_screen_time", args).await;
+    let partial = &page_two["coverage"]["partly_recorded_days"];
+    assert!(
+        partial
+            .as_array()
+            .is_some_and(|intervals| intervals.contains(&expected_next)),
+        "silently skipped {expected_next}; first on page two: {}",
+        partial[0]
+    );
+}
+
+#[tokio::test]
+async fn a_subminute_capture_is_not_reported_as_a_zero_length_interval() {
+    let (_dir, _store, router, agent, phone) = setup().await;
+    report(&router, &phone, 0, &[]).await;
+    let ack = post(
+        &router,
+        "/v1/phone/phone/events",
+        &phone,
+        json!({"events":[{
+            "id":"screen_time.2026-01-04T12:00:00Z","kind":"screen_time",
+            "revision":"r1","start":"2026-01-04T12:00:00Z","end":"2026-01-04T13:00:00Z",
+            "observed_at":"2026-01-04T12:00:40Z","title":"Screen Time",
+            "summary":"Capture in the first minute of the current hour",
+            "details":{"Total (s)":"30"}
+        }]}),
+    )
+    .await;
+    assert_eq!(ack["accepted"].as_array().unwrap().len(), 1);
+    let answer = tool(
+        &router,
+        &agent,
+        "get_screen_time",
+        json!({"start_date":"2026-01-04","end_date":"2026-01-04","group_by":"day"}),
+    )
+    .await;
+    assert_eq!(answer["total"]["seconds"], 30);
+    let interval = &answer["coverage"]["partly_recorded_days"][0];
+    assert!(
+        interval["recorded_from"].is_string()
+            && interval["recorded_to"].is_string()
+            && interval["recorded_from"] != interval["recorded_to"],
+        "40 seconds of coverage were represented as {interval}"
+    );
+}
+
+#[tokio::test]
+async fn coverage_cursor_keeps_the_time_zone_when_a_phone_travels() {
+    let (_dir, _store, router, agent, phone) = setup().await;
+    let report_zone = |zone: &'static str| {
+        post(
+            &router,
+            "/v1/phone/phone/control",
+            &phone,
+            json!({"applied":0,"blocked":[],"time_zone":zone}),
+        )
+    };
+    report_zone("America/New_York").await;
+    let events: Vec<_> = [("2026-09-02", 5), ("2026-09-04", 5), ("2026-09-04", 8)]
+        .into_iter()
+        .map(|(date, hour)| {
+            let from = format!("{date}T{hour:02}:00:00Z");
+            let to = format!("{date}T{:02}:00:00Z", hour + 1);
+            json!({
+                "id":format!("screen_time.{from}"),"kind":"screen_time",
+                "revision":"r1","start":from,"end":to,"observed_at":to,
+                "title":"Screen Time","summary":"Captured hour",
+                "details":{"Total (s)":"30"}
+            })
+        })
+        .collect();
+    let ack = post(
+        &router,
+        "/v1/phone/phone/events",
+        &phone,
+        json!({"events":events}),
+    )
+    .await;
+    assert_eq!(ack["accepted"].as_array().unwrap().len(), 3);
+    let args = json!({
+        "start_date":"2026-09-02","end_date":"2026-09-04",
+        "start_hour":1,"end_hour":2,"group_by":"day","limit":1
+    });
+    let first = tool(&router, &agent, "get_screen_time", args.clone()).await;
+    assert_eq!(first["total"]["seconds"], 60);
+    assert_eq!(first["rows"][0]["date"], "2026-09-02");
+    let mut follow = args.clone();
+    follow["cursor"] = first["next_cursor"].clone();
+    assert!(follow["cursor"].is_string(), "{first}");
+    let expected = tool(&router, &agent, "get_screen_time", follow.clone()).await;
+    assert_eq!(expected["rows"][0]["date"], "2026-09-04");
+
+    report_zone("America/Los_Angeles").await;
+    let fresh = tool(&router, &agent, "get_screen_time", args).await;
+    assert_eq!(fresh["time_zone"], "America/Los_Angeles");
+    assert_eq!(fresh["total"]["seconds"], 30);
+    let resumed = tool(&router, &agent, "get_screen_time", follow).await;
+    for field in ["time_zone", "coverage", "rows", "total"] {
+        assert_eq!(resumed[field], expected[field], "{field}: {resumed}");
+    }
 }

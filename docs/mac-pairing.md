@@ -5,8 +5,11 @@ with Apple Vision, and merges the recognized text with accessibility text into
 one `text.snapshot` record. OCR reading order, geometry, confidence and the raw
 accessibility sample are preserved. No new image or video is written to the
 outbox or uploaded. The macOS permission is still named **Screen Recording**.
-Records default to at most one per 60 seconds in a focused session; unchanged
-images are skipped, and idle/locked/secure/excluded windows remain suppressed.
+A record is taken when the window's image has changed, at the pace of the
+Recording pace setting (every 10 seconds on power, 30 on battery, 2 minutes in
+Saver), with or without keyboard or mouse input and with or without a window
+title; unchanged images are skipped, and locked/asleep/secure/excluded windows
+remain suppressed.
 Only the latest frame waits in memory for the record interval. JPEG encoding and
 recognition run at the cadence tick, just before sending text; unchanged frames
 skip recognition. Images never enter a file, the outbox, or an upload.

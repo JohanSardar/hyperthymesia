@@ -48,6 +48,9 @@ struct State {
     seen: Seen,
     /// Permissions as last seen, so a revocation is noticed across restarts.
     granted: Option<Granted>,
+    /// The server's Recording switch as last heard, so a restart while the
+    /// server cannot be reached keeps the person's choice. `None`: never heard.
+    enabled: Option<bool>,
 }
 
 /// One desktop notification: id, title, body and what a click opens.
@@ -66,14 +69,18 @@ pub struct Controls {
 impl Controls {
     pub fn load(dir: &Path) -> Self {
         let path = dir.join("recording.json");
-        let state = std::fs::read(&path)
+        let state: State = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         let this = Self {
             path: Arc::new(path),
+            server_switch: Arc::new(std::sync::atomic::AtomicU8::new(match state.enabled {
+                None => 0,
+                Some(true) => 1,
+                Some(false) => 2,
+            })),
             state: Arc::new(Mutex::new(state)),
-            server_switch: Arc::default(),
             permission_notices: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         };
         this.apply();
@@ -95,6 +102,13 @@ impl Controls {
         crate::policy::set_never_record(
             &self.state.lock().expect("recording controls").never_record,
         );
+    }
+    /// Whether the server's Recording switch was on when last heard. Before
+    /// the server has ever answered, nothing but health is recorded.
+    pub fn last_enabled(&self) -> bool {
+        self.server_switch
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 1
     }
     /// True only once the server has said its Recording switch is off.
     pub fn switched_off(&self) -> bool {
@@ -323,12 +337,17 @@ pub async fn sync(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut turn = 0u64;
     let mut unreachable = false;
+    // Whether the server has answered with its Recording switch in this run.
+    let mut heard = false;
     loop {
         tick.tick().await;
         turn += 1;
         let (pause, never) = controls.unsent();
         // Changes made here go out within a second; otherwise check every 5 s.
-        if (unreachable || (pause.is_none() && never.is_none())) && !turn.is_multiple_of(5) {
+        if turn > 1
+            && (unreachable || (pause.is_none() && never.is_none()))
+            && !turn.is_multiple_of(5)
+        {
             continue;
         }
         let config = crate::config::Config::load_at(&dir).unwrap_or_else(|_| fallback.clone());
@@ -351,26 +370,97 @@ pub async fn sync(
                 _ => unreachable = true,
             }
         }
-        let answer = client.get(&base).bearer_auth(&config.token).send().await;
+        // Receiving headers alone doesn't mean the settings made it through.
+        // Keep transport errors separate from a complete but invalid answer.
+        let answer = match client.get(&base).bearer_auth(&config.token).send().await {
+            Ok(response) if response.status().is_success() => response.bytes().await.map(Some),
+            Ok(_) => Ok(None),
+            Err(error) => Err(error),
+        };
         unreachable = answer.is_err() || unreachable && controls.unsent() != (None, None);
-        if let Ok(response) = answer
-            && response.status().is_success()
-            && let Ok(value) = response.json::<serde_json::Value>().await
+        let Ok(body) = answer else {
+            // The server cannot be reached: go by what its switch last said.
+            if !heard {
+                recording.store(controls.last_enabled(), Ordering::Relaxed);
+            }
+            continue;
+        };
+        if let Some(body) = body
+            && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body)
         {
             // An older server sends no profile: keep the Mac's own choice.
             crate::config::set_saver(value["profile"].as_str() == Some("saver"));
             if let Some(off) = value["notify"]["permission_lost"].as_bool() {
                 controls.permission_notices.store(off, Ordering::Relaxed);
             }
+            // The pause and never-record rules in this answer hold before its
+            // switch can turn recording on.
+            let notices = controls.adopt(&value);
             if let Some(enabled) = value["enabled"].as_bool() {
-                recording.store(enabled, Ordering::Relaxed);
+                heard = true;
+                recording.store(enabled, Ordering::Release);
+                controls.with(|s| s.enabled = Some(enabled));
                 controls
                     .server_switch
                     .store(if enabled { 1 } else { 2 }, Ordering::Relaxed);
             }
-            for (id, title, body, target) in controls.adopt(&value) {
+            for (id, title, body, target) in notices {
                 hx_macos_sys::notify(&id, &title, &body, target);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn interrupted_settings_response_uses_remembered_switch() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved = Controls::load(dir.path());
+        saved.with(|state| state.enabled = Some(true));
+        let controls = Controls::load(dir.path());
+        assert!(controls.last_enabled());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = crate::config::Config {
+            server_url: format!("http://{}", listener.local_addr().unwrap()),
+            token: "synthetic".into(),
+            ..Default::default()
+        };
+        config.save_at(dir.path()).unwrap();
+        let recording = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(sync(
+            controls,
+            dir.path().to_owned(),
+            config,
+            recording.clone(),
+        ));
+
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0; 4096];
+        let read = socket.read(&mut request).await.unwrap();
+        assert!(request[..read].starts_with(b"GET /v1/recording "));
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\n{")
+            .await
+            .unwrap();
+        socket.shutdown().await.unwrap();
+
+        let resumed = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !recording.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        task.abort();
+        assert!(
+            resumed.is_ok(),
+            "interrupted settings response left recording off"
+        );
     }
 }
