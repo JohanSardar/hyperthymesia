@@ -565,3 +565,59 @@ async fn a_subminute_capture_is_not_reported_as_a_zero_length_interval() {
         "40 seconds of coverage were represented as {interval}"
     );
 }
+
+#[tokio::test]
+async fn coverage_cursor_keeps_the_time_zone_when_a_phone_travels() {
+    let (_dir, _store, router, agent, phone) = setup().await;
+    let report_zone = |zone: &'static str| {
+        post(
+            &router,
+            "/v1/phone/phone/control",
+            &phone,
+            json!({"applied":0,"blocked":[],"time_zone":zone}),
+        )
+    };
+    report_zone("America/New_York").await;
+    let events: Vec<_> = [("2026-09-02", 5), ("2026-09-04", 5), ("2026-09-04", 8)]
+        .into_iter()
+        .map(|(date, hour)| {
+            let from = format!("{date}T{hour:02}:00:00Z");
+            let to = format!("{date}T{:02}:00:00Z", hour + 1);
+            json!({
+                "id":format!("screen_time.{from}"),"kind":"screen_time",
+                "revision":"r1","start":from,"end":to,"observed_at":to,
+                "title":"Screen Time","summary":"Captured hour",
+                "details":{"Total (s)":"30"}
+            })
+        })
+        .collect();
+    let ack = post(
+        &router,
+        "/v1/phone/phone/events",
+        &phone,
+        json!({"events":events}),
+    )
+    .await;
+    assert_eq!(ack["accepted"].as_array().unwrap().len(), 3);
+    let args = json!({
+        "start_date":"2026-09-02","end_date":"2026-09-04",
+        "start_hour":1,"end_hour":2,"group_by":"day","limit":1
+    });
+    let first = tool(&router, &agent, "get_screen_time", args.clone()).await;
+    assert_eq!(first["total"]["seconds"], 60);
+    assert_eq!(first["rows"][0]["date"], "2026-09-02");
+    let mut follow = args.clone();
+    follow["cursor"] = first["next_cursor"].clone();
+    assert!(follow["cursor"].is_string(), "{first}");
+    let expected = tool(&router, &agent, "get_screen_time", follow.clone()).await;
+    assert_eq!(expected["rows"][0]["date"], "2026-09-04");
+
+    report_zone("America/Los_Angeles").await;
+    let fresh = tool(&router, &agent, "get_screen_time", args).await;
+    assert_eq!(fresh["time_zone"], "America/Los_Angeles");
+    assert_eq!(fresh["total"]["seconds"], 30);
+    let resumed = tool(&router, &agent, "get_screen_time", follow).await;
+    for field in ["time_zone", "coverage", "rows", "total"] {
+        assert_eq!(resumed[field], expected[field], "{field}: {resumed}");
+    }
+}
