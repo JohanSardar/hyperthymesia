@@ -325,6 +325,15 @@ async fn hours(store: &Store, device: &str) -> Result<Vec<Hour>> {
         .collect()
 }
 
+/// Every app ID this phone has ever reported.
+pub async fn known_apps(store: &Store, device: &str) -> Result<BTreeSet<String>> {
+    Ok(hours(store, device)
+        .await?
+        .into_iter()
+        .flat_map(|h| h.apps.into_iter().map(|(id, ..)| id))
+        .collect())
+}
+
 /// A day's recorded stretch, in local minutes from midnight.
 #[derive(Clone, Copy)]
 struct Span {
