@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from datetime import datetime, timezone
@@ -189,6 +190,13 @@ def job(state, start, revision24=False):
         (key, payload, start, start),
     )
     return key
+
+
+WINDOW = (
+    "SELECT generation,dirty,compiled_generation,input_changed_at,timeline_hash "
+    "FROM windows WHERE start_at=?"
+)
+TOKEN = "5" * 64
 
 
 class MergePhoneHome(unittest.TestCase):
@@ -475,6 +483,115 @@ class MergePhoneHome(unittest.TestCase):
             read(self.home, "SELECT revoked FROM device_tokens WHERE hash=?", (token,)),
             [(1,)],
         )
+
+    def test_s2_input_timestamp_survives_generation_change(self):
+        window(self.phone, PHONE_START)
+        write(self.phone, "UPDATE windows SET dirty=0,empty_generation=1")
+        self.merge(self.phone)
+
+        self.snapshot_delta()
+        event(self.delta, 501, PHONE_START + 10)
+        write(self.delta, "UPDATE windows SET generation=2,dirty=1")
+        # The source change was already settled when the final snapshot was taken.
+        write(self.delta, "UPDATE windows SET input_changed_at=?", (PHONE_START + 10,))
+        self.assertEqual(self.merge(self.delta)["added"], 1)
+        self.assertEqual(
+            read(self.home, WINDOW, (PHONE_START,)),
+            read(self.delta, WINDOW, (PHONE_START,)),
+            "the importer must carry the input time from the snapshot",
+        )
+
+    def test_s2_same_generation_finishes_compiling_before_final_snapshot(self):
+        window(self.phone, PHONE_START)
+        event(self.phone, 501, PHONE_START + 10)
+        write(self.phone, "UPDATE windows SET generation=2,dirty=1")
+        self.merge(self.phone)
+
+        self.snapshot_delta()
+        server(
+            self.delta,
+            "compile",
+            "--from",
+            iso(PHONE_START),
+            "--to",
+            iso(PHONE_START + HALF_HOUR),
+        )
+        current = read(self.delta, WINDOW, (PHONE_START,))
+        self.assertEqual(current[0][:3], (2, 0, 2))
+        self.assertIsNotNone(current[0][4])
+        self.assertEqual(self.merge(self.delta)["added"], 0)
+        self.assertEqual(read(self.home, WINDOW, (PHONE_START,)), current)
+
+    def test_s3_job_that_retries_releases_its_lease(self):
+        window(self.phone, PHONE_START)
+        key = job(self.phone, PHONE_START, revision24=True)
+        now = time.time_ns() // 1000
+        write(
+            self.phone,
+            "UPDATE jobs SET state='running',attempts=1,leased_version=1,"
+            "lease_until=?,lease_owner='synthetic-worker'",
+            (now + 120_000_000,),
+        )
+        self.merge(self.phone)
+        self.assertEqual(
+            json.loads(server(self.home, "status"))["running_interpret_leases"], 1
+        )
+
+        self.snapshot_delta()
+        # hx_jobs::finish_attempt after a provider error with attempts left.
+        write(
+            self.delta,
+            "UPDATE jobs SET state='ready',lease_owner=NULL,lease_until=NULL,"
+            "last_error='interpretation provider failed',available_at=?",
+            (now + 5_000_000,),
+        )
+        self.merge(self.delta)
+        self.assertEqual(
+            json.loads(server(self.delta, "status"))["running_interpret_leases"], 0
+        )
+        status = json.loads(server(self.home, "status"))
+        row = read(
+            self.home,
+            "SELECT id,state,lease_owner,last_error FROM jobs WHERE output_key=?",
+            (key,),
+        )
+        self.assertEqual(
+            (status["running_interpret_leases"], row),
+            (0, [(1, "ready", None, "interpretation provider failed")]),
+        )
+
+    def test_s4_deferred_sweep_can_release_its_start(self):
+        window(self.phone, PHONE_START)
+        day = datetime.now(timezone.utc).date().isoformat()
+        write(
+            self.phone, "INSERT INTO daily_sweeps VALUES(?,?,1,1)", (day, PHONE_START)
+        )
+        self.merge(self.phone)
+
+        self.snapshot_delta()
+        # Store::release_daily_sweep after a pre-provider deferral.
+        write(self.delta, "UPDATE daily_sweeps SET started=0 WHERE day=?", (day,))
+        self.merge(self.delta)
+        self.assertEqual(
+            read(self.home, "SELECT started FROM daily_sweeps WHERE day=?", (day,)),
+            [(0,)],
+            "a deferred daily sweep should be allowed to start again that day",
+        )
+
+    def test_s5_destination_revocation_survives_an_older_phone_snapshot(self):
+        write(
+            self.phone,
+            "INSERT INTO device_tokens VALUES(?,'synthetic',?,?,0)",
+            (TOKEN, json.dumps(["ios:synthetic-phone"]), json.dumps(["ingest"])),
+        )
+        self.merge(self.phone)
+        server(self.home, "token", "revoke", TOKEN)
+        self.snapshot_delta()
+        event(self.delta, 501, PHONE_START + 10)
+        self.assertEqual(self.merge(self.delta)["added"], 1)
+        tokens = json.loads(server(self.home, "token", "list"))
+        self.assertEqual([(t["id"], t["revoked"]) for t in tokens], [(TOKEN, True)])
+        self.assertEqual(self.merge(self.delta)["added"], 0)
 
 
 if __name__ == "__main__":

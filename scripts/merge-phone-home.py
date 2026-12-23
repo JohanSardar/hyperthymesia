@@ -143,15 +143,22 @@ def transfer(db):
         ).fetchone()
         if not prior:
             insert("windows", window)
-        elif prior[0] != window["end_at"]:
-            if published and prior[1] is None:
-                refresh("windows", window, "start_at", start)
-        elif (
-            window["generation"],
-            window["input_changed_at"],
-            window["revision24_finished"],
-        ) > prior[2:]:
+        elif (prior[0] != window["end_at"] and published and prior[1] is None) or (
+            prior[0] == window["end_at"]
+            and (
+                window["generation"],
+                window["input_changed_at"],
+                window["revision24_finished"],
+            )
+            >= prior[2:]
+        ):
             refresh("windows", window, "start_at", start)
+            # The generation trigger records local ingestion time. Restore the
+            # actual source time so importing a settled window never defers it.
+            db.execute(
+                "UPDATE windows SET input_changed_at=? WHERE start_at=?",
+                (window["input_changed_at"], start),
+            )
     ids = {}
     next_id = db.execute("SELECT coalesce(max(id),0) FROM revisions").fetchone()[0]
     for old, key in db.execute("SELECT id,output_key FROM phone.revisions ORDER BY id"):
@@ -219,7 +226,7 @@ def transfer(db):
             job_ids[old] = insert("jobs", job)
         else:
             job_ids[old] = prior[0]
-            if (job["request_version"], job["attempts"], job["state"] == "done") > (
+            if (job["request_version"], job["attempts"], job["state"] == "done") >= (
                 prior[3],
                 prior[4],
                 prior[2] == "done",
@@ -248,8 +255,8 @@ def transfer(db):
         )
     db.execute("""UPDATE device_tokens SET revoked=1
                   WHERE hash IN (SELECT hash FROM phone.device_tokens WHERE revoked=1)""")
-    db.execute("""UPDATE daily_sweeps SET started=1 WHERE day IN
-                  (SELECT day FROM phone.daily_sweeps WHERE started=1)""")
+    db.execute("""UPDATE daily_sweeps AS m SET started=p.started FROM phone.daily_sweeps p
+                  WHERE m.day=p.day AND m.start_at=p.start_at AND m.generation=p.generation""")
     db.execute("""UPDATE pair_codes AS m SET used_at=p.used_at,token_hash=p.token_hash,revoked=max(p.revoked,m.revoked)
                   FROM phone.pair_codes p WHERE p.hash=m.hash AND m.used_at IS NULL""")
     db.execute("""UPDATE app_names AS m SET name=p.name FROM phone.app_names p
@@ -269,7 +276,6 @@ def transfer(db):
     # preparing its own session. Never reactivate it from an older snapshot.
     columns = {
         "device_tokens": "hash,name,prefixes,scopes",
-        "daily_sweeps": "day,start_at,generation",
     }
     for table in simple:
         fields = columns.get(table, "*")
