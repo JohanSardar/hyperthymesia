@@ -6,7 +6,7 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use hx_store::{Store, Ts};
-use schemars::JsonSchema;
+
 use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
 use std::{collections::BTreeSet, sync::LazyLock, time::Duration};
@@ -19,15 +19,7 @@ pub const MAX_BLOCKED: usize = 50;
 /// Wakes callers waiting on any phone. They read their own phone's row again.
 static REPORTED: LazyLock<Notify> = LazyLock::new(Notify::new);
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct App {
-    /// Bundle ID.
-    pub id: String,
-    /// The name people know the app by.
-    pub name: String,
-}
-
+pub use hx_agent_api::App;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "snake_case")]
 #[sqlx(rename_all = "snake_case")]
