@@ -7,6 +7,8 @@ pub(crate) struct WindowCandidate {
     pub on_screen: bool,
     pub bounds: CGRect,
     pub title: Option<String>,
+    /// How many windows are in front of this one.
+    pub depth: usize,
 }
 fn area(rect: CGRect) -> f64 {
     if [
@@ -61,6 +63,8 @@ pub(crate) fn select_window(
                     (title.is_some() && a.title.as_deref() == title)
                         .cmp(&(title.is_some() && b.title.as_deref() == title))
                 })
+                // Of two windows in the same place, the focused one is in front.
+                .then_with(|| b.depth.cmp(&a.depth))
         })
         .map(|(index, _)| index)
 }
@@ -79,6 +83,7 @@ mod tests {
             on_screen: true,
             bounds,
             title: Some(title.into()),
+            depth: 0,
         }
     }
     #[test]

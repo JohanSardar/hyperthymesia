@@ -28,17 +28,12 @@ impl CaptureSwitch {
 struct Session {
     stream: ScreenStream,
     focus: Focus,
-    /// Where the window was when the stream started; kept only for a window
-    /// without a title, which nothing else tells apart from its siblings.
-    frame: Option<[i64; 4]>,
     stills: StillFrames<Frame>,
 }
 impl Session {
     /// Whether `now` is still the window this stream was started on.
     fn shows(&self, now: Option<&Focus>) -> bool {
-        now == Some(&self.focus)
-            && (self.focus.title.is_some()
-                || now.and_then(hx_macos_sys::window_frame) == self.frame)
+        now == Some(&self.focus) && self.stream.has_focus(&self.focus)
     }
 }
 /// The interval owns the latest approved sample independently of SCK arrivals.
@@ -184,18 +179,13 @@ fn run_inner(
                         session = Some(Session {
                             stream,
                             focus: f.clone(),
-                            frame: f
-                                .title
-                                .is_none()
-                                .then(|| hx_macos_sys::window_frame(f))
-                                .flatten(),
                             stills: StillFrames::new(),
                         });
                         unreadable = None;
                         last_hash.clear();
                     }
                     Err(error)
-                        if f.title.is_none()
+                        if f.title.as_deref().is_none_or(str::is_empty)
                             && [
                                 hx_macos_sys::NO_WINDOW_BOUNDS,
                                 hx_macos_sys::NO_MATCHING_WINDOW,

@@ -58,10 +58,23 @@ define_class!(
 /// opposed to capture itself failing.
 pub const NO_WINDOW_BOUNDS: &str = "focused window bounds unavailable";
 pub const NO_MATCHING_WINDOW: &str = "no matching focused window";
+/// The windows on screen, front to back. ScreenCaptureKit's own list has no
+/// such order.
+fn window_order() -> Vec<CGWindowID> {
+    let Some(ids) = CGWindowListCreate(CGWindowListOption::OptionOnScreenOnly, 0) else {
+        return vec![];
+    };
+    // The array holds plain window numbers, not objects.
+    (0..ids.count())
+        .map(|i| unsafe { ids.value_at_index(i) } as usize as CGWindowID)
+        .collect()
+}
 pub struct ScreenStream {
     stream: Retained<SCStream>,
     _output: Retained<Output>,
     state: Arc<OutputState>,
+    /// The window that had the focus when the stream was started on it.
+    window: CFRetained<AXUIElement>,
     pub width: u32,
     pub height: u32,
 }
@@ -91,6 +104,7 @@ impl ScreenStream {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let pid = focus.pid;
         let title = focus.title.clone();
+        let focused = focused_window(focus.pid).ok_or(NO_WINDOW_BOUNDS)?;
         let bounds = window_bounds(focus).ok_or(NO_WINDOW_BOUNDS)?;
         let block = RcBlock::new(
             move |content: *mut SCShareableContent, error: *mut NSError| {
@@ -105,6 +119,7 @@ impl ScreenStream {
                     unsafe {
                         let content = &*content;
                         let windows = content.windows();
+                        let front_to_back = window_order();
                         let candidates: Vec<_> = windows
                             .iter()
                             .map(|w| super::window_match::WindowCandidate {
@@ -113,6 +128,10 @@ impl ScreenStream {
                                 on_screen: w.isOnScreen(),
                                 bounds: w.frame(),
                                 title: w.title().map(|t| t.to_string()),
+                                depth: front_to_back
+                                    .iter()
+                                    .position(|id| *id == w.windowID())
+                                    .unwrap_or(usize::MAX),
                             })
                             .collect();
                         let index = super::window_match::select_window(
@@ -191,9 +210,16 @@ impl ScreenStream {
             stream,
             _output: output,
             state,
+            window: focused,
             width,
             height,
         })
+    }
+    /// Whether the window this stream shows still has its app's focus. Tells
+    /// apart windows that share an app, a title (many have an empty one) and
+    /// even a place on screen. An app too busy to answer counts as unchanged.
+    pub fn has_focus(&self, focus: &Focus) -> bool {
+        focused_window(focus.pid).is_none_or(|w| w == self.window)
     }
     pub fn pop(&self) -> Option<Frame> {
         self.state.frames.pop()
