@@ -39,9 +39,10 @@ final class PhoneStore: ObservableObject {
       }
       // Apply before launch-time sync, including the first background upload.
       let args = ProcessInfo.processInfo.arguments
-      if let i = args.firstIndex(of: "--move-home"), i + 1 < args.count, let current = connection {
+      if let i = args.firstIndex(of: "--move-home"), let current = connection {
         do {
-          let moved = try current.moved(to: args[i + 1])
+          let raw = i + 1 < args.count ? args[i + 1] : ""
+          let moved = try current.moved(to: raw)
           try KeychainItem.connection.save(moved)
           connection = moved
         } catch {
