@@ -12,18 +12,20 @@ Usage: hx-server [OPTIONS] <COMMAND>
 
 Commands:
   migrate
-  backup     Snapshot both databases and published blobs while the server stays online
-  restore    Verify a backup and restore it into an absent or empty state directory
-  doctor     Check state privacy/schema and provider readiness without calling a model
-  status     Read schema compatibility and the number of live interpret leases
+  backup        Snapshot both databases and published blobs while the server stays online
+  restore       Verify a backup and restore it into an absent or empty state directory
+  doctor        Check state privacy/schema and provider readiness without calling a model
+  status        Read schema compatibility and the number of live interpret leases
   serve
   token
-  pair       Print a single-use pairing link, valid for 15 minutes
-  setup      Set up this computer: pair the Mac app, guide the few steps only you can do (macOS permissions, model sign-in), then open the dashboard signed in. Safe to run again; it only shows what is left
+  account-link  Authorize the first Hyperthymesia account to claim this server
+  pair          Print a single-use pairing link, valid for 15 minutes
+  phone         List phone activity for an interval, or request detail for one evidence ID
+  setup         Set up this computer: pair the Mac app, guide the few steps only you can do (macOS permissions, model sign-in), then open the dashboard signed in. Safe to run again; it only shows what is left
   compile
   interpret
-  gc         Disabled: deleting old media is not yet safe for referenced evidence
-  help       Print this message or the help of the given subcommand(s)
+  gc            Disabled: deleting old media is not yet safe for referenced evidence
+  help          Print this message or the help of the given subcommand(s)
 
 Options:
       --state-dir <STATE_DIR>  Local state folder; required for every command except doctor and version [env: HX_STATE_DIR=]
@@ -204,6 +206,18 @@ Options:
   -h, --help                   Print help
 ```
 
+## hx-server account-link
+
+```text
+Authorize the first Hyperthymesia account to claim this server
+
+Usage: hx-server account-link [OPTIONS]
+
+Options:
+      --state-dir <STATE_DIR>  Local state folder; required for every command except doctor and version [env: HX_STATE_DIR=]
+  -h, --help                   Print help
+```
+
 ## hx-server pair
 
 ```text
@@ -221,6 +235,22 @@ Options:
       --state-dir <STATE_DIR>  Local state folder; required for every command except doctor and version [env: HX_STATE_DIR=]
       --url <URL>              [default: http://127.0.0.1:7377]
       --name <NAME>
+      --phone                  Issue an iOS-only ingest credential instead of a Mac credential
+  -h, --help                   Print help
+```
+
+## hx-server phone
+
+```text
+List phone activity for an interval, or request detail for one evidence ID
+
+Usage: hx-server phone [OPTIONS]
+
+Options:
+      --from <FROM>
+      --state-dir <STATE_DIR>  Local state folder; required for every command except doctor and version [env: HX_STATE_DIR=]
+      --to <TO>
+      --detail <DETAIL>        Queue or read one current event. Pending means wait for phone sync
   -h, --help                   Print help
 ```
 
@@ -310,13 +340,13 @@ Options:
 ## hx-server token create
 
 ```text
-Usage: hx-server token create [OPTIONS] --name <NAME> --prefix <PREFIX> --scopes <SCOPES>
+Usage: hx-server token create [OPTIONS] --name <NAME> --scopes <SCOPES>
 
 Options:
       --name <NAME>
       --state-dir <STATE_DIR>  Local state folder; required for every command except doctor and version [env: HX_STATE_DIR=]
-      --prefix <PREFIX>
-      --scopes <SCOPES>
+      --prefix <PREFIX>        Which sources the login covers. Not needed for --scopes agent
+      --scopes <SCOPES>        ingest, read_l3, read_raw, or agent for an AI agent that connects to /mcp
   -h, --help                   Print help
 ```
 

@@ -28,6 +28,10 @@ pub struct DisclosurePolicy {
     /// Current owner grants, separate from the serialized base policy and digest.
     #[serde(skip)]
     pub source_grants: BTreeSet<String>,
+    /// Like source grants, the paired phone is runtime state. Keep existing
+    /// policy digests stable so Mac-only histories stay readable on upgrade.
+    #[serde(skip)]
+    pub phone_sync: bool,
 }
 
 impl DisclosurePolicy {
@@ -110,6 +114,7 @@ impl DisclosurePolicy {
         }
         Self {
             rules,
+            phone_sync: true,
             ..Self::default()
         }
     }
@@ -120,6 +125,16 @@ impl DisclosurePolicy {
         // Gap payloads are never disclosed, even under an owner wildcard grant.
         if envelope.kind.as_str() == "policy.gap" {
             return envelope.sensitivity;
+        }
+        let phone = envelope.connector_instance.as_str().starts_with("ios:");
+        if phone
+            && (envelope.kind.as_str() != "phone.activity"
+                || !matches!(
+                    envelope.payload["kind"].as_str(),
+                    Some("location" | "motion" | "health" | "shortcut" | "manual" | "screen_time")
+                ))
+        {
+            return Sensitivity::Restricted;
         }
         let source = envelope.connector_instance.as_str().starts_with("source:");
         if source
@@ -149,7 +164,7 @@ impl DisclosurePolicy {
             })
             .map_or_else(
                 || {
-                    if source {
+                    if source || (phone && self.phone_sync) {
                         Sensitivity::Sensitive
                     } else if hx_schema::kinds::is_core(envelope.kind.as_str()) {
                         envelope.sensitivity

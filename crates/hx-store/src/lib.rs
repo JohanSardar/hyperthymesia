@@ -46,6 +46,10 @@ impl Token {
 
 pub use hx_schema::{Rejected, UploadAck, UploadBatch};
 
+/// `agent` is a login for an AI agent. It opens `/mcp`, where it can read and do
+/// everything, and nothing else opens that.
+const SCOPES: [&str; 4] = ["ingest", "read_l3", "read_raw", "agent"];
+
 pub fn hash(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -79,13 +83,11 @@ impl Store {
         prefixes: Vec<String>,
         scopes: Vec<String>,
     ) -> Result<String> {
-        if prefixes.is_empty() || prefixes.iter().any(String::is_empty) {
+        // An agent login reaches everything, so it has no prefixes to name.
+        if prefixes.is_empty() && scopes != ["agent"] || prefixes.iter().any(String::is_empty) {
             bail!("nonempty namespace prefixes required");
         }
-        if scopes
-            .iter()
-            .any(|s| !["ingest", "read_l3", "read_raw"].contains(&s.as_str()))
-        {
+        if scopes.iter().any(|s| !SCOPES.contains(&s.as_str())) {
             bail!("unknown scope");
         }
         self.insert_token(name, prefixes, scopes).await
@@ -120,8 +122,9 @@ impl Store {
     }
     pub async fn authenticate(&self, secret: &str) -> Result<Option<Token>> {
         let r =
-            sqlx::query("SELECT prefixes,scopes FROM device_tokens WHERE hash=$1 AND NOT revoked")
+            sqlx::query("SELECT prefixes,scopes FROM device_tokens WHERE hash=$1 AND NOT revoked AND NOT EXISTS (SELECT 1 FROM account_sessions WHERE token_hash=$1 AND expires_at <= $2)")
                 .bind(hash(secret.as_bytes()))
+                .bind(Ts::now())
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(r.map(|r| Token {
@@ -304,6 +307,17 @@ impl Store {
             let text = match e.kind.as_str() {
                 "text.snapshot" | "agent.message" => {
                     e.payload["text"].as_str().unwrap_or("").to_owned()
+                }
+                "phone.activity" => {
+                    let mut text = format!(
+                        "{} {}",
+                        e.payload["title"].as_str().unwrap_or(""),
+                        e.payload["summary"].as_str().unwrap_or("")
+                    );
+                    for (key, value) in e.payload["details"].as_object().into_iter().flatten() {
+                        text.push_str(&format!(" {key} {}", value.as_str().unwrap_or("")));
+                    }
+                    text
                 }
                 "web.visit" => format!(
                     "{} {}",

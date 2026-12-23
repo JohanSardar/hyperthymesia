@@ -9,6 +9,8 @@ Fixtures in this crate are synthetic.
 
 Connections and Agent clients use the [JSON API contract](../../docs/connection-api.md).
 
+See [optional account setup](../../accounts/README.md) for email, Apple and Google login.
+
 ## Run
 
 For installation, model-provider login and connecting a source, start with the
@@ -408,6 +410,74 @@ CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="$PWD/scripts/synthetic-test-runner.py"
 Use the runner variable for your Rust host triple on other platforms. The runner
 keeps connector fixtures from consulting real home directories. The live smoke
 requires explicit binary and credential paths because its test home is empty.
+
+### iPhone
+
+Run `hx-server migrate` with the service stopped to apply migration 11.
+Use `hx-server pair --phone --name iPhone --url https://<private-host>` and
+open the printed single-use link on the phone. Treat it as a credential. The
+server still listens on loopback and requires a separate private HTTPS proxy
+for a physical iPhone. Simulator testing can use loopback HTTP. Phone codes
+and Mac codes are distinct. The phone receives ingest access to its own
+`ios:<device_id>` namespace. Issue a separate `read_raw` credential covering
+only the namespaces whose history the phone should display. The local desktop
+owner session refreshes at server startup to include `ios:`. An existing
+manually issued reader without that prefix still cannot see phone evidence
+or entries that depend on it.
+
+The phone sends only the kinds its owner chose to share: places and trips,
+movement, health, Screen Time, Shortcuts and manual entries. Under the default
+laptop policy the configured model can see synced summaries and explicitly
+requested details, potentially including exact location. Set
+`HX_EGRESS_SENSITIVE=redact` to withhold this content from the broker, or `HX_DISCLOSURE=off` to withhold phone activity under the base policy.
+Custom disclosure files can grant `phone.activity` on `ios:`. Local owner CLI
+access and host bash are outside this model disclosure boundary.
+
+Use the CLI against the same private state directory to find the evidence ID
+and request detail when the summary leaves a question open.
+
+    hx-server phone --from 2026-08-20T11:00:00Z --to 2026-08-20T12:00:00Z
+    hx-server phone --detail 1
+
+The second command returns `pending`, `ready` with the phone's answer, or
+`unavailable` for missing, corrected or deleted evidence. An offline phone
+answers on a later permitted sync. Repeating a request reuses its pending or
+cached result. Window agents can use `read_evidence` with `phone_detail: true`
+and the same evidence ID. Follow `next_offset` for additional pages of a ready
+answer. Finish from the available summary when pending. A reply alone does
+not rerun completed interpretations.
+
+The local database and its backups hold replies along with other evidence.
+An owner erase removes matching requests and replies. Source edits and
+tombstones supersede earlier revisions without physically erasing history.
+See the [phone API](../../docs/reference/api.md#phone-sync).
+
+### AI agents
+
+An agent such as Claude Code or Codex connects to `/mcp` and answers questions about
+the iPhone's Screen Time. Give each agent its own login:
+
+    hx-server token create --name "Claude Code" --scopes agent
+
+That login is the only gate. Behind it an agent can use every tool. `hx-server token
+revoke <id>` ends it. Keep the login in an environment variable, here
+`HYPERTHYMESIA_LOGIN`, and use the address the phone is paired with.
+
+Claude Code:
+
+    claude mcp add --scope user --transport http hyperthymesia https://<private-host>/mcp --header "Authorization: Bearer $HYPERTHYMESIA_LOGIN"
+
+Codex:
+
+    codex mcp add hyperthymesia --url https://<private-host>/mcp --bearer-token-env-var HYPERTHYMESIA_LOGIN
+
+Then ask in plain words, such as "which apps do I use most after midnight?" The phone
+must share Screen Time first. An answer says which days have no data. Those days are
+unknown, not zero.
+
+The phone reports apps by ID. The server asks Apple's public app lookup for their names,
+once per app, and sends nothing but the IDs.
+See [how the tools were designed](../../docs/maintainers/agent-access-research.md).
 
 ### Web app and Today
 

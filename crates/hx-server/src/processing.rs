@@ -378,6 +378,29 @@ pub async fn prepare_input_with_policy(
         return Err(Deferred::NormalizationPending.into());
     }
     let observations = store.observations(expanded, true).await?;
+    // The store includes revisions outside the range so corrected visits
+    // supersede their earlier times. Only include the current phone summary.
+    let current_phone: std::collections::BTreeSet<_> = if observations
+        .iter()
+        .any(|o| o.envelope.kind.as_str() == "phone.activity")
+    {
+        hx_compile::latest_observations(&observations)
+            .into_iter()
+            .filter(|o| {
+                let e = &o.envelope;
+                let start = e.time.source_start.unwrap_or(e.time.observed_at);
+                e.kind.as_str() == "phone.activity"
+                    && e.connector_instance.as_str().starts_with("ios:")
+                    && e.operation != hx_schema::Operation::Delete
+                    && start < expanded.end
+                    && (start >= expanded.start
+                        || e.time.source_end.is_some_and(|end| end > expanded.start))
+            })
+            .map(|o| o.id)
+            .collect()
+    } else {
+        Default::default()
+    };
     let all: Vec<EvidenceItem> = observations
         .iter()
         .filter_map(|o| {
@@ -403,6 +426,7 @@ pub async fn prepare_input_with_policy(
                 (Sensitivity::Restricted, _) => return None,
             };
             (is_source
+                || current_phone.contains(&o.id)
                 || hx_schema::kinds::is_core(o.envelope.kind.as_str())
                 || o.envelope
                     .connector_instance

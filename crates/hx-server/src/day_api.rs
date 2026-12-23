@@ -264,6 +264,11 @@ async fn day(
         });
         if let Some(o) = observation {
             let p = &o.envelope.payload;
+            if point.kind == "phone.activity" {
+                out["label"] = p["title"].clone();
+                out["preview"] = p["summary"].clone();
+                out["end"] = p["end"].clone();
+            }
             for key in [
                 "app_name",
                 "window_title",
@@ -363,7 +368,14 @@ async fn cite(
     Query(q): Query<CiteQuery>,
 ) -> ApiResult<Json<Value>> {
     let token = owner(&store, &headers).await?;
-    let record = crate::authorized_evidence(&store, &token, id).await?;
+    let mut record = crate::authorized_evidence(&store, &token, id).await?;
+    // Opening a citation is a read. Only an explicit detail request may
+    // enqueue work for a phone; attach an already cached answer if available.
+    if record["envelope"]["kind"] == "phone.activity"
+        && let Some(detail) = crate::phone::cached(&store, id).await?
+    {
+        record["phone_detail"] = json!(detail);
+    }
     let envelope = &record["envelope"];
     let kind = envelope["kind"].as_str().unwrap_or("");
 
