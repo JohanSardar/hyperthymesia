@@ -103,6 +103,15 @@ async fn scope_migration_keeps_rows_and_every_dependent_guard() -> Result<()> {
     assert!(after.remove("ocr_derived").is_some());
     // Migration 0010 adds one new index for the Devices page; nothing existing changes.
     assert!(after.remove("events_device").is_some());
+    // Migration 0011 adds the phone lookup view and its two partial indexes.
+    // Require each new object and still compare every pre-existing definition.
+    for name in [
+        "current_phone_events",
+        "pending_phone_requests",
+        "phone_event_times",
+    ] {
+        assert!(after.remove(name).is_some(), "missing {name}");
+    }
     assert_eq!(after, expected);
 
     let foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")

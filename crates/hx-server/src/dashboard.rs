@@ -373,7 +373,7 @@ pub async fn evidence_page(
 pub async fn login() -> Html<String> {
     shell(
         "Sign in",
-        html! {h1 {"Hyperthymesia"} form method="post" action="/login" {
+        html! {h1 {"Hyperthymesia"} @if crate::account::configured() { p {a href="/account" {"Continue with your account"}} } form method="post" action="/login" {
             label for="token" {"Device token"} input type="password" name="token" id="token" required;
             button type="submit" {"Sign in"}
         }},
