@@ -6,11 +6,17 @@ use aws_lc_rs::{
     rand::SystemRandom,
     signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair},
 };
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    routing::post,
+};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     sync::{LazyLock, Mutex},
@@ -24,6 +30,7 @@ const LOGIN_LIFE: Duration = Duration::from_secs(40 * 60);
 static LOGIN: Mutex<Option<(Instant, String)>> = Mutex::new(None);
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()
         .expect("push client")
@@ -84,6 +91,32 @@ pub async fn wake(to: &PushAddress, version: i64) -> Sent {
 }
 
 async fn send(to: &PushAddress, version: i64) -> Result<Sent> {
+    if std::env::var_os("HX_PUSH_RELAY_URL").is_some() {
+        let origin = crate::account::origin("HX_PUSH_RELAY_URL")?;
+        let token = std::env::var("HX_PUSH_RELAY_TOKEN")?;
+        ensure!(!token.is_empty(), "missing relay registration");
+        let wake = Wake {
+            address: to.token.clone(),
+            sandbox: to.sandbox,
+            version,
+        };
+        ensure!(wake.valid(), "invalid push address");
+        let reply = HTTP
+            .post(format!("{origin}/wake"))
+            .bearer_auth(token)
+            .json(&wake)
+            .send()
+            .await?;
+        return Ok(match reply.status() {
+            StatusCode::NO_CONTENT => Sent::Yes,
+            StatusCode::GONE => Sent::Gone,
+            _ => Sent::Failed,
+        });
+    }
+    direct(to, version).await
+}
+
+async fn direct(to: &PushAddress, version: i64) -> Result<Sent> {
     let Some(login) = login()? else {
         return Ok(Sent::NoKey);
     };
@@ -137,4 +170,84 @@ async fn send(to: &PushAddress, version: i64) -> Result<Sent> {
             Sent::Failed
         },
     )
+}
+
+// The APNs environment is part of the address. The topic is fixed by the
+// relay operator and cannot be selected by an untrusted home.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Wake {
+    address: String,
+    sandbox: bool,
+    version: i64,
+}
+impl Wake {
+    fn valid(&self) -> bool {
+        !self.address.is_empty() && self.address.bytes().all(|c| c.is_ascii_hexdigit())
+    }
+}
+
+#[derive(Clone)]
+struct Relay {
+    registrations: std::path::PathBuf,
+    topic: String,
+}
+
+async fn forward(
+    State(relay): State<Relay>,
+    headers: HeaderMap,
+    Json(wake): Json<Wake>,
+) -> StatusCode {
+    let Some(token) = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .filter(|v| !v.is_empty())
+    else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    let Ok(registered) = tokio::fs::read_to_string(&relay.registrations).await else {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
+    if !wake.valid() {
+        return StatusCode::BAD_REQUEST;
+    }
+    // Authorize the complete destination, including the APNs environment.
+    // A registration for one home cannot wake another home's address.
+    let address = wake.address.to_ascii_lowercase();
+    let digest = hx_store::hash(format!("{token}:{}:{address}", u8::from(wake.sandbox)).as_bytes());
+    if !registered.lines().any(|id| id == digest) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let to = PushAddress {
+        token: wake.address,
+        topic: relay.topic,
+        sandbox: wake.sandbox,
+    };
+    match direct(&to, wake.version).await {
+        Ok(Sent::Yes) => StatusCode::NO_CONTENT,
+        Ok(Sent::Gone) => StatusCode::GONE,
+        _ => StatusCode::BAD_GATEWAY,
+    }
+}
+
+/// Stateless, loopback-only service. Terminate HTTPS at a trusted ingress.
+/// No tracing middleware, database, request log, or arbitrary APNs payload.
+pub async fn serve_relay() -> Result<()> {
+    let listen: std::net::SocketAddr = std::env::var("HX_PUSH_LISTEN")?.parse()?;
+    ensure!(
+        listen.ip().is_loopback(),
+        "put the relay behind local TLS termination"
+    );
+    let relay = Relay {
+        registrations: std::env::var("HX_PUSH_REGISTRATIONS")?.into(),
+        topic: std::env::var("HX_APNS_TOPIC")?,
+    };
+    ensure!(login()?.is_some(), "configure the relay's APNs credentials");
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    let app = Router::new()
+        .route("/wake", post(forward))
+        .with_state(relay);
+    axum::serve(listener, app).await?;
+    Ok(())
 }

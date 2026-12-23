@@ -21,7 +21,7 @@ pub mod phone;
 mod preferences;
 pub mod processing;
 pub mod pull;
-mod push;
+pub mod push;
 mod recording;
 pub mod run_log;
 mod runs_api;
