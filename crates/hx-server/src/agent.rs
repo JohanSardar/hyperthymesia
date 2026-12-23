@@ -80,10 +80,7 @@ async fn open(
         );
     };
     let door = async {
-        let (Some(token), Some(name)) = (
-            store.authenticate(secret).await?,
-            store.token_name(secret).await?,
-        ) else {
+        let Some((token, name)) = crate::mcp_auth::login(&store, secret).await? else {
             return Ok(None);
         };
         let history = phones(&store).await?;
@@ -117,7 +114,7 @@ async fn open(
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
-        // A web page cannot know the bearer token, so the host and origin prove nothing more.
+        // mcp_auth checks the exact authority and Origin before dispatch.
         .disable_allowed_hosts();
     StreamableHttpService::new(
         move || Ok(door.clone()),

@@ -1236,6 +1236,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hx-push-relay"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hx-server",
+ "tokio",
+]
+
+[[package]]
 name = "hx-schema"
 version = "0.1.0"
 dependencies = [

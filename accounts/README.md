@@ -90,3 +90,47 @@ installation before retiring the old host. Changing the URL alone does not
 move data or redirect existing credentials. With a new hostname, update
 allowed callbacks, the server origin and the owner's directory row, then
 sign in again on each device. Direct pairings must also be updated.
+
+## Remote agent sign-in
+
+Run the migration, preserve Host and Origin at the HTTPS proxy, and forward
+`/mcp`, `/.well-known/oauth-*` and `/oauth/*` to that home. Keep request bodies,
+query strings, credentials and redirect responses out of proxy logs. Configure
+email codes in the Supabase project as above. Give Claude Custom Connectors
+or ChatGPT Plugins the canonical URL `https://journal.example.com/mcp`.
+Choose OAuth with client metadata or automatic registration. Check the
+client ID and exact return address on the sign-in page and use the linked
+owner's email. The one agent login can read and do everything. A Supabase
+access token does not authenticate MCP.
+
+The home is the authorization server. It accepts public CIMD and registered
+clients (including basic and post client secrets). Send that exact MCP URL
+as resource, use S256 and request scope `agent`. Codes follow RFC 6749's
+ten-minute recommendation. Access tokens follow the existing twelve-hour
+account session lifetime. Save the replacement refresh token on each exchange.
+Remove one login with `hx run logins` and
+`hx run revoke_login --arguments '{"id":"FULL_ID"}'`, the equivalent MCP
+run_action, or DELETE /v1/settings/tokens/FULL_ID with an owner credential.
+
+## Private home with OpenAI Secure MCP Tunnel
+
+For a private HTTPS proxy without Supabase, HX_MCP_ORIGIN pins the exact
+HTTPS origin. Existing native, accountless clients without an Origin header
+can still present a link or agent bearer through their private proxy. Browser
+requests require a matching configured origin or direct local loopback.
+Native HTTP callbacks on 127.0.0.1 or [::1] may select their listening port
+at authorization. The token exchange must repeat the complete chosen URI.
+For an outbound-only tunnel, use an isolated OS account, install OpenAI's
+[tunnel-client](https://github.com/openai/tunnel-client/releases/latest)
+and put hx on its PATH. Run hx connect with a dedicated agent link under
+that account. The saved login belongs to that one home. Everyone able to use
+this tunnel will have that login's full access. Associate only the intended
+private workspace and never share a profile between homes.
+
+Supply CONTROL_PLANE_API_KEY via the service secret manager, set
+HX_TUNNEL_PROFILE and HX_TUNNEL_ID from Platform tunnel settings, and run
+`scripts/t5/tunnel.sh init`, then `scripts/t5/tunnel.sh doctor` and
+`scripts/t5/tunnel.sh run`. In ChatGPT choose Tunnel and the matching ID.
+Use tunnel_id in the Responses API. The bridge uses the existing hx stdio
+client, so the private home needs no inbound Internet address. Revoke its
+agent login to disconnect it.
