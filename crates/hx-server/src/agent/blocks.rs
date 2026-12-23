@@ -76,7 +76,7 @@ pub fn tools(phones: &[Phone]) -> Vec<Tool> {
     vec![
         Tool::new(
             "block_apps",
-            "Hide apps on the user's iPhone. A blocked app disappears from the phone, with its data kept, until unblock_apps brings it back. There is no timer. The phone needs no tap and shows a notification naming you.\n\nWaits up to 30 seconds for the phone. Only status confirmed means the apps are gone; otherwise tell the user it has not happened yet. Repeating a request is safe. To block a kind of app, such as social apps, choose the apps yourself and list them.",
+            "Hide apps on the user's iPhone. A blocked app disappears from the phone, with its data kept, until unblock_apps brings it back. There is no timer. The phone needs no tap and shows a notification naming you.\n\nWaits up to 30 seconds for the phone. Only status confirmed means the phone applied the block. It cannot verify installation. For any other status, tell the user it has not happened yet. Repeating a request is safe. To block a kind of app, such as social apps, choose the apps yourself and list them.",
             input_schema(
                 json!({
                     "device":device_input(phones, "The phone's name."),
