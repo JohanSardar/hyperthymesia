@@ -338,7 +338,7 @@ impl ServerHandler for Door {
     fn get_info(&self) -> ServerConfig {
         // Codex reads the first 512 characters on their own, so what matters most is first.
         let mut text = String::from(
-            "Hyperthymesia connects you to the user's iPhone. get_screen_time answers questions about time in apps, categories and websites, pickups and notifications. Days without data are unknown, never zero: say so. block_apps hides apps on the phone and unblock_apps brings them back. Say it worked only when status is confirmed.",
+            "Hyperthymesia connects you to the user's iPhone. get_screen_time answers questions about time in apps, categories and websites, pickups and notifications. Coverage includes all reports from the selected phone. If coverage.data is none, answer unknown directly. A different device’s records cannot fill that gap. block_apps hides apps on the phone and unblock_apps brings them back. Say it worked only when status is confirmed.",
         );
         let names: Vec<&str> = self.phones.iter().map(|p| p.name.as_str()).collect();
         text += &match names.as_slice() {
