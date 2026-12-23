@@ -530,8 +530,12 @@ impl Store {
             .await?;
         Ok(())
     }
-    /// Empty admission did no provider work; let the next candidate use this day.
-    pub async fn skip_empty_daily_sweep(&self, w: Interval, day: chrono::NaiveDate) -> Result<()> {
+    /// No provider work started, so the next candidate may use this day.
+    pub async fn cancel_unstarted_daily_sweep(
+        &self,
+        w: Interval,
+        day: chrono::NaiveDate,
+    ) -> Result<()> {
         sqlx::query("DELETE FROM daily_sweeps WHERE day=$1 AND start_at=$2 AND NOT started")
             .bind(day.to_string())
             .bind(Ts::from(w.start))
