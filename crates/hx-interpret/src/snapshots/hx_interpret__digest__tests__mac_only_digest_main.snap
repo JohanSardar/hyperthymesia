@@ -1,15 +1,19 @@
 ---
 source: crates/hx-interpret/src/digest.rs
+assertion_line: 1110
 expression: digest.text
 ---
 window 2026-01-01T10:00:00+00:00 to 2026-01-01T14:00:00+00:00 (UTC). One line per stretch of foreground activity.
-Format: [evidence ids] start-end app | titles | attention | input | urls, then new screen text.
+Format: [evidence ids] start-end app | titles, each with the time it first showed | brief switches | code reading | input totals | urls.
+Under it: the raw signals minute by minute, then every line of screen text recorded in that stretch, shown once per stretch under the id of the record it first appeared in.
 Cite any listed id; the line's whole interval is supported by each of its ids.
+"code reading" (engaged, reading, watching, probably_away, locked_or_asleep, unknown) is what code made of the signals with fixed thresholds. It is a suggestion; the signals are there for you to judge.
 totals: apps Synthetic Browser 8m00s | attention unknown 240m00s
 
-[1,2,3] 10:00:00-10:05:00 Synthetic Browser | unknown 5m00s | keys 0 clicks 0 scrolls 0
-[99] (screenshot) Synthetic quarterly planning notes
-[4] 11:00:00-11:03:00 Synthetic Browser | unknown 3m00s | keys 0 clicks 0 scrolls 0
+[1,2,3] 10:00:00-10:05:00 Synthetic Browser | code reading: unknown 5m00s | keys 0 clicks 0 scrolls 0
+[99] 10:01:00 screen text:
+  (screenshot) Synthetic quarterly planning notes
+[4] 11:00:00-11:03:00 Synthetic Browser | code reading: unknown 3m00s | keys 0 clicks 0 scrolls 0
 
-Unknown stretches (capture not verified: not idle, not away; write no episodes about them):
+Stretches the code reads as unknown (it could not tell from recorder health, input and screen records whether the owner was there; that is not idle and not away, and it is a suggestion like every code reading):
 [1,2,3,4] 10:00:00-14:00:00
