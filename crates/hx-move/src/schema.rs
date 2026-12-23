@@ -63,6 +63,19 @@ pub fn tables() -> Vec<Table> {
             "id",
             true,
         ),
+        Table::new("agent_links", "hash:s name:s", "hash", false),
+        Table::new(
+            "phone_operations",
+            "id:s device:s action:s arguments:j asked_by:s requested_at:t result:j signout_token_hash:s",
+            "id",
+            false,
+        ),
+        Table::new(
+            "measures",
+            "event_id:i ordinal:i metric:s item:s category:s value:r unit:s",
+            "event_id,ordinal",
+            false,
+        ),
         Table::new(
             "normalized",
             "event_id:i normalizer_version:s payload:j search_text:s",

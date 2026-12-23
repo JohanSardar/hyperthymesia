@@ -150,7 +150,10 @@ impl Store {
                 let live: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE kind='interpret' AND state='running' AND lease_until>$1").bind(Ts::now()).fetch_one(&mut *tx).await?;
                 ensure!(live == 0, "upgrade refused: running interpret lease");
             }
+            let populate = migrator.iter().any(|m|m.version==16) &&
+                !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='measures')").fetch_one(&mut *tx).await?;
             migrator.run(&mut *tx).await?;
+            if populate {crate::measures::backfill(&mut tx).await?;}
             tx.commit().await
         }.await;
         store.pool.close().await;

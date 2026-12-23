@@ -107,6 +107,10 @@ struct Connection: Codable, Equatable, Sendable {
       "start": e.start.wireDate, "observed_at": row.observed.wireDate,
       "title": e.title, "summary": e.summary, "deleted": e.deleted, "details": e.details,
     ]
+    if let measures = e.measures {
+      item["measures"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(measures))
+    }
+    item["time_zone"] = e.timeZone
     if let end = e.end { item["end"] = end.wireDate }
     return item
   }

@@ -272,7 +272,9 @@ async fn logout(
                 .find_map(|s| s.trim().strip_prefix("hx_token="))
         });
     if let Some(token) = bearer.or(cookie) {
-        sqlx::query("UPDATE device_tokens SET revoked=1 WHERE hash IN (SELECT token_hash FROM account_sessions WHERE token_hash=$1 UNION SELECT reader_hash FROM account_sessions WHERE token_hash=$1)").bind(hash(token.as_bytes())).execute(&store.pool).await?;
+        let mut tx = store.begin_write().await?;
+        revoke_session(&mut tx, token).await?;
+        tx.commit().await?;
     }
     Ok((
         [(
@@ -282,4 +284,12 @@ async fn logout(
         Json(json!({})),
     )
         .into_response())
+}
+
+pub(crate) async fn revoke_session(
+    tx: &mut hx_store::WriteTransaction,
+    token: &str,
+) -> ApiResult<()> {
+    sqlx::query("UPDATE device_tokens SET revoked=1 WHERE hash IN (SELECT token_hash FROM account_sessions WHERE token_hash=$1 UNION SELECT reader_hash FROM account_sessions WHERE token_hash=$1)").bind(hash(token.as_bytes())).execute(&mut **tx).await?;
+    Ok(())
 }

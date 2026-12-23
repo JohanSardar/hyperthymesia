@@ -1,6 +1,7 @@
 //! Durable evidence, derived generations, credentials and content-addressed files.
 pub mod backup;
 pub mod erase;
+pub mod measures;
 pub mod sqlite;
 pub use sqlite::{Store, Ts, WriteTransaction};
 
@@ -23,6 +24,13 @@ pub struct InterpretationState {
     pub input_changed_at: DateTime<Utc>,
     pub revision24_finished: bool,
     pub timeline_changed: bool,
+}
+
+pub struct SearchHit {
+    pub id: i64,
+    pub text: String,
+    pub at: DateTime<Utc>,
+    pub envelope: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +94,33 @@ pub fn window_at(t: DateTime<Utc>) -> Interval {
     }
 }
 impl Store {
+    pub async fn agent_link(&self, name: &str) -> Result<String> {
+        let code = random_secret()?;
+        sqlx::query("INSERT INTO agent_links(hash,name) VALUES($1,$2)")
+            .bind(hash(code.as_bytes()))
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(code)
+    }
+    pub async fn redeem_agent_link(&self, code: &str) -> Result<Option<String>> {
+        let mut tx = self.begin_write().await?;
+        let name: Option<String> =
+            sqlx::query_scalar("DELETE FROM agent_links WHERE hash=$1 RETURNING name")
+                .bind(hash(code.as_bytes()))
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(name) = name else { return Ok(None) };
+        let token = random_secret()?;
+        sqlx::query("INSERT INTO device_tokens(hash,name,prefixes,scopes) VALUES($1,$2,'[]',$3)")
+            .bind(hash(token.as_bytes()))
+            .bind(name)
+            .bind(json!(["agent"]))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(token))
+    }
     pub async fn create_token(
         &self,
         name: &str,
@@ -220,6 +255,9 @@ impl Store {
                 ack.duplicates += 1;
                 continue;
             };
+            if e.kind.as_str() == "phone.activity" {
+                measures::project(&mut tx, id, e.source_key.as_str(), &e.payload).await?;
+            }
             let ranges: Vec<(Ts, Option<Ts>)> = sqlx::query_as("SELECT source_start,source_end FROM events WHERE connector_instance=$1 AND source_key=$2 AND id<>$3")
                 .bind(e.connector_instance.as_str()).bind(e.source_key.as_str()).bind(id).fetch_all(&mut *tx).await?;
             ack.accepted += 1;
@@ -337,6 +375,7 @@ impl Store {
                     }
                     text
                 }
+                "focus.span" => e.payload["window_title"].as_str().unwrap_or("").to_owned(),
                 "web.visit" => format!(
                     "{} {}",
                     e.payload["title"].as_str().unwrap_or(""),
@@ -735,9 +774,26 @@ impl Store {
         Ok((id, publish))
     }
     pub async fn search(&self, q: &str, raw: bool, prefixes: &[String]) -> Result<Vec<Value>> {
+        let hits = self.query_hits(q, prefixes, None, 100, raw).await?;
+        Ok(hits
+            .into_iter()
+            .map(|hit| json!({"id":hit.id,"at":hit.at,"text":hit.text}))
+            .collect())
+    }
+    /// Full-text hits, newest first, inside the token's namespaces. `before` is
+    /// the `(at, id)` of the last hit already seen; pass it to read on from there.
+    /// Who may see which hit is the caller's to decide from each envelope.
+    pub async fn query_hits(
+        &self,
+        q: &str,
+        prefixes: &[String],
+        before: Option<(DateTime<Utc>, i64)>,
+        limit: u32,
+        raw: bool,
+    ) -> Result<Vec<SearchHit>> {
         let query = sqlite::search_query(q);
         // Small posting lists are cheaper to sort; common terms should walk the
-        // time index and stop at 100 permitted hits instead of sorting history.
+        // time index and stop at the limit instead of sorting history.
         let hits: Vec<i64> = sqlx::query_scalar(
             "SELECT rowid FROM normalized_fts WHERE normalized_fts MATCH $1 LIMIT 1001",
         )
@@ -747,14 +803,23 @@ impl Store {
         if hits.is_empty() {
             return Ok(Vec::new());
         }
+        let (at, id) = before.map_or((None, None), |(at, id)| (Some(Ts::from(at)), Some(id)));
         let rows = if hits.len() <= 1000 {
-            sqlx::query("SELECT e.id,n.search_text,e.source_start FROM events e JOIN normalized n ON n.event_id=e.id WHERE e.id IN (SELECT value FROM json_each($1)) AND ($2 OR e.sensitivity='normal') AND EXISTS(SELECT 1 FROM json_each($3) p WHERE substr(e.connector_instance,1,length(p.value))=p.value) ORDER BY e.source_start DESC LIMIT 100")
-                .bind(sqlx::types::Json(&hits)).bind(raw).bind(sqlx::types::Json(prefixes)).fetch_all(&self.pool).await?
+            sqlx::query("SELECT e.id,n.search_text,e.source_start,e.envelope FROM events e JOIN normalized n ON n.event_id=e.id WHERE e.id IN (SELECT value FROM json_each($1)) AND ($2 IS NULL OR e.source_start<$2 OR (e.source_start=$2 AND e.id<$3)) AND EXISTS(SELECT 1 FROM json_each($4) p WHERE substr(e.connector_instance,1,length(p.value))=p.value) AND ($6 OR e.sensitivity='normal') ORDER BY e.source_start DESC,e.id DESC LIMIT $5")
+                .bind(sqlx::types::Json(&hits)).bind(at).bind(id).bind(sqlx::types::Json(prefixes)).bind(i64::from(limit)).bind(raw).fetch_all(&self.pool).await?
         } else {
-            sqlx::query("SELECT e.id,n.search_text,e.source_start FROM events e INDEXED BY events_time CROSS JOIN normalized n ON n.event_id=e.id WHERE ($2 OR e.sensitivity='normal') AND EXISTS(SELECT 1 FROM json_each($3) p WHERE substr(e.connector_instance,1,length(p.value))=p.value) AND EXISTS(SELECT 1 FROM normalized_fts WHERE normalized_fts MATCH $1 AND rowid=e.id) ORDER BY e.source_start DESC LIMIT 100")
-                .bind(query).bind(raw).bind(sqlx::types::Json(prefixes)).fetch_all(&self.pool).await?
+            sqlx::query("SELECT e.id,n.search_text,e.source_start,e.envelope FROM events e INDEXED BY events_time CROSS JOIN normalized n ON n.event_id=e.id WHERE ($2 IS NULL OR e.source_start<$2 OR (e.source_start=$2 AND e.id<$3)) AND EXISTS(SELECT 1 FROM json_each($4) p WHERE substr(e.connector_instance,1,length(p.value))=p.value) AND EXISTS(SELECT 1 FROM normalized_fts WHERE normalized_fts MATCH $1 AND rowid=e.id) AND ($6 OR e.sensitivity='normal') ORDER BY e.source_start DESC,e.id DESC LIMIT $5")
+                .bind(query).bind(at).bind(id).bind(sqlx::types::Json(prefixes)).bind(i64::from(limit)).bind(raw).fetch_all(&self.pool).await?
         };
-        Ok(rows.into_iter().map(|r| json!({"id":r.get::<i64,_>("id"),"text":r.get::<String,_>("search_text"),"at":DateTime::<Utc>::from(r.get::<Ts, _>("source_start"))})).collect())
+        Ok(rows
+            .into_iter()
+            .map(|r| SearchHit {
+                id: r.get("id"),
+                text: r.get("search_text"),
+                at: DateTime::<Utc>::from(r.get::<Ts, _>("source_start")),
+                envelope: r.get::<sqlx::types::Json<Value>, _>("envelope").0,
+            })
+            .collect())
     }
     pub fn blob_path(&self, sha: &str) -> Result<PathBuf> {
         if !valid_hash(sha) {

@@ -94,6 +94,23 @@ pub async fn auth(store: &Store, headers: &HeaderMap, scope: &str) -> ApiResult<
         .authenticate(secret)
         .await?
         .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid token".into()))?;
+    // Agent bearers have the same owner capabilities in the app handlers
+    // reached from run_action. Never expand a browser session or device login.
+    if token.has("agent") && headers.contains_key("authorization") && scope == "read_raw" {
+        return Ok(Token {
+            scopes: vec!["read_raw".into(), "read_l3".into()],
+            prefixes: [
+                "source:",
+                "macos-agent:",
+                "macos-media:",
+                "companion:",
+                "ios:",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        });
+    }
     if !token.has(scope) && !(scope == "read_l3" && token.has("read_raw")) {
         return Err(ApiError(StatusCode::FORBIDDEN, "scope required".into()));
     }
@@ -382,6 +399,77 @@ impl Range {
             start: self.from,
             end: self.to,
         })
+    }
+}
+/// The privacy classes in force now, with the owner's current source grants.
+pub(crate) async fn reading_policy(
+    store: &Store,
+    policy: &DisclosurePolicy,
+) -> ApiResult<DisclosurePolicy> {
+    let mut policy = policy.clone();
+    policy.source_grants = store.source_grants().await?;
+    Ok(policy)
+}
+/// Whether this token may read one stored record. The raw permission is the
+/// owner's and reads everything in its namespaces. The ordinary read permission
+/// reads the types the privacy classes call "normal"; the stamp a recorder put
+/// on the record does not decide.
+pub(crate) fn may_read(
+    token: &Token,
+    policy: &DisclosurePolicy,
+    envelope: &hx_schema::Envelope,
+) -> bool {
+    token.allows(envelope.connector_instance.as_str())
+        && (token.has("read_raw")
+            || policy.effective_class(envelope) == hx_schema::Sensitivity::Normal)
+}
+/// How many hits one search answer carries; `next` reads on from there.
+pub(crate) const SEARCH_PAGE: usize = 100;
+/// One page of full-text hits this token may read, newest first, and where to
+/// read on from when there are more.
+pub(crate) async fn search_page(
+    store: &Store,
+    token: &Token,
+    policy: &DisclosurePolicy,
+    q: &str,
+    before: Option<&str>,
+) -> ApiResult<(Vec<hx_store::SearchHit>, Option<String>)> {
+    let mut cursor = match before {
+        None => None,
+        Some(text) => Some(
+            text.split_once(':')
+                .and_then(|(at, id)| {
+                    Some((
+                        DateTime::<Utc>::from_timestamp_micros(at.parse().ok()?)?,
+                        id.parse::<i64>().ok()?,
+                    ))
+                })
+                .ok_or_else(|| bad("before must be a `next` value from an earlier answer"))?,
+        ),
+    };
+    let batch = SEARCH_PAGE as u32 + 1;
+    let mut out = Vec::new();
+    loop {
+        let hits = store
+            .query_hits(q, &token.prefixes, cursor, batch, true)
+            .await?;
+        let last_batch = hits.len() < batch as usize;
+        for hit in hits {
+            if out.len() == SEARCH_PAGE {
+                // More hits lie past this page; the next answer starts with them.
+                let next = cursor.map(|(at, id)| format!("{}:{id}", at.timestamp_micros()));
+                return Ok((out, next));
+            }
+            cursor = Some((hit.at, hit.id));
+            if serde_json::from_value::<hx_schema::Envelope>(hit.envelope.clone())
+                .is_ok_and(|envelope| may_read(token, policy, &envelope))
+            {
+                out.push(hit);
+            }
+        }
+        if last_batch {
+            return Ok((out, None));
+        }
     }
 }
 /// Merge authorized immutable revisions into canonical merged episodes and tasks,
@@ -712,16 +800,23 @@ async fn timeline(
 #[derive(Deserialize)]
 struct Search {
     q: String,
+    /// The `next` value of an earlier answer, to read on from there.
+    before: Option<String>,
 }
 async fn search(
     State(store): State<Store>,
+    Extension(policy): Extension<DisclosurePolicy>,
     headers: HeaderMap,
     Query(q): Query<Search>,
 ) -> ApiResult<Json<Value>> {
     let token = auth(&store, &headers, "read_l3").await?;
-    Ok(Json(
-        json!({"results":store.search(&q.q,token.has("read_raw"),&token.prefixes).await?}),
-    ))
+    let policy = reading_policy(&store, &policy).await?;
+    let (hits, next) = search_page(&store, &token, &policy, &q.q, q.before.as_deref()).await?;
+    let results: Vec<Value> = hits
+        .into_iter()
+        .map(|hit| json!({"id":hit.id,"text":hit.text,"at":hit.at}))
+        .collect();
+    Ok(Json(json!({"results":results,"next":next})))
 }
 pub async fn authorized_evidence(store: &Store, token: &Token, id: i64) -> ApiResult<Value> {
     let v = store

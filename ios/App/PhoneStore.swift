@@ -1,3 +1,4 @@
+import FamilyControls
 import Combine
 import Foundation
 
@@ -32,6 +33,7 @@ final class PhoneStore: ObservableObject {
     do {
       journal = try Journal(url: SensorCheckpoint.path("Journal.sqlite"))
       connection = try KeychainItem.connection.read()
+      try finishDisconnect(Self.pending.read() ?? [:])
       if let connection {
         sources = Set(
           UserDefaults.standard.stringArray(forKey: connection.device + ".sources") ?? [])
@@ -89,8 +91,9 @@ final class PhoneStore: ObservableObject {
     }
   }
   func disconnect() throws {
-    try KeychainItem.connection.save(nil)
+    // Removing the login is the last durable step of local disconnect.
     try PhoneControl.forget()
+    try KeychainItem.connection.save(nil)
     sources = []
     allowsDetails = false
     connection = nil
@@ -193,14 +196,20 @@ final class PhoneStore: ObservableObject {
       more = true
       return
     }
-    guard let journal, let connection else { return }
     syncing = true
-    async let control: Void = AppBlock.shared.checkIn(connection)
     defer {
       syncing = false
       reload()
     }
+    do { try await retryDisconnects(Self.pending.read() ?? [:]) } catch {
+      status = error.localizedDescription
+      return
+    }
+    guard let journal, let connection else { return }
+    async let control: Void = AppBlock.shared.checkIn(connection)
     do {
+      try await handleOperations(connection)
+      guard self.connection == connection else { return }
       repeat {
         more = false
         // Drain the entire backlog in bounded requests. A new edit during
@@ -245,5 +254,153 @@ final class PhoneStore: ObservableObject {
       throw JournalError.invalid("Entry unavailable.")
     }
     return try await hub.detail(for: row.event)
+  }
+}
+
+extension PhoneStore {
+  // Record intent before removing the login. A restart can then finish the
+  // matching disconnect without disturbing a new pairing.
+  private static let pending = KeychainItem<[String: Connection]>(account: "disconnect-receipts")
+
+  private func finishDisconnect(_ pending: [String: Connection]) throws {
+    guard !pending.isEmpty, let active = try connection ?? KeychainItem.connection.read(),
+      pending.values.contains(where: {
+        $0.server == active.server && $0.device == active.device && $0.token == active.token
+      })
+    else { return }
+    try disconnect()
+  }
+
+  private func retryDisconnects(_ receipts: [String: Connection]) async throws {
+    try finishDisconnect(receipts)
+    var pending = receipts
+    for (id, link) in receipts {
+      let path = "v1/phone/\(link.device)/operations"
+      do {
+        _ = try await link.request(path, body: ["id": id, "status": "applied"])
+        pending.removeValue(forKey: id)
+        try Self.pending.save(pending.isEmpty ? nil : pending)
+      } catch { status = "Disconnected. Receipt pending. " + error.localizedDescription }
+    }
+  }
+
+  // Leave the upload path usable with servers that predate remote operations.
+  private func handleOperations(_ link: Connection) async throws {
+    let path = "v1/phone/\(link.device)/operations"
+    guard let data = try? await link.request(path),
+      let batch = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
+    else { return }
+    for operation in batch {
+      guard connection == link, let id = operation["id"] as? String,
+        let name = operation["action"] as? String, let fields = operation["arguments"] as? [String: Any]
+      else { return }
+      if name == "phone_disconnect" || name == "phone_signout" {
+        var pending = try Self.pending.read() ?? [:]
+        pending[id] = Connection(server: link.server, device: link.device, token: link.token)
+        try Self.pending.save(pending)
+        try await retryDisconnects(pending)
+        return
+      }
+      var report: [String: Any]
+      do {
+        report = try await applyOperation(name, id: id, fields: fields)
+        if report["status"] == nil { report["status"] = "applied" }
+      } catch { report = ["status": "failed", "message": error.localizedDescription] }
+      report["id"] = id
+      guard (try? await link.request(path, body: report)) != nil else { return }
+    }
+  }
+
+  private func applyOperation(_ name: String, id: String, fields: [String: Any]) async throws -> [String: Any] {
+    func string(_ key: String) throws -> String {
+      guard let s = fields[key] as? String else { throw JournalError.invalid("Supply \(key).") }
+      return s
+    }
+    func enabled() throws -> Bool {
+      guard let b = fields["enabled"] as? Bool else { throw JournalError.invalid("Supply enabled.") }
+      return b
+    }
+    func date(_ key: String) throws -> Date {
+      let s = try string(key)
+      let format = ISO8601DateFormatter()
+      if let d = format.date(from: s) { return d }
+      format.formatOptions.insert(.withFractionalSeconds)
+      guard let d = format.date(from: s) else { throw JournalError.invalid("Use RFC3339 for \(key).") }
+      return d
+    }
+    let center = AuthorizationCenter.shared
+    let sensors = ["health", "motion", "location"]
+    switch name {
+    case "phone_settings":
+      var states = Dictionary(uniqueKeysWithValues: sensors.map { ($0, hub.isEnabled($0)) })
+      states["screen_time"] = center.authorizationStatus.permitsReports
+      return ["sensors": states, "sharing": Array(sources), "details": allowsDetails,
+              "reader": connection?.reader.isEmpty == false, "sample_data": demo,
+              "queue": queue, "sensor_status": hub.status, "account_portal": UserDefaults.standard.string(forKey: "accountPortal") ?? ""]
+    case "phone_sensor":
+      let source = try string("source"), on = try enabled()
+      if source == "screen_time" {
+        if on { try await center.requestAuthorization(for: .individual) }
+        else {
+          try await withCheckedThrowingContinuation { continuation in
+            center.revokeAuthorization { continuation.resume(with: $0) }
+          }
+        }
+        guard center.authorizationStatus.permitsReports == on else { throw SensorError.unavailable }
+      } else {
+        guard sensors.contains(source) else { throw JournalError.invalid("Use health, location, motion or screen_time.") }
+        if on { await hub.enable(source) } else { hub.disable(source) }
+        guard hub.isEnabled(source) == on else { throw JournalError.invalid(hub.status[source] ?? "Unavailable") }
+        return ["enabled": on, "sensor_status": hub.status[source] ?? ""]
+      }
+    case "phone_share":
+      let source = try string("source")
+      guard (sensors + ["screen_time", "shortcut", "manual"]).contains(source) else {
+        throw JournalError.invalid("Use health, location, motion, screen_time, shortcut or manual.")
+      }
+      share(source, enabled: try enabled())
+    case "phone_details": shareDetails(try enabled())
+    case "phone_sample": demo = try enabled(); reload()
+    case "phone_portal":
+      let origin = try AccountLogin.origin(string("server"))
+      UserDefaults.standard.set(origin.absoluteString, forKey: "accountPortal")
+    case "phone_sync":
+      await hub.refresh()
+      return ["status": "refresh_complete", "pending_uploads": queue, "sensor_status": hub.status]
+    case "phone_resend": try journal?.resetDelivery()
+    case "phone_entry", "phone_shortcut":
+      let title = try string("title"), start = try date("start")
+      var event: PhoneEvent
+      if name == "phone_entry" {
+        let end = fields["end"] == nil ? nil : try date("end")
+        guard end == nil || end! >= start else { throw JournalError.invalid("End precedes start.") }
+        event = PhoneEvent(id: "manual." + id, kind: "manual", start: start, end: end, title: title,
+          summary: fields["note"] as? String ?? "", details: ["Project": fields["project"] as? String ?? ""])
+      } else {
+        let action = try string("action")
+        guard ["open", "close", "event"].contains(action) else { throw JournalError.invalid("Use open, close or event.") }
+        event = .transition(title, action: action, at: start)
+        event.id = "shortcut." + id
+      }
+      guard record([event]) else { throw SensorError.save }
+      return ["event_id": event.id, "sharing": sources.contains(event.shareKind ?? "")]
+    case "phone_places":
+      return ["places": try JSONSerialization.jsonObject(with: JSONEncoder().encode(hub.places)), "notice": hub.placeNotice ?? ""]
+    case "phone_add_place":
+      guard !hub.locatingPlace else { throw JournalError.invalid("Already locating a place.") }
+      hub.locatePlace(name: try string("name"), radius: fields["radius"] as? Double)
+      guard hub.locatingPlace else { throw JournalError.invalid(hub.placeNotice ?? "Location unavailable.") }
+      return ["status": "locating", "next": "Check phone_places for the result."]
+    case "phone_remove_place":
+      let key = try string("id")
+      guard let place = hub.places.first(where: { $0.id.uuidString == key }) else {
+        throw JournalError.invalid("Use an id from phone_places.")
+      }
+      hub.removePlace(place)
+      if let message = hub.placeNotice { throw JournalError.invalid(message) }
+    case "phone_reader": try reader(string("token"))
+    default: throw JournalError.invalid("Update the phone app to run \(name).")
+    }
+    return [:]
   }
 }

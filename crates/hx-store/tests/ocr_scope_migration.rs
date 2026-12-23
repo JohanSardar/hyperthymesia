@@ -114,6 +114,10 @@ async fn scope_migration_keeps_rows_and_every_dependent_guard() -> Result<()> {
     }
     // Migration 0014 indexes each phone’s changes in the order requested.
     assert!(after.remove("control_log_device").is_some());
+    // Migration 0016 adds a metric index.
+    assert!(after.remove("measure_lookup").is_some());
+    assert!(after.remove("pending_operations").is_some());
+    assert!(after.remove("agent_history").is_some());
     assert_eq!(after, expected);
 
     let foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
