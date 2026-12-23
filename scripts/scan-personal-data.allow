@@ -26,8 +26,11 @@ app/node_modules	home-path	1	history only: a deleted symlink; owner approved 202
 app/node_modules	identity-name	1	history only: a deleted symlink; owner approved 2026-12-10
 crates/hx-agent/tests/review_recording.rs	email	1	history only: a made-up address in an old test, since replaced
 crates/hx-agent/tests/review_recording.rs	window-title	1	history only: a made-up window title in an old test, since replaced
-ios/project.yml	identity-name	2	the iPhone app's registered bundle identifiers, which are public once the app is signed
+ios/project.yml	identity-name	3	the iPhone app's registered bundle identifiers, which are public once the app is signed
 ios/Info.plist	identity-name	1	the iPhone app's registered background task identifier
 ios/App/Hyperthymesia.swift	identity-name	1	the iPhone app's registered background task identifier
-ios/Hyperthymesia.xcodeproj/project.pbxproj	identity-name	4	the iPhone app's registered bundle identifiers in the generated project
+ios/Hyperthymesia.xcodeproj/project.pbxproj	identity-name	6	the iPhone app's registered bundle identifiers in the generated project
 ios/App/Views/Marks.xcassets/AppIcon.appiconset/Hyperthymesia.png	email	1	five bytes of compressed image data that happen to look like an address; the file has no text metadata
+ios/Phone.entitlements	identity-name	1	the registered app bundle identifier shared with the notification extension for Keychain access
+ios/PhoneDirect.entitlements	identity-name	1	the registered app bundle identifier shared with the notification extension for Keychain access
+ios/Notify.entitlements	identity-name	1	the registered app bundle identifier shared with the notification extension for Keychain access
