@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Your Hyperthymesia home</title>
+<style>
+  :root { color-scheme:light dark; font: 17px/1.5 system-ui; }
+  main { max-width:32rem; margin:8vh auto; padding:0 1rem; overflow-wrap:anywhere }
+  h1 { font-size:1.85rem; line-height:1.15; letter-spacing:-.03em }
+  input,button,textarea { font:inherit; box-sizing:border-box; padding:.65rem .8rem; border:1px solid GrayText; border-radius:.6rem; margin:.35rem 0 }
+  input,textarea { width:100% }
+  textarea { font-family:monospace; font-size:.9rem; resize:vertical }
+  button { cursor:pointer }
+  button[type=submit] { background:#205ac2; color:white; border:none; width:100% }
+  button:disabled { opacity:.6 }
+  footer { margin:2rem 0; border-top:1px solid GrayText }
+  #leave { color:light-dark(#ac1e18,#ff9797); border-color:currentColor }
+</style>
+<main>
+  <h1>Your Hyperthymesia home</h1>
+  <form id="login">
+    <p>Sign in by email. Your first sign-in creates a private home for your devices and agents.</p>
+    <label>Email<input name="email" type="email" autocomplete="email" required></label>
+    <label hidden id="verify">Email code<input name="code" autocomplete="one-time-code" inputmode="numeric"></label>
+    <button type="submit">Send code</button>
+    <button type="button" id="restart" hidden>Use a new code</button>
+  </form>
+  <section hidden id="home">
+    <p>Paste this address into Claude or ChatGPT and choose OAuth. Signing in gives that agent access to everything in your home.</p>
+    <label>Agent address<textarea readonly rows="3" id="mcp"></textarea></label>
+    <p><button id="mac">Pair a Mac</button> <button id="phone">Pair an iPhone</button></p>
+    <label hidden id="pair">Single-use pairing link<textarea readonly rows="5" id="link"></textarea></label>
+    <footer>
+      <p><a id="export">Download a backup</a> before leaving. Keep it private. It contains your records and media.</p>
+      <button id="leave">Delete this home and its data</button>
+    </footer>
+  </section>
+  <p id="message" role="status"></p>
+</main>
+<script type="module" src="/portal.js"></script>
+</html>

@@ -128,11 +128,18 @@ def request(
         )
         if "name" in body.get("params", {}):
             h["MCP-Name"] = body["params"]["name"]
+    port = urlsplit(origin).port
+    if urlsplit(origin).hostname.endswith(".homes.test"):
+        h.setdefault("Host", urlsplit(origin).netloc)
+        port = int(os.environ["HX_CONTROL_PORT"])
     with contextlib.closing(
-        http.client.HTTPConnection("127.0.0.1", urlsplit(origin).port, timeout=15)
+        http.client.HTTPConnection("127.0.0.1", port, timeout=90)
     ) as conn:
         conn.request(method or ("POST" if raw is not None else "GET"), path, raw, h)
         reply = conn.getresponse()
+        if reply.headers.get_content_type() == "application/x-tar":
+            assert reply.status == status
+            return reply.read()
         data = reply.read().decode()
         print(
             origin,
@@ -164,7 +171,7 @@ LIST = {
 }
 
 
-def oauth(origin, user, attacks=False):
+def oauth(origin, user, attacks=False, other=None):
     request(origin, "/mcp", 401, body=LIST)
     resource = request(origin, "/.well-known/oauth-protected-resource/mcp")
     assert resource["resource"] == origin + "/mcp" and resource[
@@ -241,12 +248,12 @@ def oauth(origin, user, attacks=False):
     form = dict(request=hidden, email=user)
     headers = {"Origin": origin}
     request(origin, path, form=form, headers=headers)
-    if attacks:
+    if attacks or other:
         request(
             origin,
             path,
             403,
-            form=dict(form, email="bob@example.invalid", code="123456"),
+            form=dict(form, email=other or "bob@example.invalid", code="123456"),
             headers=headers,
         )
         request(origin, path, 400, form=dict(form, code="123456"))
