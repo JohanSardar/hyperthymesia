@@ -846,9 +846,13 @@ pub async fn interpret_window(
     output_key: &str,
     config: &Config,
 ) -> Result<bool> {
+    if !crate::processing::admit_visible_window(store, window).await? {
+        return Ok(false);
+    }
     interpret_window_with_settle(store, window, output_key, config, false).await
 }
 
+/// The caller has already admitted the window under its replay policy.
 pub(crate) async fn interpret_window_with_settle(
     store: &Store,
     window: Interval,
@@ -856,9 +860,6 @@ pub(crate) async fn interpret_window_with_settle(
     config: &Config,
     require_settled: bool,
 ) -> Result<bool> {
-    if !crate::processing::admit_visible_window(store, window).await? {
-        return Ok(false);
-    }
     let guard = crate::processing::interpretation_guard(store, window).await?;
     let result = async {
     let (_, generation) = crate::processing::compile_window(store, window).await?;
