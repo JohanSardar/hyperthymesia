@@ -79,10 +79,13 @@ async fn settings(State(store): State<Store>, headers: HeaderMap) -> ApiResult<J
 async fn update(
     State(store): State<Store>,
     headers: HeaderMap,
-    request: Result<Json<Preferences>, JsonRejection>,
+    request: Result<Json<Value>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
     owner_write(&store, &headers).await?;
-    let value = body(request)?;
+    let request = body(request)?;
+    let omitted_fast = request.pointer("/model/fast").is_none();
+    let mut value: Preferences =
+        serde_json::from_value(request).map_err(|_| bad("invalid request body"))?;
     if let Some(model) = &value.model {
         validate_model(model)?;
     }
@@ -131,6 +134,14 @@ async fn update(
         return Err(bad("the remote address must be an https:// address"));
     }
     let before = preferences::load(&store).await?;
+    // Clients that only edit the visible model fields omit fast mode.
+    if omitted_fast
+        && let (Some(old), Some(new)) = (&before.model, &mut value.model)
+        && old.provider == new.provider
+        && old.model == new.model
+    {
+        new.fast = old.fast;
+    }
     preferences::save(&store, &value).await?;
     // A raised or removed limit, or a new model, lets held runs go now.
     let raised = match (before.spend_limit_usd, value.spend_limit_usd) {
