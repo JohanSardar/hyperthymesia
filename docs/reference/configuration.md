@@ -13,6 +13,7 @@ Never attach that file to an issue. Restart the service after changing it.
 | `HX_FX_PROVIDER` | No default; `vercel`, `codex`, `grok` (`gateway` is a CLI alias) |
 | `HX_FX_MODEL` | No default; choose a model your selected provider supports |
 | `HX_FX_EFFORT` | No default; optional, depends on the selected model |
+| `HX_FX_FAST` | Enable fast mode with `1`, `true` or `yes`. Defaults to off. Saved `app_settings` take precedence over the environment. On an existing installation with saved preferences, set `model.fast` to `true` alongside the saved provider, model and effort. Older saved models without this field keep fast mode off. |
 | `HX_FX_BINARY` | `$HOME/.local/bin/fx` in source runs; installer sets its private fx 0.0.16 |
 | `HX_FX_CREDENTIAL` | Provider login file override; normally under `~/.fx/` |
 | `HX_FX_TIMEOUT_S` | 1200; positive seconds, invalid/nonpositive values use default |

@@ -3317,12 +3317,15 @@ async fn changed_fx_identity_calls_provider(field: &str) {
         .await
         .unwrap();
     let mut identity = json!({"input_generation":generation,"provider":"fx",
-        "model":std::env::var("HX_FX_MODEL").unwrap_or_else(|_| "gpt-6.1-sol".into()),
-        "effort":std::env::var("HX_FX_EFFORT").unwrap_or_else(|_| "xhigh".into()),
+        "model":"gpt-6.1-sol","effort":"xhigh","fast":false,
         "fx_version":hx_server::fx::FX_VERSION,"prompt_version":hx_server::fx::PROMPT_VERSION,
         "sensitive_egress":hx_server::processing::SensitiveEgress::from_env(),
         "disclosure_policy":{"digest":DisclosurePolicy::from_env().unwrap().digest()}});
-    identity[field] = json!("previous-setting");
+    identity[field] = if field == "fast" {
+        json!(true)
+    } else {
+        json!("previous-setting")
+    };
     f.store
         .publish_revision(w, generation, json!({"tasks":[],"input_manifest":identity}))
         .await
@@ -3352,6 +3355,11 @@ async fn fx_model_change_calls_provider() {
 #[tokio::test]
 async fn fx_effort_change_calls_provider() {
     changed_fx_identity_calls_provider("effort").await;
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn fx_fast_change_calls_provider() {
+    changed_fx_identity_calls_provider("fast").await;
 }
 #[cfg(unix)]
 #[tokio::test]

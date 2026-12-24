@@ -9,6 +9,8 @@ pub struct Model {
     pub provider: String,
     pub model: String,
     pub effort: Option<String>,
+    /// Fast mode (`--fast`). Saved `app_settings` rows take precedence over
+    /// `HX_FX_FAST`, and legacy saved rows without this field default to false.
     #[serde(default)]
     pub fast: bool,
 }

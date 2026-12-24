@@ -17,10 +17,6 @@ pub const PROMPT: &str = include_str!("../prompts/replica-v12.txt");
 /// One repair pass: a second rarely changed anything but cost a full run.
 pub const REPAIR_ATTEMPTS: usize = 1;
 pub const FX_VERSION: &str = "0.0.16";
-const SUPPORTED_FX_VERSIONS: &[&str] = &[FX_VERSION, "0.0.21"];
-fn supported_fx_version(version: &str) -> bool {
-    SUPPORTED_FX_VERSIONS.contains(&version)
-}
 /// Defaults sized for a dense real four-hour window; override per deployment.
 pub const DEFAULT_MAX_STEPS: u64 = 120;
 pub const DEFAULT_TIMEOUT_S: u64 = 1200;
@@ -252,10 +248,9 @@ async fn doctor_selection(
         .current_dir(home.path())
         .arg("--version");
     let version = output(command, "", Duration::from_secs(5)).await?;
-    let version_str = String::from_utf8_lossy(&version.stdout).trim().to_string();
     ensure!(
-        version.status.success() && supported_fx_version(&version_str),
-        "fx version must be supported ({SUPPORTED_FX_VERSIONS:?}), got {version_str}"
+        version.status.success() && String::from_utf8_lossy(&version.stdout).trim() == FX_VERSION,
+        "fx version must be pinned to {FX_VERSION}"
     );
     Ok(())
 }
@@ -735,8 +730,8 @@ async fn run_limited(
     let version = output(version, "", Duration::from_secs(5)).await?;
     let version_str = String::from_utf8_lossy(&version.stdout).trim().to_string();
     ensure!(
-        version.status.success() && supported_fx_version(&version_str),
-        "fx version must be supported ({SUPPORTED_FX_VERSIONS:?}), got {version_str}"
+        version.status.success() && version_str == FX_VERSION,
+        "fx version must be pinned to {FX_VERSION}"
     );
     let mut cmd = command();
     // fx --system takes TEXT, not a filename. The versioned file's contents are passed verbatim.
@@ -873,7 +868,7 @@ pub(crate) async fn interpret_window_with_settle(
     let selection = Selection::for_store(store).await?;
     let policy = crate::disclosure::current(store).await?;
     let sensitive = SensitiveEgress::from_env();
-    let identity = json!({"input_generation":generation,"provider":selection.manifest_provider(),"model":selection.model,"effort":selection.effort,"fx_version":FX_VERSION,
+    let identity = json!({"input_generation":generation,"provider":selection.manifest_provider(),"model":selection.model,"effort":selection.effort,"fast":selection.fast,"fx_version":FX_VERSION,
         "prompt_version":PROMPT_VERSION,"sensitive_egress":sensitive,
         "disclosure_policy":{"digest":policy.digest()}});
     let mut broker = Broker::new(store.clone(), policy.clone(), sensitive, window).for_generation(generation);
