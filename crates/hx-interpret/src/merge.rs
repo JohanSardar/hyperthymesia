@@ -102,6 +102,57 @@ fn seam_gap(reason: impl Into<String>, interval: Option<Interval>) -> Option<Sea
     })
 }
 
+/// Times are shown and written in whole seconds. A hole shorter than that is
+/// the recorder's own seam between two records, not a break in the work.
+pub(crate) fn is_break(hole: Interval) -> bool {
+    hole.len() >= Duration::seconds(1)
+}
+
+/// The parts of `whole` that none of `spans` cover.
+pub(crate) fn holes(whole: Interval, spans: &[Interval]) -> Vec<Interval> {
+    let mut spans: Vec<Interval> = spans.iter().filter_map(|s| s.intersect(&whole)).collect();
+    spans.sort();
+    let mut out = Vec::new();
+    let mut from = whole.start;
+    for span in spans {
+        if from < span.start {
+            out.push(Interval {
+                start: from,
+                end: span.start,
+            });
+        }
+        from = from.max(span.end);
+    }
+    if from < whole.end {
+        out.push(Interval {
+            start: from,
+            end: whole.end,
+        });
+    }
+    out
+}
+
+fn first_hole(whole: Interval, spans: &[Interval]) -> Option<Interval> {
+    holes(whole, spans).into_iter().find(|h| is_break(*h))
+}
+
+/// The first recorded break in the seam. Between two separated stretches only
+/// the time that lies between them counts; where they touch, a break that
+/// reaches the boundary counts at its full length.
+fn hole_at(breaks: Vec<Interval>, probe: Interval, between: Interval) -> Option<Interval> {
+    crate::validation::merged(breaks.into_iter())
+        .into_iter()
+        .filter(|b| b.intersect(&probe).is_some())
+        .filter_map(|b| {
+            if between.is_empty() {
+                Some(b)
+            } else {
+                b.intersect(&between)
+            }
+        })
+        .find(|b| is_break(*b))
+}
+
 /// Returns `true` if merging across `[prior_end, cur_start)` would bridge an
 /// unknown, unverified, suppressed, idle, locked, asleep, or away gap.
 ///
@@ -140,40 +191,37 @@ pub fn boundary_gap(
         }
     };
 
-    // 1. Attention lane: any unknown, probably_away, or locked_or_asleep overlap forbids merging.
-    for span in timeline
-        .lanes
-        .iter()
-        .filter(|l| l.id.kind == "attention")
-        .flat_map(|l| &l.intervals)
-    {
-        if matches!(
-            span.label.as_str(),
-            "unknown" | "probably_away" | "locked_or_asleep"
-        ) && span.interval.intersect(&probe).is_some()
-        {
+    // 1. Attention and 2. presence: a recorded break forbids merging.
+    for (kind, breaks) in [
+        (
+            "attention",
+            &["unknown", "probably_away", "locked_or_asleep"][..],
+        ),
+        (
+            "presence",
+            &["idle", "locked", "device_asleep", "display_off"][..],
+        ),
+    ] {
+        let spans: Vec<_> = timeline
+            .lanes
+            .iter()
+            .filter(|l| l.id.kind == kind)
+            .flat_map(|l| &l.intervals)
+            .filter(|s| breaks.contains(&s.label.as_str()))
+            .collect();
+        // Neighbouring break readings are one break, whatever each is called.
+        let whole = hole_at(spans.iter().map(|s| s.interval).collect(), probe, between);
+        if let Some(whole) = whole {
+            let mut labels: Vec<&str> = spans
+                .iter()
+                .filter(|s| s.interval.intersect(&whole).is_some())
+                .map(|s| s.label.as_str())
+                .collect();
+            labels.sort_unstable();
+            labels.dedup();
             return seam_gap(
-                format!("attention is {} at the seam", span.label),
-                Some(span.interval),
-            );
-        }
-    }
-
-    // 2. Presence lane: any idle, locked, asleep, or display_off overlap forbids merging.
-    for span in timeline
-        .lanes
-        .iter()
-        .filter(|l| l.id.kind == "presence")
-        .flat_map(|l| &l.intervals)
-    {
-        if matches!(
-            span.label.as_str(),
-            "idle" | "locked" | "device_asleep" | "display_off"
-        ) && span.interval.intersect(&probe).is_some()
-        {
-            return seam_gap(
-                format!("presence is {} at the seam", span.label),
-                Some(span.interval),
+                format!("{kind} is {} at the seam", labels.join(" and ")),
+                Some(whole),
             );
         }
     }
@@ -200,7 +248,7 @@ pub fn boundary_gap(
             .iter()
             .find(|c| c.state != CoverageState::Observed && c.interval.intersect(&probe).is_some());
         if let Some(bad) = bad
-            && hx_schema::union_len(&observed) < probe.len()
+            && first_hole(probe, &observed).is_some()
         {
             return seam_gap(
                 "recording was off or unknown at the seam",
@@ -214,10 +262,10 @@ pub fn boundary_gap(
                 .filter(|c| c.state == CoverageState::Observed)
                 .filter_map(|c| c.interval.intersect(&between))
                 .collect();
-            if hx_schema::union_len(&observed_bridge) < between.len() {
+            if let Some(hole) = first_hole(between, &observed_bridge) {
                 return seam_gap(
                     "part of the time between the two stretches was not recorded",
-                    Some(between),
+                    Some(hole),
                 );
             }
         }
@@ -225,7 +273,7 @@ pub fn boundary_gap(
 
     // 4. For any positive separation (> 0), require verified foreground/activity coverage
     //    across the entire intervening stretch (a brief observed interruption is allowed,
-    //    any uncited gap—even sub-second—is never bridged).
+    //    an uncited gap is never bridged).
     if cur_start > prior_end {
         let bridge = between;
         let has_focus_lane = timeline.lanes.iter().any(|l| l.id.kind == "focus");
@@ -250,10 +298,10 @@ pub fn boundary_gap(
                 .filter_map(|s| s.interval.intersect(&bridge))
                 .collect()
         };
-        if hx_schema::union_len(&activity_spans) < bridge.len() {
+        if let Some(hole) = first_hole(bridge, &activity_spans) {
             return seam_gap(
                 "no recorded activity covers all of the time between the two stretches",
-                Some(bridge),
+                Some(hole),
             );
         }
     }
