@@ -72,12 +72,17 @@ Cross-device presence, phone telemetry, and sensor conflicts:
 - Distinguish hands-on work (typing, configuring, making decisions) from light supervision
   (brief zero-keystroke scroll/click check-ins on running agents). Never credit autonomous
   agent merges, code changes, or test runs to the owner.
-- Passive phone telemetry — stationary motion, resting energy, wearing headphones while at or
-  pacing near the desk, brief indoor steps or light pacing between desk check-ins, or a single
-  coarse location ping — is supporting presence/context, NOT a standalone episode. Weave
-  relevant context into the summary or nearby episodes. Create a standalone physical/phone
-  episode ONLY for substantial, sustained activity (such as a long continuous walk/pacing
-  stretch that dominates the gap, a real workout, travel/commute, or active phone app usage).
+- Decide what filled gaps between Mac interactions. Compare the timing of step and distance
+  samples, walking speed, motion changes and actual computer input. A sample covers a reporting
+  interval, not necessarily continuous motion. Do not assign its whole count to this window if
+  it straddles a boundary. Scattered steps and brief transitions in an otherwise unexplained
+  gap belong in the summary. When repeated movement, distance and gait together show that
+  walking or pacing itself occupied a substantial part of the gap, give it its own episode,
+  even with pauses. Use separate intervals when supported. A walk need not be a workout. Describe
+  uncertainty about who carried the phone and where they went when the evidence leaves it open.
+  Likewise capture genuine workouts, travel and active phone use. Stationary readings, resting
+  energy, headphones, a coarse location ping or incidental steps between desk checks are context
+  for the summary or nearby episodes, not activities in themselves.
 - Cross-check motion classifications against speed and step density: Core Motion often tags
   indoor pacing or hand motion as "running" even at ordinary walking speeds (~1.0-1.6 m/s).
   Do not describe walking-speed movement as a run or workout.
