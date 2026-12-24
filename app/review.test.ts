@@ -60,3 +60,20 @@ test("S3: a new navigation after going back discards Forward", async () => {
   const actual = await browser("eval", `document.querySelector('button[aria-label="Forward"]').disabled`)
   expect(actual).toBe("true")
 }, 60000)
+
+test("R: a saved Claude model does not blank Settings or Agent", async () => {
+  const claude = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+    const path = new URL(req.url).pathname
+    if (path === "/v1/settings") return Response.json({
+      settings: { model: { provider: "claude", model: "claude-sonnet-5-6", effort: "high" }, mac_recording: true, chunk_retention_days: 90, appearance: "dark" },
+      gateway_key_configured: false, storage: { state_dir: "/scratch", published_blob_bytes: 0, automatic_gc: true }, api_keys: [],
+    })
+    if (path.startsWith("/v1/")) return Response.json({})
+    return new Response(Bun.file(new URL(`./dist${path.startsWith("/app/assets/") ? path.slice(4) : "/index.html"}`, import.meta.url)))
+  } })
+  try {
+    await browser("open", `http://127.0.0.1:${claude.port}/app/agent`)
+    await Bun.sleep(1500)
+    expect(await browser("eval", "document.body.innerText")).toContain("claude-sonnet-5-6")
+  } finally { claude.stop(true) }
+}, 30000)

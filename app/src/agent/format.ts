@@ -65,7 +65,7 @@ function costLabel(run: Pick<AgentRun, "cost_usd" | "provider" | "state">) {
   return money(run.cost_usd)
 }
 
-const isPlan = (id: ProviderId) => id === "codex" || id === "grok"
+const isPlan = (id: ProviderId) => id === "codex" || id === "grok" || id === "claude"
 
 function tokens(n: number | null) {
   if (n === null) return "—"

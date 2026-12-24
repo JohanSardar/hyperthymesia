@@ -18,9 +18,10 @@ Nothing is preselected. The app lists the providers and models fx can use.
   performs a login or a model request. Source connection setup and day-page runs
   can call models after configuration.
 - The default runner is fx; no inference starts without a chosen model.
-  `HX_PROVIDER=stub` is available for synthetic development. The legacy
-  `HX_PROVIDER=claude` path requires a separately installed/authenticated Claude
-  CLI; it is not bundled by the installer.
+  `HX_PROVIDER=stub` is available for synthetic development. Selecting `claude`
+  (via `HX_FX_PROVIDER=claude`, `HX_PROVIDER=claude`, or Settings) runs the
+  full MCP tool-agent pipeline through a separately installed and signed-in
+  Claude Code CLI (`claude auth login`); it is not bundled by the installer.
 
 The agent's host bash is not sandboxed. `HX_HOST_BASH=off` removes its host bash
 tool, but a configured source's commands still run under the server account.

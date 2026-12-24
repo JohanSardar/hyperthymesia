@@ -96,7 +96,15 @@ pub async fn load(store: &Store) -> Result<Preferences> {
         .fetch_optional(&store.pool)
         .await?;
     match value {
-        Some(value) => Ok(serde_json::from_str(&value)?),
+        Some(value) => {
+            let mut preferences: Preferences = serde_json::from_str(&value)?;
+            if preferences.model.is_none()
+                && std::env::var("HX_PROVIDER").as_deref() == Ok("claude")
+            {
+                preferences.model = Some(claude_env_model());
+            }
+            Ok(preferences)
+        }
         None => {
             let mut preferences = Preferences::default();
             // Explicit CLI installations remain usable. There is no implicit model.
@@ -117,19 +125,22 @@ pub async fn load(store: &Store) -> Result<Preferences> {
                     fast: env_flag("HX_FX_FAST"),
                 });
             } else if std::env::var("HX_PROVIDER").as_deref() == Ok("claude") {
-                preferences.model = Some(Model {
-                    provider: "claude".into(),
-                    model: std::env::var("HX_MODEL")
-                        .ok()
-                        .filter(|v| !v.is_empty())
-                        .or_else(|| std::env::var("HX_FX_MODEL").ok().filter(|v| !v.is_empty()))
-                        .unwrap_or_else(|| "claude-sonnet-5-6".into()),
-                    effort: std::env::var("HX_FX_EFFORT").ok().filter(|v| !v.is_empty()),
-                    fast: false,
-                });
+                preferences.model = Some(claude_env_model());
             }
             Ok(preferences)
         }
+    }
+}
+fn claude_env_model() -> Model {
+    Model {
+        provider: "claude".into(),
+        model: std::env::var("HX_MODEL")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var("HX_FX_MODEL").ok().filter(|v| !v.is_empty()))
+            .unwrap_or_else(|| "claude-sonnet-5-6".into()),
+        effort: std::env::var("HX_FX_EFFORT").ok().filter(|v| !v.is_empty()),
+        fast: false,
     }
 }
 pub(crate) fn env_flag(name: &str) -> bool {

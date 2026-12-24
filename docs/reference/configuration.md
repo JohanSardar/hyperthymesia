@@ -23,7 +23,7 @@ Never attach that file to an issue. Restart the service after changing it.
 | `HX_HOST_BASH` | Enabled unless exactly `off`; not a sandbox switch for source commands |
 | `HX_DISCLOSURE` | Built-in laptop policy; `off` or JSON rules file overrides it |
 | `HX_EGRESS_SENSITIVE` | Full eligible text unless `redact`; restricted input remains withheld |
-| `HX_MODEL` | `sonnet` for the legacy Claude CLI, unrelated to fx selection |
+| `HX_MODEL` | `claude-sonnet-5-6` default when `HX_PROVIDER=claude` is set without `HX_FX_MODEL` |
 | `RUST_LOG` | tracing filter; avoid verbose logs around private data |
 
 See [all production variable names and source definitions](environment.md),

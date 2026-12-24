@@ -81,13 +81,17 @@ fn claude_binary(config: &Config) -> PathBuf {
     }
     PathBuf::from("claude")
 }
-fn claude_command(
+fn claude_std_command(
     binary: &std::path::Path,
     work: &std::path::Path,
     tmpdir: &std::path::Path,
-) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(binary);
-    cmd.env_clear().current_dir(work).env("TMPDIR", tmpdir);
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(binary);
+    cmd.env_clear()
+        .current_dir(work)
+        .env("TMPDIR", tmpdir)
+        // Never let captured text like `@/abs/path` make Claude Code read local files.
+        .env("CLAUDE_CODE_DISABLE_ATTACHMENTS", "1");
     let home = std::env::var_os("HOME").unwrap_or_default();
     if !home.is_empty() {
         cmd.env("HOME", &home);
@@ -134,9 +138,15 @@ fn claude_command(
     }
     cmd
 }
+fn claude_command(
+    binary: &std::path::Path,
+    work: &std::path::Path,
+    tmpdir: &std::path::Path,
+) -> tokio::process::Command {
+    tokio::process::Command::from(claude_std_command(binary, work, tmpdir))
+}
 fn claude_usage(value: &Value) -> crate::run_log::Usage {
     let usage = &value["usage"];
-    let cost = value["total_cost_usd"].as_f64().unwrap_or(0.0).max(0.0);
     let input = usage["input_tokens"].as_i64().unwrap_or(0).max(0)
         + usage["cache_creation_input_tokens"]
             .as_i64()
@@ -147,8 +157,10 @@ fn claude_usage(value: &Value) -> crate::run_log::Usage {
             .unwrap_or(0)
             .max(0);
     let output = usage["output_tokens"].as_i64().unwrap_or(0).max(0);
+    // Claude subscription runs report list-price estimates (`costBasis: "list"`),
+    // not real spend; record tokens with $0 cost so plan runs never trip dollar limits.
     crate::run_log::Usage {
-        cost_usd: cost,
+        cost_usd: 0.0,
         input_tokens: input,
         output_tokens: output,
         reported: value.get("total_cost_usd").is_some() || usage.is_object(),
@@ -168,22 +180,54 @@ fn claude_rate_limited(value: &Value, stderr: &str) -> bool {
         || text.contains("rate_limit")
         || text.contains("usage limit")
         || text.contains("hit your limit")
-        || text.contains("overloaded")
         || text.contains("429")
+}
+fn claude_error(value: &Value, stderr: &str) -> anyhow::Error {
+    if claude_rate_limited(value, stderr) {
+        return hx_jobs::Deferred::RateLimited.into();
+    }
+    if value["subtype"].as_str() == Some("error_max_turns") {
+        return anyhow::anyhow!("claude turn budget exhausted");
+    }
+    let result_text = value["result"].as_str().unwrap_or_default();
+    let lower = result_text.to_lowercase();
+    if value["api_error_status"].as_u64() == Some(404)
+        || value["api_error_type"].as_str() == Some("not_found_error")
+        || lower.contains("may not exist")
+    {
+        return anyhow::anyhow!("claude model rejected");
+    }
+    let combined = format!("{result_text} {stderr}");
+    if let Some(kind) = crate::run_log::provider_failure(&combined, "claude") {
+        if kind == "login rejected" {
+            return anyhow::anyhow!("claude {kind}; run claude auth login");
+        }
+        return anyhow::anyhow!("claude {kind}");
+    }
+    anyhow::anyhow!("claude provider failed; check claude auth and selected model")
+}
+fn claude_auth_ok(out: &std::process::Output) -> bool {
+    if !out.status.success() {
+        return false;
+    }
+    serde_json::from_slice::<Value>(&out.stdout)
+        .ok()
+        .and_then(|v| v["loggedIn"].as_bool())
+        .unwrap_or(true)
 }
 /// Whether fx or Claude CLI holds a login for this subscription provider.
 /// Says nothing about whether the provider still accepts it.
 pub(crate) fn login_present(provider: &str) -> bool {
     if provider == "claude" {
-        if std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-        {
-            return true;
-        }
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-        return home.join(".claude/.credentials.json").is_file()
-            || home.join(".claude.json").is_file();
+        let Ok(tmp) = tempfile::Builder::new().prefix("hx-claude-auth-").tempdir() else {
+            return false;
+        };
+        let binary = claude_binary(&Config::from_env());
+        return claude_std_command(&binary, tmp.path(), tmp.path())
+            .args(["auth", "status"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|out| claude_auth_ok(&out));
     }
     use std::os::unix::fs::PermissionsExt;
     login_file(provider).is_some_and(|_| {
@@ -380,6 +424,13 @@ async fn doctor_selection(
             version.status.success() && !String::from_utf8_lossy(&version.stdout).trim().is_empty(),
             "claude CLI unavailable; install Claude Code or set HX_CLAUDE_BINARY"
         );
+        let mut auth = claude_command(&binary, tmp.path(), tmp.path());
+        auth.args(["auth", "status"]);
+        let auth = output(auth, "", Duration::from_secs(5)).await?;
+        ensure!(
+            claude_auth_ok(&auth),
+            "claude login missing; run claude auth login"
+        );
         return Ok(());
     }
     let credential = credential_path(config, &selection.provider);
@@ -521,14 +572,7 @@ pub(crate) async fn inspect_with(
             run.add_usage(claude_usage(&value));
         }
         if !response.status.success() || value["is_error"].as_bool().unwrap_or(false) {
-            if claude_rate_limited(&value, &stderr) {
-                return Err(hx_jobs::Deferred::RateLimited.into());
-            }
-            let text = format!("{} {stderr}", value["result"].as_str().unwrap_or_default());
-            if let Some(kind) = crate::run_log::provider_failure(&text, "claude") {
-                anyhow::bail!("claude {kind}");
-            }
-            anyhow::bail!("provider request failed");
+            return Err(claude_error(&value, &stderr));
         }
         ensure!(
             value["result"]
@@ -887,7 +931,16 @@ async fn run_limited(
         },
     );
     if selection.is_claude() {
-        return run_claude_limited(config, selection, broker, &filter, &system, &instruction).await;
+        return run_claude_limited(
+            config,
+            selection,
+            broker,
+            &filter,
+            &system,
+            &instruction,
+            steps,
+        )
+        .await;
     }
     let dir = tempfile::Builder::new().prefix("hx-fx-").tempdir()?;
     let profile = dir.path().join(".fx");
@@ -1106,6 +1159,7 @@ async fn run_claude_limited(
     filter: &hx_sources::scrub::Scrubber,
     system: &str,
     instruction: &str,
+    steps: u64,
 ) -> Result<Value> {
     let dir = tempfile::Builder::new().prefix("hx-claude-").tempdir()?;
     let work = dir.path().join("work");
@@ -1141,6 +1195,7 @@ async fn run_claude_limited(
         std::fs::set_permissions(&mcp_path, std::fs::Permissions::from_mode(0o600))?;
     }
     let binary = claude_binary(config);
+    let max_turns = steps.to_string();
     let mut cmd = claude_command(&binary, &work, dir.path());
     cmd.args([
         "-p",
@@ -1149,6 +1204,8 @@ async fn run_claude_limited(
         "json",
         "--model",
         &selection.model,
+        "--max-turns",
+        &max_turns,
         "--tools",
         "",
         "--strict-mcp-config",
@@ -1181,6 +1238,9 @@ async fn run_claude_limited(
                 return Err(hx_jobs::Deferred::RateLimited.into());
             }
             if let Some(kind) = crate::run_log::provider_failure(&stderr, "claude") {
+                if kind == "login rejected" {
+                    anyhow::bail!("claude {kind}; run claude auth login");
+                }
                 anyhow::bail!("claude {kind}");
             }
             return Err(anyhow::Error::new(error)
@@ -1195,11 +1255,12 @@ async fn run_claude_limited(
         .await?
         .scrub_json(&filter.scrub_json(&value));
     if response.status.success() && !value["is_error"].as_bool().unwrap_or(false) {
+        let turns = value["num_turns"].as_u64().unwrap_or(1);
+        ensure!(turns <= steps, "claude turn budget exhausted");
         let final_output = value["result"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .context("missing claude final output")?;
-        let turns = value["num_turns"].as_u64().unwrap_or(1);
         return Ok(json!({
             "exit_code": 0,
             "runner": "claude",
@@ -1210,14 +1271,7 @@ async fn run_claude_limited(
             "usage": value["usage"],
         }));
     }
-    if claude_rate_limited(&value, &stderr) {
-        return Err(hx_jobs::Deferred::RateLimited.into());
-    }
-    let combined = format!("{} {stderr}", value["result"].as_str().unwrap_or_default());
-    if let Some(kind) = crate::run_log::provider_failure(&combined, "claude") {
-        anyhow::bail!("claude {kind}; run claude auth login or check the model");
-    }
-    anyhow::bail!("claude provider failed; check claude auth and selected model")
+    Err(claude_error(&value, &stderr))
 }
 
 pub async fn interpret_window(

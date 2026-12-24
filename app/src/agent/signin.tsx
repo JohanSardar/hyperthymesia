@@ -48,6 +48,19 @@ function useSignin(id: ProviderId, onDone?: () => void) {
 
 /** The sign-in, inline: one button, then live state until fx holds the login. */
 function SigninPanel({ id, onDone, compact }: { id: ProviderId; onDone?: () => void; compact?: boolean }) {
+  if (id === "claude") {
+    return (
+      <div className="signin-panel" data-state="idle" data-compact={compact ? "" : undefined}>
+        <p className="signin-help">
+          Sign in to Claude Code in a terminal on the server with <code>claude auth login</code>, then test the model.
+        </p>
+      </div>
+    )
+  }
+  return <FxSigninPanel id={id} onDone={onDone} compact={compact} />
+}
+
+function FxSigninPanel({ id, onDone, compact }: { id: ProviderId; onDone?: () => void; compact?: boolean }) {
   const p = providerInfo(id)
   const { status, error, start, cancel } = useSignin(id, onDone)
   const state = status?.state ?? "idle"

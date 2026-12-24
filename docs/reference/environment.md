@@ -8,7 +8,7 @@ Production variable names and their implementation references. See [configuratio
 | --- | --- |
 | `AI_GATEWAY_API_KEY` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs), [crates/hx-server/src/preferences.rs](../../crates/hx-server/src/preferences.rs) |
 | `CARGO_TARGET_DIR` | [crates/hx-visual/src/lib.rs](../../crates/hx-visual/src/lib.rs) |
-| `CLAUDE_CODE_OAUTH_TOKEN` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs) |
+| `CLAUDE_CODE_DISABLE_ATTACHMENTS` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs) |
 | `FX_AUTO_UPGRADE` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs), [crates/hx-server/src/guided_setup.rs](../../crates/hx-server/src/guided_setup.rs), [crates/hx-server/src/signin.rs](../../crates/hx-server/src/signin.rs), [scripts/install.sh](../../scripts/install.sh) |
 | `FX_DISABLE_KEYCHAIN` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs), [crates/hx-server/src/guided_setup.rs](../../crates/hx-server/src/guided_setup.rs), [crates/hx-server/src/signin.rs](../../crates/hx-server/src/signin.rs), [scripts/install.sh](../../scripts/install.sh) |
 | `FX_HERDR` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs) |

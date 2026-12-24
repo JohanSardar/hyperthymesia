@@ -213,6 +213,10 @@ async fn providers(State(store): State<Store>, headers: HeaderMap) -> ApiResult<
 fn provider_id(id: &str) -> ApiResult<&str> {
     if crate::signin::supported(id) {
         Ok(id)
+    } else if id == "claude" {
+        Err(bad(
+            "sign in to Claude in a terminal with `claude auth login`",
+        ))
     } else {
         Err(bad("this provider signs in with a key"))
     }
