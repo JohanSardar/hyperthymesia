@@ -170,6 +170,10 @@ fn passive_capture_while_idle_or_away(
 /// projection fx uses. Lead-in context, housekeeping, idle/away-only windows,
 /// and hidden/raw media cannot buy a run.
 pub(crate) async fn admit_visible_window(store: &Store, w: Interval) -> Result<bool> {
+    admit_window(store, w, false).await
+}
+
+async fn admit_window(store: &Store, w: Interval, include_passive: bool) -> Result<bool> {
     let (timeline, generation) = compile_window(store, w).await?;
     let ids: std::collections::HashSet<_> = timeline
         .lanes
@@ -197,7 +201,7 @@ pub(crate) async fn admit_visible_window(store: &Store, w: Interval) -> Result<b
                 "collector.health" | "clock.calibration" | "presence.span"
             )
             && !is_idle_input_bucket(&o.envelope)
-            && !passive_capture_while_idle_or_away(&timeline, &o, w)
+            && (include_passive || !passive_capture_while_idle_or_away(&timeline, &o, w))
             && !broker.project(o.id, &o.envelope).await?.is_empty()
         {
             return Ok(true);
@@ -213,11 +217,21 @@ pub async fn interpret_window<P: Provider>(
     w: Interval,
     provider: &P,
 ) -> Result<bool> {
+    manual_interpretation(store, w, provider, false).await
+}
+
+pub async fn manual_interpretation<P: Provider>(
+    store: &Store,
+    w: Interval,
+    provider: &P,
+    include_passive: bool,
+) -> Result<bool> {
     interpret_window_key(
         store,
         w,
         provider,
         false,
+        include_passive,
         &format!(
             "manual:{}",
             hx_store::hash(format!("{}:{}", w.start, Utc::now()).as_bytes())
@@ -230,9 +244,10 @@ async fn interpret_window_key<P: Provider>(
     w: Interval,
     provider: &P,
     require_settled: bool,
+    include_passive: bool,
     output_key: &str,
 ) -> Result<bool> {
-    if !admit_visible_window(store, w).await? {
+    if !admit_window(store, w, include_passive).await? {
         return Ok(false);
     }
     if provider.tool_agent() {
@@ -600,6 +615,7 @@ impl<P: Provider> Handler for Runner<P> {
                         w,
                         &self.provider,
                         true,
+                        false,
                         &format!("rerun:{}:{}", job.id, ulid::Ulid::generate()),
                     )
                     .await?;
@@ -663,6 +679,7 @@ impl<P: Provider> Handler for Runner<P> {
                     w,
                     &self.provider,
                     true,
+                    false,
                     &format!("job:{}:{}", job.id, ulid::Ulid::generate()),
                 )
                 .await;

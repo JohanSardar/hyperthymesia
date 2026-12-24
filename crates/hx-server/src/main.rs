@@ -143,6 +143,9 @@ enum Command {
         to: DateTime<Utc>,
     },
     Interpret {
+        /// Also replay visible passive captures from idle windows. May incur model costs.
+        #[arg(long)]
+        include_passive: bool,
         #[arg(long)]
         from: DateTime<Utc>,
         #[arg(long)]
@@ -535,12 +538,17 @@ async fn main() -> Result<()> {
                 processing::compile_window(&store, w).await?;
             }
         }
-        Command::Interpret { from, to } => {
+        Command::Interpret {
+            from,
+            to,
+            include_passive,
+        } => {
             for w in windows(from, to)? {
-                processing::interpret_window(
+                processing::manual_interpretation(
                     &store,
                     w,
                     &processing::coordinator_provider(ProviderConfig::from_env()),
+                    include_passive,
                 )
                 .await?;
             }

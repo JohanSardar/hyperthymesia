@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
 use tokio::io::AsyncReadExt;
 
-pub const PROMPT_VERSION: &str = "hx-replica/v11";
-pub const PROMPT: &str = include_str!("../prompts/replica-v11.txt");
+pub const PROMPT_VERSION: &str = "hx-replica/v12";
+pub const PROMPT: &str = include_str!("../prompts/replica-v12.txt");
 /// One repair pass: a second rarely changed anything but cost a full run.
 pub const REPAIR_ATTEMPTS: usize = 1;
 pub const FX_VERSION: &str = "0.0.16";
@@ -74,11 +74,12 @@ pub(crate) fn login_present(provider: &str) -> bool {
             .is_ok_and(|m| m.is_file() && m.len() > 0 && m.permissions().mode() & 0o077 == 0)
     })
 }
-/// HX_FX_PROVIDER / HX_FX_MODEL / HX_FX_EFFORT, captured once per run.
+/// HX_FX_PROVIDER / HX_FX_MODEL / HX_FX_EFFORT / HX_FX_FAST, captured once per run.
 struct Selection {
     provider: String,
     model: String,
     effort: String,
+    fast: bool,
 }
 impl Selection {
     fn from_env() -> Result<Self> {
@@ -88,6 +89,7 @@ impl Selection {
                 .unwrap_or_default(),
             model: std::env::var("HX_FX_MODEL").unwrap_or_default(),
             effort: std::env::var("HX_FX_EFFORT").unwrap_or_default(),
+            fast: crate::preferences::env_flag("HX_FX_FAST"),
         };
         selection.validate()?;
         Ok(selection)
@@ -130,6 +132,7 @@ impl Selection {
             },
             model: model.model,
             effort: model.effort.unwrap_or_default(),
+            fast: model.fast,
         };
         selection.validate()?;
         Ok(selection)
@@ -151,7 +154,7 @@ impl Selection {
         sensitive: SensitiveEgress,
         namespaces: &[String],
     ) -> Value {
-        let mut manifest = json!({"window":window,"timeline_hash":timeline_hash,"input_generation":generation,"provider":self.manifest_provider(),"fx_version":FX_VERSION,"model":self.model,"effort":self.effort,"fast":false,"prompt_version":PROMPT_VERSION,"prompt_sha256":hx_store::hash(PROMPT.as_bytes()),"sensitive_egress":sensitive,"disclosure_policy":{"digest":policy.digest(),"policy":policy},"input_namespaces":namespaces});
+        let mut manifest = json!({"window":window,"timeline_hash":timeline_hash,"input_generation":generation,"provider":self.manifest_provider(),"fx_version":FX_VERSION,"model":self.model,"effort":self.effort,"fast":self.fast,"prompt_version":PROMPT_VERSION,"prompt_sha256":hx_store::hash(PROMPT.as_bytes()),"sensitive_egress":sensitive,"disclosure_policy":{"digest":policy.digest(),"policy":policy},"input_namespaces":namespaces});
         if !policy.source_grants.is_empty() {
             manifest["source_grants"] = json!(policy.source_grants);
         }
@@ -321,7 +324,7 @@ pub(crate) async fn inspect_with(
             "ask",
             "--json",
             "--no-save",
-            "--no-fast",
+            if model.fast { "--fast" } else { "--no-fast" },
             "--no-ultrafast",
             "--model",
             &model.model,
@@ -676,7 +679,7 @@ async fn run_limited(
     }));
     let mut settings = json!({
         "provider":selection.provider,"models":{(selection.provider.clone()):selection.model},"context":false,"max_agent_steps":steps,
-        "effort":selection.effort,"fast_mode":false,"max_tool_result_bytes":65536,"auto_upgrade":false,"session_titles":false,
+        "effort":selection.effort,"fast_mode":selection.fast,"max_tool_result_bytes":65536,"auto_upgrade":false,"session_titles":false,
         "permission_mode":"ask","permission":{"*":"deny","capability_search":"allow","mcp_select_tool":"allow","mcp_hyperthymesia_*":"allow"},
         "prompt_history":{"enabled":false},"notifications":{"turn_end":false,"attention_required":false}
     });
@@ -700,7 +703,7 @@ async fn run_limited(
             &json!({"mcpServers":{"hyperthymesia":{"type":"http","url":format!("http://{addr}/mcp"),"bearer_token_env":"HX_MCP_TOKEN","operation_timeout_ms":200000}}}),
         )?,
     )?;
-    std::fs::write(work.join("replica-v11.txt"), &system)?;
+    std::fs::write(work.join("replica-v12.txt"), &system)?;
     let command = || {
         let mut cmd = tokio::process::Command::new(&config.binary);
         cmd.env_clear()
@@ -725,8 +728,9 @@ async fn run_limited(
     let mut version = command();
     version.arg("--version");
     let version = output(version, "", Duration::from_secs(5)).await?;
+    let version_str = String::from_utf8_lossy(&version.stdout).trim().to_string();
     ensure!(
-        version.status.success() && String::from_utf8_lossy(&version.stdout).trim() == FX_VERSION,
+        version.status.success() && version_str == FX_VERSION,
         "fx version must be pinned to {FX_VERSION}"
     );
     let mut cmd = command();
@@ -736,7 +740,11 @@ async fn run_limited(
         "--json",
         "--model",
         &selection.model,
-        "--no-fast",
+        if selection.fast {
+            "--fast"
+        } else {
+            "--no-fast"
+        },
         "--no-ultrafast",
         "--no-save",
         "--system",
@@ -838,9 +846,13 @@ pub async fn interpret_window(
     output_key: &str,
     config: &Config,
 ) -> Result<bool> {
+    if !crate::processing::admit_visible_window(store, window).await? {
+        return Ok(false);
+    }
     interpret_window_with_settle(store, window, output_key, config, false).await
 }
 
+/// The caller has already admitted the window under its replay policy.
 pub(crate) async fn interpret_window_with_settle(
     store: &Store,
     window: Interval,
@@ -848,9 +860,6 @@ pub(crate) async fn interpret_window_with_settle(
     config: &Config,
     require_settled: bool,
 ) -> Result<bool> {
-    if !crate::processing::admit_visible_window(store, window).await? {
-        return Ok(false);
-    }
     let guard = crate::processing::interpretation_guard(store, window).await?;
     let result = async {
     let (_, generation) = crate::processing::compile_window(store, window).await?;
@@ -860,7 +869,7 @@ pub(crate) async fn interpret_window_with_settle(
     let selection = Selection::for_store(store).await?;
     let policy = crate::disclosure::current(store).await?;
     let sensitive = SensitiveEgress::from_env();
-    let identity = json!({"input_generation":generation,"provider":selection.manifest_provider(),"model":selection.model,"effort":selection.effort,"fx_version":FX_VERSION,
+    let identity = json!({"input_generation":generation,"provider":selection.manifest_provider(),"model":selection.model,"effort":selection.effort,"fast":selection.fast,"fx_version":FX_VERSION,
         "prompt_version":PROMPT_VERSION,"sensitive_egress":sensitive,
         "disclosure_policy":{"digest":policy.digest()}});
     let mut broker = Broker::new(store.clone(), policy.clone(), sensitive, window).for_generation(generation);
@@ -1266,7 +1275,7 @@ pub(crate) async fn interpret_window_with_settle(
     let source_addons = json!(audit.source_addons.values().flatten().collect::<Vec<_>>());
     ensure!(source_addons == serde_json::to_value(crate::setup::active_addons(store, &namespaces).await?)?, "source add-ons changed during run");
     value["input_manifest"]["source_addons"] = source_addons;
-    value["agent_run"] = json!({"digest":digest,"fx_version":FX_VERSION,"model":selection.model,"effort":selection.effort,"fast":false,"prompt_version":PROMPT_VERSION,"calls":audit.calls,"evidence":audit.evidence,"responses":responses});
+    value["agent_run"] = json!({"digest":digest,"fx_version":FX_VERSION,"model":selection.model,"effort":selection.effort,"fast":selection.fast,"prompt_version":PROMPT_VERSION,"calls":audit.calls,"evidence":audit.evidence,"responses":responses});
     let value = broker.secret_filter().await?.scrub_json(&value);
     store
         .publish_disclosed_revision_manifest(window, generation, value, output_key, &namespaces)

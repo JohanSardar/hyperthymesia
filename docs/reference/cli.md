@@ -322,8 +322,9 @@ Options:
 Usage: hx-server interpret [OPTIONS] --from <FROM> --to <TO>
 
 Options:
-      --from <FROM>
+      --include-passive        Also replay visible passive captures from idle windows. May incur model costs
       --state-dir <STATE_DIR>  Local state folder; required for every command except doctor and version [env: HX_STATE_DIR=]
+      --from <FROM>
       --to <TO>
   -h, --help                   Print help
 ```
