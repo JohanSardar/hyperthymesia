@@ -65,9 +65,170 @@ fn login_file(provider: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-/// Whether fx holds a login for this subscription provider (a regular,
-/// owner-only file). Says nothing about whether the provider still accepts it.
+fn claude_binary(config: &Config) -> PathBuf {
+    if let Some(path) = std::env::var_os("HX_CLAUDE_BINARY")
+        && !path.is_empty()
+    {
+        return PathBuf::from(path);
+    }
+    if config.binary != Config::from_env().binary {
+        return config.binary.clone();
+    }
+    let local =
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/bin/claude");
+    if local.is_file() {
+        return local;
+    }
+    PathBuf::from("claude")
+}
+fn claude_std_command(
+    binary: &std::path::Path,
+    work: &std::path::Path,
+    tmpdir: &std::path::Path,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(binary);
+    cmd.env_clear()
+        .current_dir(work)
+        .env("TMPDIR", tmpdir)
+        // Never let captured text like `@/abs/path` make Claude Code read local files.
+        .env("CLAUDE_CODE_DISABLE_ATTACHMENTS", "1");
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    if !home.is_empty() {
+        cmd.env("HOME", &home);
+    }
+    let mut paths: Vec<PathBuf> = vec![];
+    if let Some(parent) = binary.parent().filter(|p| !p.as_os_str().is_empty()) {
+        paths.push(parent.to_path_buf());
+    }
+    if !home.is_empty() {
+        paths.push(PathBuf::from(&home).join(".local/bin"));
+    }
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    } else {
+        paths.extend(
+            ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+                .into_iter()
+                .map(PathBuf::from),
+        );
+    }
+    if let Ok(joined) = std::env::join_paths(paths) {
+        cmd.env("PATH", joined);
+    }
+    // Keep only non-secret shell/auth/TLS context; never inherit HX_* or ANTHROPIC_API_KEY
+    // so Claude CLI uses its subscription login cleanly.
+    for key in [
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CONFIG_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "NO_PROXY",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd
+}
+fn claude_command(
+    binary: &std::path::Path,
+    work: &std::path::Path,
+    tmpdir: &std::path::Path,
+) -> tokio::process::Command {
+    tokio::process::Command::from(claude_std_command(binary, work, tmpdir))
+}
+fn claude_usage(value: &Value) -> crate::run_log::Usage {
+    let usage = &value["usage"];
+    let input = usage["input_tokens"].as_i64().unwrap_or(0).max(0)
+        + usage["cache_creation_input_tokens"]
+            .as_i64()
+            .unwrap_or(0)
+            .max(0)
+        + usage["cache_read_input_tokens"]
+            .as_i64()
+            .unwrap_or(0)
+            .max(0);
+    let output = usage["output_tokens"].as_i64().unwrap_or(0).max(0);
+    // Claude subscription runs report list-price estimates (`costBasis: "list"`),
+    // not real spend; record tokens with $0 cost so plan runs never trip dollar limits.
+    crate::run_log::Usage {
+        cost_usd: 0.0,
+        input_tokens: input,
+        output_tokens: output,
+        reported: value.get("total_cost_usd").is_some() || usage.is_object(),
+    }
+}
+fn claude_rate_limited(value: &Value, stderr: &str) -> bool {
+    if value["api_error_status"].as_u64() == Some(429) {
+        return true;
+    }
+    let text = format!(
+        "{} {}",
+        value["result"].as_str().unwrap_or_default(),
+        stderr
+    )
+    .to_lowercase();
+    text.contains("rate limit")
+        || text.contains("rate_limit")
+        || text.contains("usage limit")
+        || text.contains("hit your limit")
+        || text.contains("429")
+}
+fn claude_error(value: &Value, stderr: &str) -> anyhow::Error {
+    if claude_rate_limited(value, stderr) {
+        return hx_jobs::Deferred::RateLimited.into();
+    }
+    if value["subtype"].as_str() == Some("error_max_turns") {
+        return anyhow::anyhow!("claude turn budget exhausted");
+    }
+    let result_text = value["result"].as_str().unwrap_or_default();
+    let lower = result_text.to_lowercase();
+    if value["api_error_status"].as_u64() == Some(404)
+        || value["api_error_type"].as_str() == Some("not_found_error")
+        || lower.contains("may not exist")
+    {
+        return anyhow::anyhow!("claude model rejected");
+    }
+    let combined = format!("{result_text} {stderr}");
+    if let Some(kind) = crate::run_log::provider_failure(&combined, "claude") {
+        if kind == "login rejected" {
+            return anyhow::anyhow!("claude {kind}; run claude auth login");
+        }
+        return anyhow::anyhow!("claude {kind}");
+    }
+    anyhow::anyhow!("claude provider failed; check claude auth and selected model")
+}
+fn claude_auth_ok(out: &std::process::Output) -> bool {
+    if !out.status.success() {
+        return false;
+    }
+    serde_json::from_slice::<Value>(&out.stdout)
+        .ok()
+        .and_then(|v| v["loggedIn"].as_bool())
+        .unwrap_or(true)
+}
+/// Whether fx or Claude CLI holds a login for this subscription provider.
+/// Says nothing about whether the provider still accepts it.
 pub(crate) fn login_present(provider: &str) -> bool {
+    if provider == "claude" {
+        let Ok(tmp) = tempfile::Builder::new().prefix("hx-claude-auth-").tempdir() else {
+            return false;
+        };
+        let binary = claude_binary(&Config::from_env());
+        return claude_std_command(&binary, tmp.path(), tmp.path())
+            .args(["auth", "status"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|out| claude_auth_ok(&out));
+    }
     use std::os::unix::fs::PermissionsExt;
     login_file(provider).is_some_and(|_| {
         std::fs::symlink_metadata(credential_path(&Config::from_env(), provider))
@@ -83,13 +244,36 @@ struct Selection {
 }
 impl Selection {
     fn from_env() -> Result<Self> {
+        let env_provider = std::env::var("HX_FX_PROVIDER").unwrap_or_default();
+        let (provider, model, effort, fast) =
+            if env_provider.is_empty() && std::env::var("HX_PROVIDER").as_deref() == Ok("claude") {
+                (
+                    "claude".into(),
+                    std::env::var("HX_MODEL")
+                        .ok()
+                        .filter(|v| !v.is_empty())
+                        .or_else(|| std::env::var("HX_FX_MODEL").ok().filter(|v| !v.is_empty()))
+                        .unwrap_or_else(|| "claude-sonnet-5-6".into()),
+                    std::env::var("HX_FX_EFFORT").unwrap_or_default(),
+                    false,
+                )
+            } else {
+                (
+                    if env_provider == "vercel" {
+                        "gateway".into()
+                    } else {
+                        env_provider
+                    },
+                    std::env::var("HX_FX_MODEL").unwrap_or_default(),
+                    std::env::var("HX_FX_EFFORT").unwrap_or_default(),
+                    crate::preferences::env_flag("HX_FX_FAST"),
+                )
+            };
         let selection = Self {
-            provider: std::env::var("HX_FX_PROVIDER")
-                .map(|v| if v == "vercel" { "gateway".into() } else { v })
-                .unwrap_or_default(),
-            model: std::env::var("HX_FX_MODEL").unwrap_or_default(),
-            effort: std::env::var("HX_FX_EFFORT").unwrap_or_default(),
-            fast: crate::preferences::env_flag("HX_FX_FAST"),
+            provider,
+            model,
+            effort,
+            fast,
         };
         selection.validate()?;
         Ok(selection)
@@ -98,7 +282,7 @@ impl Selection {
         ensure!(
             matches!(
                 self.provider.as_str(),
-                "codex" | "grok" | "gateway" | "vercel"
+                "codex" | "grok" | "gateway" | "vercel" | "claude"
             ),
             "unsupported fx provider; choose a provider first"
         );
@@ -137,12 +321,47 @@ impl Selection {
         selection.validate()?;
         Ok(selection)
     }
+    fn is_claude(&self) -> bool {
+        self.provider == "claude"
+    }
     fn manifest_provider(&self) -> String {
         // Historical Codex manifests must keep their original provider identity.
         if self.provider == "codex" {
             "fx".into()
+        } else if self.is_claude() {
+            "claude".into()
         } else {
             format!("fx:{}", self.provider)
+        }
+    }
+    fn identity(
+        &self,
+        generation: i64,
+        policy: &DisclosurePolicy,
+        sensitive: SensitiveEgress,
+    ) -> Value {
+        if self.is_claude() {
+            json!({
+                "input_generation": generation,
+                "provider": self.manifest_provider(),
+                "model": self.model,
+                "effort": self.effort,
+                "prompt_version": PROMPT_VERSION,
+                "sensitive_egress": sensitive,
+                "disclosure_policy": {"digest": policy.digest()},
+            })
+        } else {
+            json!({
+                "input_generation": generation,
+                "provider": self.manifest_provider(),
+                "model": self.model,
+                "effort": self.effort,
+                "fast": self.fast,
+                "fx_version": FX_VERSION,
+                "prompt_version": PROMPT_VERSION,
+                "sensitive_egress": sensitive,
+                "disclosure_policy": {"digest": policy.digest()},
+            })
         }
     }
     fn input_manifest(
@@ -154,7 +373,11 @@ impl Selection {
         sensitive: SensitiveEgress,
         namespaces: &[String],
     ) -> Value {
-        let mut manifest = json!({"window":window,"timeline_hash":timeline_hash,"input_generation":generation,"provider":self.manifest_provider(),"fx_version":FX_VERSION,"model":self.model,"effort":self.effort,"fast":self.fast,"prompt_version":PROMPT_VERSION,"prompt_sha256":hx_store::hash(PROMPT.as_bytes()),"sensitive_egress":sensitive,"disclosure_policy":{"digest":policy.digest(),"policy":policy},"input_namespaces":namespaces});
+        let mut manifest = if self.is_claude() {
+            json!({"window":window,"timeline_hash":timeline_hash,"input_generation":generation,"provider":self.manifest_provider(),"model":self.model,"effort":self.effort,"prompt_version":PROMPT_VERSION,"prompt_sha256":hx_store::hash(PROMPT.as_bytes()),"sensitive_egress":sensitive,"disclosure_policy":{"digest":policy.digest(),"policy":policy},"input_namespaces":namespaces})
+        } else {
+            json!({"window":window,"timeline_hash":timeline_hash,"input_generation":generation,"provider":self.manifest_provider(),"fx_version":FX_VERSION,"model":self.model,"effort":self.effort,"fast":self.fast,"prompt_version":PROMPT_VERSION,"prompt_sha256":hx_store::hash(PROMPT.as_bytes()),"sensitive_egress":sensitive,"disclosure_policy":{"digest":policy.digest(),"policy":policy},"input_namespaces":namespaces})
+        };
         if !policy.source_grants.is_empty() {
             manifest["source_grants"] = json!(policy.source_grants);
         }
@@ -191,6 +414,25 @@ async fn doctor_selection(
     selection: &Selection,
     key: Option<String>,
 ) -> Result<()> {
+    if selection.is_claude() {
+        let tmp = tempfile::Builder::new().prefix("hx-doctor-").tempdir()?;
+        let binary = claude_binary(config);
+        let mut command = claude_command(&binary, tmp.path(), tmp.path());
+        command.arg("--version");
+        let version = output(command, "", Duration::from_secs(5)).await?;
+        ensure!(
+            version.status.success() && !String::from_utf8_lossy(&version.stdout).trim().is_empty(),
+            "claude CLI unavailable; install Claude Code or set HX_CLAUDE_BINARY"
+        );
+        let mut auth = claude_command(&binary, tmp.path(), tmp.path());
+        auth.args(["auth", "status"]);
+        let auth = output(auth, "", Duration::from_secs(5)).await?;
+        ensure!(
+            claude_auth_ok(&auth),
+            "claude login missing; run claude auth login"
+        );
+        return Ok(());
+    }
     let credential = credential_path(config, &selection.provider);
     if login_file(&selection.provider).is_some() {
         let metadata = std::fs::symlink_metadata(&credential)
@@ -278,10 +520,68 @@ pub(crate) async fn inspect_with(
         provider
     };
     ensure!(
-        matches!(provider, "gateway" | "codex" | "grok"),
+        matches!(provider, "gateway" | "codex" | "grok" | "claude"),
         "unsupported provider"
     );
     let config = Config::from_env();
+    if provider == "claude" {
+        let Some(model) = model else {
+            return Ok(json!({
+                "models": [
+                    {"id": "claude-opus-5-6", "name": "Claude Opus 5.6"},
+                    {"id": "claude-sonnet-5-6", "name": "Claude Sonnet 5.6"},
+                    {"id": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+                    {"id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5"},
+                    {"id": "claude-haiku-5-5", "name": "Claude Haiku 5.5"}
+                ]
+            }));
+        };
+        let home = tempfile::Builder::new()
+            .prefix("hx-model-check-")
+            .tempdir()?;
+        let binary = claude_binary(&config);
+        let mut command = claude_command(&binary, home.path(), home.path());
+        command.args([
+            "-p",
+            "--no-session-persistence",
+            "--output-format",
+            "json",
+            "--model",
+            &model.model,
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--mcp-config",
+            "{\"mcpServers\":{}}",
+            "--setting-sources",
+            "",
+            "--permission-prompts",
+            "none",
+            "--system-prompt",
+            "Reply with OK. Do not use tools.",
+        ]);
+        if let Some(effort) = &model.effort
+            && !effort.is_empty()
+        {
+            command.args(["--effort", effort]);
+        }
+        let response = output(command, "Reply with OK.", Duration::from_secs(45)).await?;
+        let stderr = String::from_utf8_lossy(&response.stderr);
+        let value: Value = serde_json::from_slice(&response.stdout).unwrap_or(Value::Null);
+        if let Some(run) = run {
+            run.add_usage(claude_usage(&value));
+        }
+        if !response.status.success() || value["is_error"].as_bool().unwrap_or(false) {
+            return Err(claude_error(&value, &stderr));
+        }
+        ensure!(
+            value["result"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "model did not complete"
+        );
+        return Ok(value);
+    }
     let home = tempfile::Builder::new()
         .prefix("hx-model-check-")
         .tempdir()?;
@@ -630,6 +930,18 @@ async fn run_limited(
             PROMPT
         },
     );
+    if selection.is_claude() {
+        return run_claude_limited(
+            config,
+            selection,
+            broker,
+            &filter,
+            &system,
+            &instruction,
+            steps,
+        )
+        .await;
+    }
     let dir = tempfile::Builder::new().prefix("hx-fx-").tempdir()?;
     let profile = dir.path().join(".fx");
     let work = dir.path().join("work");
@@ -840,6 +1152,138 @@ async fn run_limited(
     )
 }
 
+async fn run_claude_limited(
+    config: &Config,
+    selection: &Selection,
+    broker: &Broker,
+    filter: &hx_sources::scrub::Scrubber,
+    system: &str,
+    instruction: &str,
+    steps: u64,
+) -> Result<Value> {
+    let dir = tempfile::Builder::new().prefix("hx-claude-").tempdir()?;
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let secret = format!("{}{}", ulid::Ulid::generate(), ulid::Ulid::generate());
+    let app = crate::mcp::router(HttpState {
+        broker: broker.clone(),
+        secret: secret.clone(),
+    });
+    let _server = Server(tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    }));
+    let mcp_path = dir.path().join("mcp.json");
+    std::fs::write(
+        &mcp_path,
+        serde_json::to_vec(&json!({
+            "mcpServers": {
+                "hyperthymesia": {
+                    "type": "http",
+                    "url": format!("http://{addr}/mcp"),
+                    "headers": {
+                        "Authorization": format!("Bearer {secret}")
+                    }
+                }
+            }
+        }))?,
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&mcp_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let binary = claude_binary(config);
+    let max_turns = steps.to_string();
+    let mut cmd = claude_command(&binary, &work, dir.path());
+    cmd.args([
+        "-p",
+        "--no-session-persistence",
+        "--output-format",
+        "json",
+        "--model",
+        &selection.model,
+        "--max-turns",
+        &max_turns,
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--mcp-config",
+    ]);
+    cmd.arg(&mcp_path);
+    cmd.args([
+        "--allowedTools",
+        "mcp__hyperthymesia__*",
+        "--permission-prompts",
+        "none",
+        "--setting-sources",
+        "",
+        "--system-prompt",
+        system,
+    ]);
+    if !selection.effort.is_empty() {
+        cmd.args(["--effort", &selection.effort]);
+    }
+    let response = tokio::select! {
+        response = output(cmd, instruction, config.timeout) => response,
+        _ = broker.cancelled() => Err(hx_jobs::Deferred::InputChanged.into()),
+    }?;
+    broker.check_generation().await?;
+    let stderr = String::from_utf8_lossy(&response.stderr);
+    let value: Value = match serde_json::from_slice(&response.stdout) {
+        Ok(value) => value,
+        Err(error) => {
+            if usage_limited(&response.stderr) {
+                return Err(hx_jobs::Deferred::RateLimited.into());
+            }
+            if let Some(kind) = crate::run_log::provider_failure(&stderr, "claude") {
+                if kind == "login rejected" {
+                    anyhow::bail!("claude {kind}; run claude auth login");
+                }
+                anyhow::bail!("claude {kind}");
+            }
+            return Err(anyhow::Error::new(error)
+                .context("invalid claude response; check claude login and selected model"));
+        }
+    };
+    if let Some(log) = &broker.run_log {
+        log.add_usage(claude_usage(&value));
+    }
+    let value = broker
+        .secret_filter()
+        .await?
+        .scrub_json(&filter.scrub_json(&value));
+    if response.status.success() && !value["is_error"].as_bool().unwrap_or(false) {
+        let final_output = value["result"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .context("missing claude final output")?;
+        // `--max-turns` enforces the step limit and exits with `error_max_turns`
+        // on overrun; `num_turns` also increments for parallel tool calls inside a
+        // single message, so prefer `usage.iterations` and never charge more than
+        // `steps - 1` on a successful pass (which would wrongly skip the repair round).
+        let turns = value["num_turns"].as_u64().unwrap_or(1);
+        let model_steps = value["usage"]["iterations"]
+            .as_array()
+            .map(|a| a.len() as u64)
+            .filter(|&n| n > 0)
+            .unwrap_or(turns)
+            .min(steps.saturating_sub(1).max(1));
+        return Ok(json!({
+            "exit_code": 0,
+            "runner": "claude",
+            "model": selection.model,
+            "steps": model_steps,
+            "num_turns": turns,
+            "final_output": final_output,
+            "total_cost_usd": value["total_cost_usd"],
+            "usage": value["usage"],
+        }));
+    }
+    Err(claude_error(&value, &stderr))
+}
+
 pub async fn interpret_window(
     store: &Store,
     window: Interval,
@@ -869,9 +1313,7 @@ pub(crate) async fn interpret_window_with_settle(
     let selection = Selection::for_store(store).await?;
     let policy = crate::disclosure::current(store).await?;
     let sensitive = SensitiveEgress::from_env();
-    let identity = json!({"input_generation":generation,"provider":selection.manifest_provider(),"model":selection.model,"effort":selection.effort,"fast":selection.fast,"fx_version":FX_VERSION,
-        "prompt_version":PROMPT_VERSION,"sensitive_egress":sensitive,
-        "disclosure_policy":{"digest":policy.digest()}});
+    let identity = selection.identity(generation, &policy, sensitive);
     let mut broker = Broker::new(store.clone(), policy.clone(), sensitive, window).for_generation(generation);
     let digest = broker.digest().await?;
     // Recompute each prior run's add-ons only for its recorded source inputs.
@@ -1275,7 +1717,11 @@ pub(crate) async fn interpret_window_with_settle(
     let source_addons = json!(audit.source_addons.values().flatten().collect::<Vec<_>>());
     ensure!(source_addons == serde_json::to_value(crate::setup::active_addons(store, &namespaces).await?)?, "source add-ons changed during run");
     value["input_manifest"]["source_addons"] = source_addons;
-    value["agent_run"] = json!({"digest":digest,"fx_version":FX_VERSION,"model":selection.model,"effort":selection.effort,"fast":selection.fast,"prompt_version":PROMPT_VERSION,"calls":audit.calls,"evidence":audit.evidence,"responses":responses});
+    value["agent_run"] = if selection.is_claude() {
+        json!({"digest":digest,"runner":"claude","model":selection.model,"effort":selection.effort,"prompt_version":PROMPT_VERSION,"calls":audit.calls,"evidence":audit.evidence,"responses":responses})
+    } else {
+        json!({"digest":digest,"fx_version":FX_VERSION,"model":selection.model,"effort":selection.effort,"fast":selection.fast,"prompt_version":PROMPT_VERSION,"calls":audit.calls,"evidence":audit.evidence,"responses":responses})
+    };
     let value = broker.secret_filter().await?.scrub_json(&value);
     store
         .publish_disclosed_revision_manifest(window, generation, value, output_key, &namespaces)

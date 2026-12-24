@@ -37,6 +37,16 @@ const providers: Provider[] = [
     account: "Grok",
   },
   {
+    id: "claude",
+    name: "Claude",
+    host: "claude.ai",
+    kind: "signin",
+    blurb: "Your Claude plan, signed in through Claude Code on this computer",
+    icon: Sparkle,
+    help: "https://docs.anthropic.com/en/docs/claude-code",
+    account: "Claude",
+  },
+  {
     id: "vercel",
     name: "Vercel AI Gateway",
     host: "ai-gateway.vercel.sh",
@@ -47,8 +57,18 @@ const providers: Provider[] = [
   },
 ]
 
-function provider(id: ProviderId) {
-  return providers.find((p) => p.id === id)!
+function provider(id: ProviderId): Provider {
+  return (
+    providers.find((p) => p.id === id) ?? {
+      id,
+      name: id,
+      host: id,
+      kind: "signin",
+      blurb: "",
+      icon: SquareTerminal,
+      help: "",
+    }
+  )
 }
 
 function ProviderTile({ id, size = 36 }: { id: ProviderId; size?: 24 | 36 | 40 | 44 }) {

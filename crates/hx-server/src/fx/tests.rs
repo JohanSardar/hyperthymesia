@@ -396,3 +396,197 @@ fn isolated_credential_refresh_survives_cleanup_and_serializes_jobs() {
     assert_eq!(std::fs::read(&source).unwrap(), b"{\"synthetic\":true}");
     let _next = CredentialLease::acquire(&source, isolated).unwrap();
 }
+
+/// A stand-in `claude`: `body` runs after `--version` is answered.
+#[cfg(unix)]
+async fn claude_fixture(dir: &std::path::Path, body: &str) -> (Config, Broker) {
+    use std::os::unix::fs::PermissionsExt;
+    let binary = dir.join("claude");
+    std::fs::write(
+        &binary,
+        format!("#!/usr/bin/python3\nimport json,sys\nif '--version' in sys.argv: print('2.1.357 (Claude Code)');sys.exit(0)\n{body}\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Store::create(dir.join("state")).await.unwrap();
+    let mut preferences = crate::preferences::load(&store).await.unwrap();
+    preferences.model = Some(crate::preferences::Model {
+        provider: "claude".into(),
+        model: "claude-sonnet-5-6".into(),
+        effort: None,
+        fast: false,
+    });
+    crate::preferences::save(&store, &preferences)
+        .await
+        .unwrap();
+    let broker = Broker::new(
+        store,
+        DisclosurePolicy::default(),
+        SensitiveEgress::Full,
+        Interval {
+            start: "2026-01-01T00:00:00Z".parse().unwrap(),
+            end: "2026-01-01T00:30:00Z".parse().unwrap(),
+        },
+    );
+    let mut config = Config::from_env();
+    config.binary = binary;
+    (config, broker)
+}
+
+#[tokio::test]
+async fn review_claude_rejected_model_is_reported_as_model() {
+    let mut problems = vec![];
+    // First text is what Claude Code 2.1.357 really prints for an unknown model.
+    for text in [
+        "There's an issue with the selected model (claude-nonexistent-9). It may not exist or you may not have access to it. Run --model to pick a different model.",
+        "model_not_found",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!(
+            "print(json.dumps({{'is_error':True,'api_error_status':404,'api_error_type':'not_found_error','num_turns':1,'result':{text:?}}}));sys.exit(1)"
+        );
+        let (config, broker) = claude_fixture(dir.path(), &body).await;
+        let error = run(&config, &broker, "synthetic").await.unwrap_err();
+        problems.push(crate::run_log::problem(&error));
+    }
+    assert_eq!(problems, ["model", "model"]);
+}
+
+#[tokio::test]
+async fn review_claude_overload_is_not_a_plan_usage_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, broker) = claude_fixture(dir.path(), "print(json.dumps({'is_error':True,'api_error_status':529,'num_turns':1,'result':'API Error: 529 Overloaded'}));sys.exit(1)").await;
+    let error = run(&config, &broker, "synthetic").await.unwrap_err();
+    assert_ne!(crate::run_log::problem(&error), "usage_limit", "{error:#}");
+}
+
+#[tokio::test]
+async fn review_claude_plan_runs_do_not_spend_the_dollar_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, mut broker) = claude_fixture(dir.path(), "print(json.dumps({'is_error':False,'num_turns':1,'result':'ok','total_cost_usd':1.5,'usage':{'input_tokens':5,'output_tokens':5}}))").await;
+    let store = broker.store.clone();
+    let mut preferences = crate::preferences::load(&store).await.unwrap();
+    preferences.spend_limit_usd = Some(1.0);
+    crate::preferences::save(&store, &preferences)
+        .await
+        .unwrap();
+    let log = crate::run_log::RunLog::start(
+        &store,
+        crate::run_log::Start {
+            kind: "pass",
+            job_id: None,
+            window_start: None,
+            label: None,
+            provider: "claude",
+            model: "claude-sonnet-5-6",
+            effort: "",
+        },
+    )
+    .await
+    .unwrap();
+    broker.run_log = Some(log.clone());
+    run(&config, &broker, "synthetic").await.unwrap();
+    log.finish("done", None, None).await;
+    crate::run_log::check_spending(&store)
+        .await
+        .expect("a subscription run costs $0, so the next pass must not be held");
+}
+
+#[tokio::test]
+async fn review_claude_honours_the_step_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    // Like the real CLI: --max-turns stops the run, nothing else does.
+    let (mut config, broker) = claude_fixture(dir.path(), "a=sys.argv\nn=int(a[a.index('--max-turns')+1]) if '--max-turns' in a else 500\nprint(json.dumps({'is_error':n<500,'subtype':'success' if n==500 else 'error_max_turns','num_turns':n,'result':'ok' if n==500 else None}));sys.exit(n<500)").await;
+    config.max_steps = 5;
+    let steps = run(&config, &broker, "synthetic")
+        .await
+        .map(|v| v["steps"].as_u64().unwrap())
+        .unwrap_or(0);
+    assert!(
+        steps <= 5,
+        "HX_FX_MAX_STEPS=5 but the run took {steps} steps"
+    );
+}
+
+#[tokio::test]
+async fn review_doctor_rejects_a_signed_out_claude() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, broker) = claude_fixture(dir.path(), "if sys.argv[1:3]==['auth','status']: print(json.dumps({'loggedIn':False}))\nelse: print(json.dumps({'is_error':True,'result':'Not logged in · Please run /login'}))\nsys.exit(1)").await;
+    let selection = Selection::for_store(&broker.store).await.unwrap();
+    let result = doctor_selection(&config, &selection, None).await;
+    assert!(
+        result.is_err(),
+        "doctor says the login check passed for a signed-out claude"
+    );
+}
+
+#[cfg(unix)]
+fn review_reexec(name: &str, home: &std::path::Path, env: &[(&str, &str)]) -> bool {
+    if std::env::var_os("HX_REVIEW_CHILD").is_some() {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("fx::tests::{name}"), "--nocapture"])
+        .env_clear()
+        .env("HOME", home)
+        .env("HX_REVIEW_CHILD", "1")
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+#[test]
+fn review_signed_out_claude_is_not_signed_in() {
+    let dir = tempfile::tempdir().unwrap();
+    // Claude Code 2.1.357 writes this file on its first run, before any login.
+    std::fs::write(
+        dir.path().join(".claude.json"),
+        r#"{"firstStartTime":"2026-12-24T18:17:00Z"}"#,
+    )
+    .unwrap();
+    if review_reexec("review_signed_out_claude_is_not_signed_in", dir.path(), &[]) {
+        assert!(!login_present("claude"), "signed_in is true with no login");
+    }
+}
+
+#[test]
+fn review_hx_provider_claude_survives_saved_settings_without_a_model() {
+    let dir = tempfile::tempdir().unwrap();
+    if review_reexec(
+        "review_hx_provider_claude_survives_saved_settings_without_a_model",
+        dir.path(),
+        &[("HX_PROVIDER", "claude")],
+    ) {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let store = Store::create(dir.path().join("state")).await.unwrap();
+            // What saving any other setting stored for an HX_PROVIDER=claude install before this change.
+            crate::preferences::save(&store, &Default::default())
+                .await
+                .unwrap();
+            let selection = Selection::for_store(&store).await.map(|s| s.provider);
+            assert_eq!(selection.map_err(|e| format!("{e:#}")), Ok("claude".into()));
+        });
+    }
+}
+
+#[tokio::test]
+async fn review_claude_parallel_lookups_are_not_a_turn_overrun() {
+    let dir = tempfile::tempdir().unwrap();
+    // Claude Code 2.1.348 and 2.1.357, real output for `--max-turns 3` and one
+    // message with 8 parallel tool calls: success, and num_turns is 9.
+    let (mut config, broker) = claude_fixture(dir.path(), "a=sys.argv\nassert a[a.index('--max-turns')+1]=='3'\nprint(json.dumps({'is_error':False,'subtype':'success','num_turns':9,'result':'the finished page'}))").await;
+    config.max_steps = 3;
+    let answer = run(&config, &broker, "synthetic").await;
+    assert_eq!(
+        answer
+            .map(|v| v["final_output"].clone())
+            .map_err(|e| format!("{e:#}")),
+        Ok(json!("the finished page"))
+    );
+}

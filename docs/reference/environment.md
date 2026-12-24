@@ -8,6 +8,7 @@ Production variable names and their implementation references. See [configuratio
 | --- | --- |
 | `AI_GATEWAY_API_KEY` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs), [crates/hx-server/src/preferences.rs](../../crates/hx-server/src/preferences.rs) |
 | `CARGO_TARGET_DIR` | [crates/hx-visual/src/lib.rs](../../crates/hx-visual/src/lib.rs) |
+| `CLAUDE_CODE_DISABLE_ATTACHMENTS` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs) |
 | `FX_AUTO_UPGRADE` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs), [crates/hx-server/src/guided_setup.rs](../../crates/hx-server/src/guided_setup.rs), [crates/hx-server/src/signin.rs](../../crates/hx-server/src/signin.rs), [scripts/install.sh](../../scripts/install.sh) |
 | `FX_DISABLE_KEYCHAIN` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs), [crates/hx-server/src/guided_setup.rs](../../crates/hx-server/src/guided_setup.rs), [crates/hx-server/src/signin.rs](../../crates/hx-server/src/signin.rs), [scripts/install.sh](../../scripts/install.sh) |
 | `FX_HERDR` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs) |
@@ -26,6 +27,7 @@ Production variable names and their implementation references. See [configuratio
 | `HX_APP` | [crates/hx-server/src/guided_setup.rs](../../crates/hx-server/src/guided_setup.rs) |
 | `HX_APPLE_TOKEN` | [crates/hx-connector-sdk/src/lib.rs](../../crates/hx-connector-sdk/src/lib.rs) |
 | `HX_APP_DIST` | [crates/hx-server/src/app.rs](../../crates/hx-server/src/app.rs) |
+| `HX_CLAUDE_BINARY` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs) |
 | `HX_CONFIG` | [crates/hx-cli/src/client.rs](../../crates/hx-cli/src/client.rs) |
 | `HX_DISCLOSURE` | [crates/hx-server/src/disclosure.rs](../../crates/hx-server/src/disclosure.rs) |
 | `HX_EGRESS_SENSITIVE` | [crates/hx-server/src/processing.rs](../../crates/hx-server/src/processing.rs) |
@@ -49,9 +51,9 @@ Production variable names and their implementation references. See [configuratio
 | `HX_MANUAL_WINDOWS` | [crates/hx-store/src/lib.rs](../../crates/hx-store/src/lib.rs) |
 | `HX_MCP_ORIGIN` | [crates/hx-server/src/mcp_auth.rs](../../crates/hx-server/src/mcp_auth.rs) |
 | `HX_MCP_TOKEN` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs) |
-| `HX_MODEL` | [crates/hx-server/src/processing.rs](../../crates/hx-server/src/processing.rs) |
+| `HX_MODEL` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs), [crates/hx-server/src/preferences.rs](../../crates/hx-server/src/preferences.rs), [crates/hx-server/src/processing.rs](../../crates/hx-server/src/processing.rs) |
 | `HX_MOVE_POSTGRES_URL` | [crates/hx-move/src/main.rs](../../crates/hx-move/src/main.rs) |
-| `HX_PROVIDER` | [crates/hx-server/src/processing.rs](../../crates/hx-server/src/processing.rs), [scripts/install.sh](../../scripts/install.sh) |
+| `HX_PROVIDER` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs), [crates/hx-server/src/preferences.rs](../../crates/hx-server/src/preferences.rs), [crates/hx-server/src/processing.rs](../../crates/hx-server/src/processing.rs), [scripts/install.sh](../../scripts/install.sh) |
 | `HX_PUSH_LISTEN` | [crates/hx-server/src/push.rs](../../crates/hx-server/src/push.rs) |
 | `HX_PUSH_REGISTRATIONS` | [crates/hx-server/src/push.rs](../../crates/hx-server/src/push.rs) |
 | `HX_PUSH_RELAY_TOKEN` | [crates/hx-server/src/push.rs](../../crates/hx-server/src/push.rs) |
@@ -72,6 +74,6 @@ Production variable names and their implementation references. See [configuratio
 | `LANG` | [crates/hx-sources/src/host.rs](../../crates/hx-sources/src/host.rs) |
 | `PATH` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs), [crates/hx-sources/src/host.rs](../../crates/hx-sources/src/host.rs) |
 | `RUST_LOG` | [crates/hx-server/src/main.rs](../../crates/hx-server/src/main.rs) |
-| `TMPDIR` | [crates/hx-sources/src/host.rs](../../crates/hx-sources/src/host.rs) |
+| `TMPDIR` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs), [crates/hx-sources/src/host.rs](../../crates/hx-sources/src/host.rs) |
 | `USER` | [crates/hx-sources/src/host.rs](../../crates/hx-sources/src/host.rs) |
 | `XPC_SERVICE_NAME` | [crates/hx-server/src/admin_api.rs](../../crates/hx-server/src/admin_api.rs) |

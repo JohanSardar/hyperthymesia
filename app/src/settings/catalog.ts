@@ -40,7 +40,7 @@ const items: SettingItem[] = [
   { id: "recording.permissions", page: "recording", label: "Permissions", description: "macOS lets the Mac app read your screen only with Accessibility and Screen Recording. This page watches them and updates by itself", keywords: ["accessibility", "screen recording", "macos", "privacy", "allow"] },
 
   // AI agent
-  { id: "agent.model", page: "agent", label: "Model", description: "The agent uses this for every write-up and connection setup. Changes apply to its next run", keywords: ["provider", "codex", "grok", "vercel", "llm", "ai"] },
+  { id: "agent.model", page: "agent", label: "Model", description: "The agent uses this for every write-up and connection setup. Changes apply to its next run", keywords: ["provider", "codex", "grok", "claude", "vercel", "llm", "ai"] },
   { id: "agent.test", page: "agent", label: "Test the model", description: "Sends one short request. Your provider may charge a little for it", keywords: ["check"] },
   { id: "agent.gateway", page: "agent", label: "Vercel AI Gateway key", description: "Saved on this server and never shown again", keywords: ["api key", "token"] },
   { id: "agent.page", page: "agent", label: "Agent page", description: "Accounts and sign-in, the schedule, the monthly spending limit and what the agent set up from each connection", keywords: ["schedule", "spending", "limit", "budget", "accounts", "sign in"] },

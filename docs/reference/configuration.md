@@ -9,12 +9,13 @@ Never attach that file to an issue. Restart the service after changing it.
 | --- | --- |
 | `HX_APP_DIST` | Optional runtime web build directory; otherwise debug uses `app/dist` when present and release uses the embedded web build |
 | `HX_STATE_DIR` | No implicit state directory; CLI `--state-dir` takes precedence |
-| `HX_PROVIDER` | `fx`; explicit `stub` for synthetic development or legacy `claude` |
-| `HX_FX_PROVIDER` | No default; `vercel`, `codex`, `grok` (`gateway` is a CLI alias) |
+| `HX_PROVIDER` | `fx` (default tool-agent runner); `claude` (Claude Code CLI MCP tool-agent runner); explicit `stub` for synthetic development |
+| `HX_FX_PROVIDER` | No default; `vercel`, `codex`, `grok`, `claude` (`gateway` is a CLI alias) |
 | `HX_FX_MODEL` | No default; choose a model your selected provider supports |
 | `HX_FX_EFFORT` | No default; optional, depends on the selected model |
 | `HX_FX_FAST` | Enable fast mode with `1`, `true` or `yes`. Defaults to off. Saved `app_settings` take precedence over the environment. On an existing installation with saved preferences, set `model.fast` to `true` alongside the saved provider, model and effort. Older saved models without this field keep fast mode off. |
 | `HX_FX_BINARY` | `$HOME/.local/bin/fx` in source runs; installer sets its private fx 0.0.16 |
+| `HX_CLAUDE_BINARY` | `$HOME/.local/bin/claude` if present, otherwise `claude` on `PATH` (used when provider is `claude`) |
 | `HX_FX_CREDENTIAL` | Provider login file override; normally under `~/.fx/` |
 | `HX_FX_TIMEOUT_S` | 1200; positive seconds, invalid/nonpositive values use default |
 | `HX_FX_MAX_STEPS` | 120; positive integer, invalid/nonpositive values use default |
@@ -22,7 +23,7 @@ Never attach that file to an issue. Restart the service after changing it.
 | `HX_HOST_BASH` | Enabled unless exactly `off`; not a sandbox switch for source commands |
 | `HX_DISCLOSURE` | Built-in laptop policy; `off` or JSON rules file overrides it |
 | `HX_EGRESS_SENSITIVE` | Full eligible text unless `redact`; restricted input remains withheld |
-| `HX_MODEL` | `sonnet` for the legacy Claude CLI, unrelated to fx selection |
+| `HX_MODEL` | `claude-sonnet-5-6` default when `HX_PROVIDER=claude` is set without `HX_FX_MODEL` |
 | `RUST_LOG` | tracing filter; avoid verbose logs around private data |
 
 See [all production variable names and source definitions](environment.md),

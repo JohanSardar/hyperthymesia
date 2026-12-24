@@ -171,6 +171,7 @@ pub fn problem(error: &anyhow::Error) -> &'static str {
         || text.contains("credential unavailable")
         || text.contains("fx login missing")
         || text.contains("run fx login")
+        || text.contains("run claude auth login")
     {
         return "signin";
     }
@@ -193,7 +194,10 @@ pub fn problem(error: &anyhow::Error) -> &'static str {
         "timeout"
     } else if text.contains("budget exhausted") {
         "too_long"
-    } else if text.contains("invalid fx") || text.contains("final output") {
+    } else if text.contains("invalid fx")
+        || text.contains("invalid claude")
+        || text.contains("final output")
+    {
         "output"
     } else if text.contains("changed during run") || text.contains("input generation changed") {
         "superseded"

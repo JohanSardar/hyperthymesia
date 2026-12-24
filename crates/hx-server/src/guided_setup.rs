@@ -472,6 +472,7 @@ fn provider_title(provider: &str) -> &'static str {
     match provider {
         "grok" => "Grok",
         "codex" => "Codex",
+        "claude" => "Claude",
         "vercel" | "gateway" => "Vercel AI Gateway",
         _ => "your chosen provider",
     }

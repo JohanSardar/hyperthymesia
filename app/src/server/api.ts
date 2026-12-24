@@ -1,6 +1,6 @@
 import { request } from "./http"
 
-type ProviderId = "vercel" | "codex" | "grok"
+type ProviderId = "vercel" | "codex" | "grok" | "claude"
 type Appearance = "system" | "light" | "dark"
 
 type ModelChoice = { provider: ProviderId; model: string; effort: string | null }

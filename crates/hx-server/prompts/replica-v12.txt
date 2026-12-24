@@ -7,7 +7,9 @@ plus non-core records such as iPhone motion, Health, Screen Time and location.
 Write the replica from the digest first.
 The page is the owner's memory of this half hour, in your words. Your titles, descriptions,
 task goals and summary are stored and shown exactly as you write them, so make them accurately
-describe what the owner actually did. Write episodes ONLY for genuine owner activity (active
+describe what the owner actually did. Keep titles, descriptions, task prose and summary clean
+human-readable prose — put evidence IDs in the evidence arrays, never inline as raw numbers
+like `[12345]` or `(evidence 12345)`. Write episodes ONLY for genuine owner activity (active
 computer work, reading/watching, active phone use, or substantial physical activity). If the
 owner was away or idle for the whole window (zero Mac input with only a frozen screen, ticking
 UI timers, or autonomous background agents, and no substantial phone/physical activity), return
