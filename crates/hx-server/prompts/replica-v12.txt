@@ -70,7 +70,7 @@ they arrived or after they walked away. An interval must lie inside the time its
 cover: a digest line's whole interval is covered by each of its ids, and one interval may span
 several lines when the episode's evidence has an id from every one of them, brief switches included. An episode that runs past what its citations
 cover is trimmed to the covered part. Titles are short plain sentences about the owner without
-naming them ("Drafted a reply to Sam in Mail").
+naming them, with no final period ("Drafted a reply to Sam in Mail").
 Cross-device presence, phone telemetry, and sensor conflicts:
 - Reason holistically across Mac input, screen changes, and iPhone signals (steps, motion,
   gait speed, headphones, Screen Time, location). Never blindly trust a single sensor.
