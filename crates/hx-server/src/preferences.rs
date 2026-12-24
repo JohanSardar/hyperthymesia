@@ -9,6 +9,8 @@ pub struct Model {
     pub provider: String,
     pub model: String,
     pub effort: Option<String>,
+    #[serde(default)]
+    pub fast: bool,
 }
 /// How far the person got in the app's first-run setup.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -110,11 +112,17 @@ pub async fn load(store: &Store) -> Result<Preferences> {
                     },
                     model,
                     effort: std::env::var("HX_FX_EFFORT").ok().filter(|v| !v.is_empty()),
+                    fast: env_flag("HX_FX_FAST"),
                 });
             }
             Ok(preferences)
         }
     }
+}
+pub(crate) fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 pub async fn save(store: &Store, value: &Preferences) -> Result<()> {
     let mut tx = store.begin_write().await?;

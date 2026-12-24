@@ -2293,7 +2293,7 @@ assert work.name=='work' and not (home/'.codex').exists() and not (home/'.claude
 assert '--no-save' in sys.argv and '--no-fast' in sys.argv and '--no-ultrafast' in sys.argv
 assert sys.argv[sys.argv.index('--effort')+1]=='xhigh'
 assert sys.argv[sys.argv.index('--model')+1]=='gpt-6.1-sol'
-assert 'hx-replica/v11' in sys.argv[sys.argv.index('--system')+1]
+assert 'hx-replica/v12' in sys.argv[sys.argv.index('--system')+1]
 instr=sys.stdin.read()
 assert instr.strip() and '<digest>' in instr
 repair='<changes_made_by_the_checks>' in instr

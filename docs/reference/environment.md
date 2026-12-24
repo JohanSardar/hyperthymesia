@@ -32,6 +32,7 @@ Production variable names and their implementation references. See [configuratio
 | `HX_FX_BINARY` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs), [scripts/install.sh](../../scripts/install.sh) |
 | `HX_FX_CREDENTIAL` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs) |
 | `HX_FX_EFFORT` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs), [crates/hx-server/src/preferences.rs](../../crates/hx-server/src/preferences.rs), [scripts/install.sh](../../scripts/install.sh) |
+| `HX_FX_FAST` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs), [crates/hx-server/src/preferences.rs](../../crates/hx-server/src/preferences.rs) |
 | `HX_FX_MAX_STEPS` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs) |
 | `HX_FX_MODEL` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs), [crates/hx-server/src/preferences.rs](../../crates/hx-server/src/preferences.rs), [scripts/install.sh](../../scripts/install.sh) |
 | `HX_FX_PROVIDER` | [crates/hx-server/src/fx.rs](../../crates/hx-server/src/fx.rs), [crates/hx-server/src/preferences.rs](../../crates/hx-server/src/preferences.rs), [scripts/install.sh](../../scripts/install.sh) |
