@@ -1255,17 +1255,27 @@ async fn run_claude_limited(
         .await?
         .scrub_json(&filter.scrub_json(&value));
     if response.status.success() && !value["is_error"].as_bool().unwrap_or(false) {
-        let turns = value["num_turns"].as_u64().unwrap_or(1);
-        ensure!(turns <= steps, "claude turn budget exhausted");
         let final_output = value["result"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .context("missing claude final output")?;
+        // `--max-turns` enforces the step limit and exits with `error_max_turns`
+        // on overrun; `num_turns` also increments for parallel tool calls inside a
+        // single message, so prefer `usage.iterations` and never charge more than
+        // `steps - 1` on a successful pass (which would wrongly skip the repair round).
+        let turns = value["num_turns"].as_u64().unwrap_or(1);
+        let model_steps = value["usage"]["iterations"]
+            .as_array()
+            .map(|a| a.len() as u64)
+            .filter(|&n| n > 0)
+            .unwrap_or(turns)
+            .min(steps.saturating_sub(1).max(1));
         return Ok(json!({
             "exit_code": 0,
             "runner": "claude",
             "model": selection.model,
-            "steps": turns,
+            "steps": model_steps,
+            "num_turns": turns,
             "final_output": final_output,
             "total_cost_usd": value["total_cost_usd"],
             "usage": value["usage"],

@@ -574,3 +574,19 @@ fn review_hx_provider_claude_survives_saved_settings_without_a_model() {
         });
     }
 }
+
+#[tokio::test]
+async fn review_claude_parallel_lookups_are_not_a_turn_overrun() {
+    let dir = tempfile::tempdir().unwrap();
+    // Claude Code 2.1.348 and 2.1.357, real output for `--max-turns 3` and one
+    // message with 8 parallel tool calls: success, and num_turns is 9.
+    let (mut config, broker) = claude_fixture(dir.path(), "a=sys.argv\nassert a[a.index('--max-turns')+1]=='3'\nprint(json.dumps({'is_error':False,'subtype':'success','num_turns':9,'result':'the finished page'}))").await;
+    config.max_steps = 3;
+    let answer = run(&config, &broker, "synthetic").await;
+    assert_eq!(
+        answer
+            .map(|v| v["final_output"].clone())
+            .map_err(|e| format!("{e:#}")),
+        Ok(json!("the finished page"))
+    );
+}
