@@ -184,7 +184,7 @@ async fn providers(State(store): State<Store>, headers: HeaderMap) -> ApiResult<
     let chosen = crate::preferences::load(&store).await?.model;
     let key = crate::preferences::gateway_key(&store)?.is_some();
     let mut list = vec![];
-    for id in ["codex", "grok", "vercel"] {
+    for id in ["codex", "grok", "vercel", "claude"] {
         let last = |kind: &'static str| {
             let store = store.clone();
             async move {
@@ -204,7 +204,7 @@ async fn providers(State(store): State<Store>, headers: HeaderMap) -> ApiResult<
             "in_use": chosen.as_ref().is_some_and(|m| m.provider == id),
             "last_check": last("check").await?,
             "last_run": last("run").await?,
-            "signin": if id == "vercel" { Value::Null } else { crate::signin::status(id)["state"].clone() },
+            "signin": if matches!(id, "vercel" | "claude") { Value::Null } else { crate::signin::status(id)["state"].clone() },
         }));
     }
     Ok(Json(json!({"providers": list})))

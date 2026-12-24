@@ -33,7 +33,7 @@ pub enum AnyProvider {
 }
 impl Provider for AnyProvider {
     fn tool_agent(&self) -> bool {
-        matches!(self, Self::Fx)
+        matches!(self, Self::Fx | Self::ClaudeCli(_))
     }
     fn name(&self) -> String {
         match self {

@@ -116,6 +116,17 @@ pub async fn load(store: &Store) -> Result<Preferences> {
                     effort: std::env::var("HX_FX_EFFORT").ok().filter(|v| !v.is_empty()),
                     fast: env_flag("HX_FX_FAST"),
                 });
+            } else if std::env::var("HX_PROVIDER").as_deref() == Ok("claude") {
+                preferences.model = Some(Model {
+                    provider: "claude".into(),
+                    model: std::env::var("HX_MODEL")
+                        .ok()
+                        .filter(|v| !v.is_empty())
+                        .or_else(|| std::env::var("HX_FX_MODEL").ok().filter(|v| !v.is_empty()))
+                        .unwrap_or_else(|| "claude-sonnet-5-6".into()),
+                    effort: std::env::var("HX_FX_EFFORT").ok().filter(|v| !v.is_empty()),
+                    fast: false,
+                });
             }
             Ok(preferences)
         }

@@ -158,7 +158,7 @@ async fn update(
     Ok(Json(json!({"settings":value})))
 }
 fn validate_model(model: &Model) -> ApiResult<()> {
-    if !["vercel", "codex", "grok"].contains(&model.provider.as_str())
+    if !["vercel", "codex", "grok", "claude"].contains(&model.provider.as_str())
         || model.model.trim().is_empty()
         || model.model.len() > 256
         || model.model.starts_with('-')
@@ -191,12 +191,13 @@ async fn models(
     let providers = json!([
         {"id":"vercel","name":"Vercel AI Gateway","authentication":["api_key"]},
         {"id":"codex","name":"Codex","authentication":["signin"]},
-        {"id":"grok","name":"Grok","authentication":["signin"]}
+        {"id":"grok","name":"Grok","authentication":["signin"]},
+        {"id":"claude","name":"Claude","authentication":["signin"]}
     ]);
     let Some(provider) = query.provider else {
         return Ok(Json(json!({"providers":providers,"selected":null})));
     };
-    if !["vercel", "codex", "grok"].contains(&provider.as_str()) {
+    if !["vercel", "codex", "grok", "claude"].contains(&provider.as_str()) {
         return Err(bad("unsupported provider"));
     }
     match crate::fx::inspect(&store, &provider, None).await {
