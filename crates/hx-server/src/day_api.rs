@@ -448,6 +448,27 @@ fn digest_ids(line: &str) -> Vec<i64> {
         .collect()
 }
 
+fn digest_lines_for(digest: &str, id: i64) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut active = false;
+    for line in digest.lines() {
+        if line.starts_with("  ") {
+            if active {
+                lines.push(line);
+            }
+        } else {
+            active = digest_ids(line).contains(&id);
+            if active {
+                lines.push(line);
+            }
+        }
+        if lines.len() == 400 {
+            break;
+        }
+    }
+    lines
+}
+
 async fn cite(
     State(store): State<Store>,
     Extension(policy): Extension<DisclosurePolicy>,
@@ -479,11 +500,7 @@ async fn cite(
         match crate::dashboard::authorized_run(&store, &headers, revision).await {
             Ok(run) => {
                 let digest = run["digest"].as_str().unwrap_or("");
-                let lines: Vec<&str> = digest
-                    .lines()
-                    .filter(|line| digest_ids(line).contains(&id))
-                    .take(400)
-                    .collect();
+                let lines = digest_lines_for(digest, id);
                 let snapshot = run["evidence"][id.to_string()]["text"].clone();
                 seen = json!({"revision": revision, "digest_lines": lines, "snapshot": snapshot, "has_digest": !digest.is_empty()});
             }

@@ -373,9 +373,15 @@ fn screen_capture_lines(
                 .unwrap_or_default()
         ));
         for line in fresh {
-            out.push_str("  ");
-            out.push_str(line);
-            out.push('\n');
+            for physical in line.split(['\n', '\r', '\u{2028}', '\u{2029}']) {
+                let physical = physical.trim();
+                if physical.is_empty() {
+                    continue;
+                }
+                out.push_str("  ");
+                out.push_str(physical);
+                out.push('\n');
+            }
         }
         let start = shown(Interval { start: at, end: at }).start;
         lines.push((

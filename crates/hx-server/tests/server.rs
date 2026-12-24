@@ -2265,6 +2265,73 @@ async fn fx_reads_the_digest_cites_its_printed_times_and_looks_up_without_a_cap(
     f.close().await;
 }
 
+#[tokio::test]
+#[cfg(unix)]
+async fn cited_screen_record_shows_the_text_the_ai_read() {
+    let f = Fixture::new().await;
+    let base = Utc.with_ymd_and_hms(2026, 1, 1, 1, 0, 0).unwrap();
+    let mut focus = event("cite-focus", 1);
+    focus.device = Some(hx_schema::DeviceId::new("synthetic-device"));
+    focus.kind = Kind::new("focus.span");
+    focus.time = ObservationTime::point(base);
+    focus.time.source_end = Some(base + Duration::seconds(1500));
+    focus.payload = json!({"app_bundle_id":"synthetic.app","app_name":"Synthetic Editor","window_title":"Draft the launch note","pid":1,"display":null});
+    let mut screen = event("cite-screen", 1);
+    screen.device = focus.device.clone();
+    screen.kind = Kind::new("text.snapshot");
+    screen.time = ObservationTime::point(base + Duration::seconds(60));
+    screen.payload = json!({"app_name":"Synthetic Editor","surface":"synthetic.app","source":"ocr","completeness":"partial",
+        "text":"Launch moves to Thursday\n","text_sha256":hx_store::hash(b"Launch moves to Thursday\n"),
+        "ocr":{"lines":[{"text":"Launch moves to Thursday"}]}});
+    ingest(&f.store, vec![focus, screen]).await;
+    let w = hx_store::window_at(base);
+    f.store.normalize_window(w).await.unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    select_test_model(&f.store).await;
+    let config = fake_fx(scratch.path(), "digest");
+    assert!(
+        hx_server::fx::interpret_window(&f.store, w, "synthetic-fx-digest", &config)
+            .await
+            .unwrap()
+    );
+    let (id, revision): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT id FROM events WHERE kind='text.snapshot'),(SELECT id FROM revisions WHERE output_key='synthetic-fx-digest')",
+    )
+    .fetch_one(&f.store.pool)
+    .await
+    .unwrap();
+    let run = f.store.fx_digest_agent_run().await.unwrap();
+    assert!(
+        run["digest"]
+            .as_str()
+            .unwrap()
+            .contains("Launch moves to Thursday")
+    );
+    let bearer = secret(&f.store).await;
+    let response = hx_server::router(f.store.clone(), DisclosurePolicy::default())
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/cite/{id}?revision={revision}"))
+                .header("authorization", format!("Bearer {bearer}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    // The record view prints these under "What the AI read".
+    assert!(
+        body["seen"]["digest_lines"]
+            .to_string()
+            .contains("Launch moves to Thursday"),
+        "{}",
+        body["seen"]
+    );
+    f.close().await;
+}
+
 async fn select_test_model(store: &Store) {
     let mut tx = store.begin_write().await.unwrap();
     sqlx::query("INSERT INTO app_settings(id,value) VALUES(1,$1) ON CONFLICT(id) DO UPDATE SET value=excluded.value")
