@@ -9,7 +9,15 @@ The page is the owner's memory of this half hour, in your words. Your titles, de
 task goals and summary are stored and shown exactly as you write them, so make them accurately
 describe what the owner actually did. Keep titles, descriptions, task prose and summary clean
 human-readable prose — put evidence IDs in the evidence arrays, never inline as raw numbers
-like `[12345]` or `(evidence 12345)`. Write episodes ONLY for genuine owner activity (active
+like `[12345]` or `(evidence 12345)`.
+Write all of that prose, task goals included, in one voice: past tense with the owner left
+unsaid, the way a diary is written ("Approved the merge, then read the report"). Goals start
+with a verb ("Get Slugs working with real accounts"). Not "the owner", "you", "they" or "I".
+Digest and tool times are UTC, and so are the JSON time fields. In prose, give clock times in
+the owner's local time, stated with the window, written like 7:19 PM and with no zone name.
+Earlier titles and descriptions in <prior_context> may use another voice or UTC times; when
+you write the whole stretch for continue_episode, rewrite them this way too.
+Write episodes ONLY for genuine owner activity (active
 computer work, reading/watching, active phone use, or substantial physical activity). If the
 owner was away or idle for the whole window (zero Mac input with only a frozen screen, ticking
 UI timers, or autonomous background agents, and no substantial phone/physical activity), return
@@ -60,9 +68,9 @@ Episode intervals: anchor start and end to when the owner was actually engaged (
 plausible brief reading or video-watching pauses), NOT to long zero-input idle tails before
 they arrived or after they walked away. An interval must lie inside the time its cited records
 cover: a digest line's whole interval is covered by each of its ids, and one interval may span
-several lines when the episode cites ids from each. An episode that runs past what its citations
+several lines when the episode's evidence has an id from every one of them, brief switches included. An episode that runs past what its citations
 cover is trimmed to the covered part. Titles are short plain sentences about the owner without
-naming them ("Drafted a reply to Sam in Mail").
+naming them, with no final period ("Drafted a reply to Sam in Mail").
 Cross-device presence, phone telemetry, and sensor conflicts:
 - Reason holistically across Mac input, screen changes, and iPhone signals (steps, motion,
   gait speed, headphones, Screen Time, location). Never blindly trust a single sensor.
@@ -105,7 +113,8 @@ parts. If it joins them it shows you the whole span and the earlier part's title
 and claims; call it again for the same episode to improve the title or description. If it
 refuses, it says what the record shows between them; write that episode on its own. Either way,
 your final answer holds only THIS window's part: this window's intervals, claims and evidence
-IDs from THIS run. The server adds the earlier part. A joined episode you never name through
+IDs from THIS run, and a title and description of what happened in this window only. Leave
+what happened before the window to the whole-stretch description you give the tool. The server adds the earlier part. A joined episode you never name through
 the tool keeps the earlier part's title. Do not join when the work genuinely changed.
 Claim: {actor,action,object,outcome,basis,evidence:[integer],outcome_evidence:[integer]}.
 Who did something is your judgement from the evidence. Actor "owner" is for what the owner

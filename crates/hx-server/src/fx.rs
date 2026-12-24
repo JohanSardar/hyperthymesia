@@ -1380,8 +1380,20 @@ pub(crate) async fn interpret_window_with_settle(
     } else {
         String::new()
     };
+    let local_time = store
+        .owner_utc_offset_at(window.end)
+        .await?
+        .and_then(|minutes| chrono::FixedOffset::east_opt(minutes * 60))
+        .map(|zone| {
+            format!(
+                "For the owner this window is {} to {} (UTC{zone}). ",
+                window.start.with_timezone(&zone).format("%A, %B %-d, %-I:%M %p"),
+                window.end.with_timezone(&zone).format("%-I:%M %p"),
+            )
+        })
+        .unwrap_or_default();
     let goal = format!(
-        "Reconstruct {} to {}. The digest below covers the whole 30-minute window; every id in it is citable evidence. \
+        "Reconstruct {} to {}. {local_time}The digest below covers the whole 30-minute window; every id in it is citable evidence. \
          Look up whatever the digest leaves unclear with the stored Hyperthymesia MCP tools, including list_sources to discover connected sources even when they have no stored records. \
          You may also use up to {} source calls through live_lookup or source_bash for relevant context. \
          Use the owner's source description to choose its endpoint or CLI; use {{{{key}}}} templates or $SOURCE_KEY, never credential values. \

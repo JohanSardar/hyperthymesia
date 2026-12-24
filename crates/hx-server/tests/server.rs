@@ -4636,11 +4636,11 @@ async fn review_unclosed_focus_does_not_verify_a_seam_gap() {
 }
 
 #[tokio::test]
-async fn review_unrecorded_subsecond_seam_splits_episode() {
+async fn review_unrecorded_seam_splits_episode() {
     let f = Fixture::new().await;
     let (prior, current, _) = review_continuation(
         &f.store,
-        Duration::milliseconds(750),
+        Duration::milliseconds(1500),
         "Reviewed the Orchid project",
     )
     .await;
@@ -4656,7 +4656,7 @@ async fn review_unrecorded_subsecond_seam_splits_episode() {
     assert_eq!(
         episodes.len(),
         2,
-        "uncited 750 ms seam became {:?}",
+        "uncited 1.5 s seam became {:?}",
         episodes[0]["intervals"]
     );
     f.close().await;

@@ -18,14 +18,39 @@ fn valid_intervals(intervals: &[Interval], window: Interval) -> bool {
         && sorted.windows(2).all(|pair| pair[0].end <= pair[1].start)
 }
 
-fn merged(intervals: impl Iterator<Item = Interval>) -> Vec<Interval> {
+pub(crate) fn merged(intervals: impl Iterator<Item = Interval>) -> Vec<Interval> {
     let mut sorted: Vec<_> = intervals.collect();
     sorted.sort_by_key(|i| i.start);
     let mut out: Vec<Interval> = Vec::new();
     for i in sorted {
         match out.last_mut() {
-            Some(last) if i.start < last.end => last.end = last.end.max(i.end),
+            // Stretches that touch are one stretch; a bare instant stays its own time.
+            Some(last)
+                if i.start < last.end
+                    || (i.start == last.end && !i.is_empty() && !last.is_empty()) =>
+            {
+                last.end = last.end.max(i.end);
+            }
             _ => out.push(i),
+        }
+    }
+    out
+}
+
+/// Close the recorder's own sub-second seams between neighbouring spans.
+fn seamless(spans: Vec<Interval>) -> Vec<Interval> {
+    let mut out: Vec<Interval> = Vec::new();
+    for span in spans {
+        match out.last_mut() {
+            Some(last)
+                if !crate::merge::is_break(Interval {
+                    start: last.end.min(span.start),
+                    end: span.start,
+                }) =>
+            {
+                last.end = last.end.max(span.end);
+            }
+            _ => out.push(span),
         }
     }
     out
@@ -138,7 +163,7 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
                 }
             }
         }
-        let cited_spans = merged(cited_spans.into_iter());
+        let cited_spans = seamless(merged(cited_spans.into_iter()));
         cited_points.sort();
         cited_points.dedup();
         let covered = |i: &Interval| {
@@ -223,13 +248,40 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
                 );
                 return false;
             }
+            // Name the foreground records that cover each part cut, so the model
+            // can cite them if that time belongs to this episode.
+            let cut: Vec<String> = episode
+                .intervals
+                .iter()
+                .flat_map(|written| crate::merge::holes(*written, &kept))
+                .map(|hole| {
+                    let mut ids: Vec<EvidenceId> = support_by_evidence
+                        .iter()
+                        .flatten()
+                        .filter(|(id, spans)| {
+                            evidence
+                                .get(id)
+                                .is_some_and(|e| e.kind.ends_with("focus.span"))
+                                && spans.iter().any(|s| s.intersect(&hole).is_some())
+                        })
+                        .map(|(id, _)| *id)
+                        .collect();
+                    ids.sort_unstable();
+                    if ids.is_empty() {
+                        format!("{} (no foreground record covers it)", show(&[hole]))
+                    } else {
+                        format!("{} (records {ids:?} cover it)", show(&[hole]))
+                    }
+                })
+                .collect();
             fail(
                 &episode.id,
                 &format!(
-                    "trimmed episode times: you wrote {}; the records you cited cover {}. Only {} was kept. Cite the records that cover the rest if the episode ran longer.",
+                    "trimmed episode times: you wrote {}; the records you cited cover {}. Only {} was kept. Cut: {}. If a cut part belongs to this episode, add records that cover it to the episode's evidence; if it does not, write times that leave it out.",
                     show(&episode.intervals),
                     show(&cited),
                     show(&kept),
+                    cut.join(", "),
                 ),
             );
             episode.intervals = kept;
