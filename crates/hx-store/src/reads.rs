@@ -202,6 +202,12 @@ impl Store {
         "SELECT envelope->'time'->>'utc_offset_min' FROM events WHERE envelope->'time'->>'utc_offset_min' IS NOT NULL ORDER BY id DESC LIMIT 1",
     ).fetch_optional(&self.pool).await
     }
+    /// The UTC offset, in minutes, recorded nearest before `at`.
+    pub async fn owner_utc_offset_at(&self, at: DateTime<Utc>) -> Result<Option<i32>> {
+        sqlx::query_scalar(
+        "SELECT envelope->'time'->>'utc_offset_min' FROM events WHERE source_start<$1 AND envelope->'time'->>'utc_offset_min' IS NOT NULL ORDER BY source_start DESC LIMIT 1",
+    ).bind(Ts::from(at)).fetch_optional(&self.pool).await
+    }
     pub async fn revision_run(&self, revision: i64) -> Result<Option<RevisionRun>> {
         sqlx::query_as("SELECT agent_run,input_namespaces,interpretation FROM revisions WHERE id=$1 AND agent_run IS NOT NULL").bind(revision).fetch_optional(&self.pool).await
     }

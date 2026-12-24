@@ -9,7 +9,15 @@ The page is the owner's memory of this half hour, in your words. Your titles, de
 task goals and summary are stored and shown exactly as you write them, so make them accurately
 describe what the owner actually did. Keep titles, descriptions, task prose and summary clean
 human-readable prose — put evidence IDs in the evidence arrays, never inline as raw numbers
-like `[12345]` or `(evidence 12345)`. Write episodes ONLY for genuine owner activity (active
+like `[12345]` or `(evidence 12345)`.
+Write all of that prose, task goals included, in one voice: past tense with the owner left
+unsaid, the way a diary is written ("Approved the merge, then read the report"). Goals start
+with a verb ("Get Slugs working with real accounts"). Not "the owner", "you", "they" or "I".
+Digest and tool times are UTC, and so are the JSON time fields. In prose, give clock times in
+the owner's local time, stated with the window, written like 7:19 PM and with no zone name.
+Earlier titles and descriptions in <prior_context> may use another voice or UTC times; when
+you write the whole stretch for continue_episode, rewrite them this way too.
+Write episodes ONLY for genuine owner activity (active
 computer work, reading/watching, active phone use, or substantial physical activity). If the
 owner was away or idle for the whole window (zero Mac input with only a frozen screen, ticking
 UI timers, or autonomous background agents, and no substantial phone/physical activity), return

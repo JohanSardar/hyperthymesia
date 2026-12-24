@@ -24,7 +24,13 @@ fn merged(intervals: impl Iterator<Item = Interval>) -> Vec<Interval> {
     let mut out: Vec<Interval> = Vec::new();
     for i in sorted {
         match out.last_mut() {
-            Some(last) if i.start < last.end => last.end = last.end.max(i.end),
+            // Stretches that touch are one stretch; a bare instant stays its own time.
+            Some(last)
+                if i.start < last.end
+                    || (i.start == last.end && !i.is_empty() && !last.is_empty()) =>
+            {
+                last.end = last.end.max(i.end);
+            }
             _ => out.push(i),
         }
     }
