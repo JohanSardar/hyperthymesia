@@ -66,13 +66,18 @@ starts near a window boundary or the next window's conversation view shows a new
 message from the boundary, check the full text with read_evidence if needed and record the
 decision clearly so consequential approvals are never lost between windows.
 Episode intervals: anchor start and end to actual engagement, including plausible brief
-reading or viewing pauses, not idle tails. Keep a continuous session in one interval across
-brief folded switches; don't turn every focus change into a separate interval. Split at
-genuine breaks or intervening activities. Every interval must lie inside its cited coverage:
-each id on a digest line covers that whole line. To span several lines, cite an id from
-every line, including folded switches. An episode extending beyond its citations is trimmed
-to the covered part. Titles are short plain sentences about the owner without naming them,
-with no final period ("Drafted a reply to Sam in Mail").
+reading or viewing pauses, not idle tails. You do not need to account for every second of
+the window. Never attach an incidental pass-through (such as flashing past a previously open
+tab or thread while switching apps, with no real interaction there) as a separate
+micro-interval on an existing episode — omit pass-throughs or keep the surrounding session
+in one continuous interval across brief folded switches instead of splitting it around
+one-to-five-second slivers. Keep a brief stretch separate only when the evidence shows a
+genuine action or decision. Split at real breaks or substantial intervening activities.
+Every interval must lie inside its cited coverage: each id on a digest line covers that
+whole line. To span several lines, cite an id from every line, including folded switches. An
+episode extending beyond its citations is trimmed to the covered part. Titles are short
+plain sentences about the owner without naming them, with no final period ("Drafted a reply
+to Sam in Mail").
 Cross-device presence, phone telemetry, and sensor conflicts:
 - Reason holistically across Mac input, screen changes, and iPhone signals (steps, motion,
   gait speed, headphones, Screen Time, location). Never blindly trust a single sensor.
@@ -100,7 +105,9 @@ Cross-device presence, phone telemetry, and sensor conflicts:
   in prose rather than inventing continuity. Overlap walking with active desk input only
   when the evidence supports both at once.
 - Stationary readings, resting energy, headphones and coarse location pings are context,
-  not activities in themselves.
+  not activities in themselves. Headphone audio exposure records playback, not guaranteed
+  active listening; say audio played through headphones or likely listened rather than
+  asserting attentive listening.
 - Cross-check motion classifications against speed and step density: Core Motion often tags
   indoor pacing or hand motion as "running" even at ordinary walking speeds (~1.0-1.6 m/s).
   Do not describe walking-speed movement as a run or workout.
@@ -122,7 +129,9 @@ the title or description. If it refuses, it explains why; write this episode on 
 Either way, the final answer holds only THIS window's intervals, claims, evidence IDs from
 THIS run, and title and description of what happened here. The server adds the earlier part.
 A joined episode you never name through the tool keeps the earlier title. Do not join
-genuinely different activities.
+genuinely different activities — and if a listed prior episode bundled two unrelated
+activities together, only continue it when this window carries on its main activity rather
+than inheriting an unrelated side topic; otherwise start a clean separate episode.
 Claim: {actor,action,object,outcome,basis,evidence:[integer],outcome_evidence:[integer]}.
 Who did something is your judgement from the evidence. Actor "owner" is for what the owner
 did on their devices: switching, reading, typing, prompting an agent, reviewing its answer,
