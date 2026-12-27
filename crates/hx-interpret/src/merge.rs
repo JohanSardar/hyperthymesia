@@ -3,17 +3,19 @@
 //! Per-window revisions remain immutable and independently verified against their
 //! own captured evidence. When an episode in window `W_n` explicitly continues a
 //! trailing episode from the immediately preceding window `W_{n-1}`, this module
-//! verifies boundary continuity (no unknown, away, locked or asleep time between
-//! them, however far apart they are) and merges the
+//! verifies boundary continuity against the devices the episodes cite and merges the
 //! verified stretches into a single canonical episode with combined intervals,
 //! unified prose, full verified claims, and per-batch citation provenance.
 
 use crate::{CheckFailure, Claim, Episode, Interpretation, PriorEpisode};
 use chrono::{DateTime, Duration, Utc};
-use hx_compile::{CoverageState, EvidenceId, Timeline};
-use hx_schema::Interval;
+use hx_compile::{CoverageState, EvidenceId, Observation, Timeline};
+use hx_schema::{Interval, Operation};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(test)]
+mod tests;
 
 /// A UTC time as the prompts and digests print it: `2026-01-01T09:00:00Z`.
 pub fn utc(at: DateTime<Utc>) -> String {
@@ -58,6 +60,21 @@ pub struct MergedEpisode {
     pub revision_ids: Vec<i64>,
     pub sources: Vec<MergedEpisodeSource>,
     pub merged: bool,
+}
+
+impl MergedEpisode {
+    /// Citations are built from `collect_episode_evidence` for each source. Only
+    /// the last window's evidence identifies the device at the next seam.
+    pub fn trailing_evidence(&self) -> Vec<EvidenceId> {
+        let Some(last) = self.sources.last() else {
+            return Vec::new();
+        };
+        self.citations
+            .iter()
+            .filter(|c| c.revision_id == last.revision_id)
+            .map(|c| c.id)
+            .collect()
+    }
 }
 
 /// Canonical task view referencing merged episodes.
@@ -153,6 +170,129 @@ fn hole_at(breaks: Vec<Interval>, probe: Interval, between: Interval) -> Option<
         .find(|b| is_break(*b))
 }
 
+/// A phone citation identifies its device even when it is a point or an
+/// aggregate. Only explicit motion intervals can prove continuity over a gap.
+#[derive(Debug, Default)]
+pub struct PhoneBoundarySupport {
+    devices: BTreeMap<EvidenceId, String>,
+    motion: BTreeMap<String, Vec<Interval>>,
+}
+
+impl PhoneBoundarySupport {
+    pub fn from_observations(observations: &[Observation]) -> Self {
+        if !observations
+            .iter()
+            .any(|o| o.envelope.kind.as_str() == "phone.activity")
+        {
+            return Self::default();
+        }
+        let mut support = Self::default();
+        for o in hx_compile::latest_observations(observations) {
+            let e = &o.envelope;
+            if e.kind.as_str() != "phone.activity" || e.operation == Operation::Delete {
+                continue;
+            }
+            let device = e.device.as_ref().map_or_else(
+                || format!("source:{}", e.connector_instance),
+                |id| format!("device:{id}"),
+            );
+            if e.payload["kind"] == "motion"
+                && let (Some(start), Some(end)) = (e.time.source_start, e.time.source_end)
+                && end > start
+            {
+                support
+                    .motion
+                    .entry(device.clone())
+                    .or_default()
+                    .push(Interval { start, end });
+            }
+            support.devices.insert(o.id, device);
+        }
+        support
+    }
+
+    fn device(&self, evidence: &[EvidenceId]) -> Option<&str> {
+        let device = self.devices.get(evidence.first()?)?;
+        evidence
+            .iter()
+            .all(|id| self.devices.get(id) == Some(device))
+            .then_some(device)
+    }
+}
+
+/// Before the next episode is written, only the earlier citations are known.
+/// Final validation and read-time merging always check both sets of citations.
+pub fn episode_boundary_gap(
+    timeline: &Timeline,
+    phone: Option<&PhoneBoundarySupport>,
+    prior_evidence: &[EvidenceId],
+    cur_evidence: Option<&[EvidenceId]>,
+    prior_end: DateTime<Utc>,
+    cur_start: DateTime<Utc>,
+) -> Option<SeamGap> {
+    if cur_start >= prior_end
+        && let Some(phone) = phone
+        && let Some(device) = phone.device(prior_evidence)
+        && cur_evidence.is_none_or(|ids| phone.device(ids) == Some(device))
+    {
+        let between = Interval {
+            start: prior_end,
+            end: cur_start,
+        };
+        if !is_break(between) {
+            return None;
+        }
+        let spans = phone.motion.get(device).map_or(&[][..], Vec::as_slice);
+        let hole = first_hole(between, spans)?;
+        return seam_gap(
+            "no recorded phone activity covers all of the time between the two stretches",
+            Some(hole),
+        );
+    }
+    let keys = cited_lane_keys(timeline, prior_evidence, cur_evidence);
+    boundary_gap_for_keys(
+        timeline,
+        prior_end,
+        cur_start,
+        (!keys.is_empty()).then_some(&keys),
+    )
+}
+
+fn base_lane_key(key: &str) -> &str {
+    key.split(":source:").next().unwrap_or(key)
+}
+
+fn cited_lane_keys<'a>(
+    timeline: &'a Timeline,
+    prior_evidence: &[EvidenceId],
+    cur_evidence: Option<&[EvidenceId]>,
+) -> BTreeSet<&'a str> {
+    let cited: BTreeSet<EvidenceId> = prior_evidence
+        .iter()
+        .chain(cur_evidence.into_iter().flatten())
+        .copied()
+        .collect();
+    if cited.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut keys = BTreeSet::new();
+    for lane in &timeline.lanes {
+        if lane
+            .intervals
+            .iter()
+            .any(|span| span.evidence.iter().any(|id| cited.contains(id)))
+        {
+            keys.insert(base_lane_key(&lane.id.key));
+        }
+    }
+    for point in &timeline.points {
+        if point.kind != "phone.activity" && cited.contains(&point.evidence) {
+            keys.insert(base_lane_key(&point.lane_key));
+        }
+    }
+    keys
+}
+
 /// Returns `true` if merging across `[prior_end, cur_start)` would bridge an
 /// unknown, unverified, suppressed, idle, locked, asleep, or away gap.
 ///
@@ -172,6 +312,15 @@ pub fn boundary_gap(
     prior_end: DateTime<Utc>,
     cur_start: DateTime<Utc>,
 ) -> Option<SeamGap> {
+    boundary_gap_for_keys(timeline, prior_end, cur_start, None)
+}
+
+fn boundary_gap_for_keys(
+    timeline: &Timeline,
+    prior_end: DateTime<Utc>,
+    cur_start: DateTime<Utc>,
+    relevant_keys: Option<&BTreeSet<&str>>,
+) -> Option<SeamGap> {
     let between = Interval {
         start: prior_end.min(cur_start),
         end: prior_end.max(cur_start),
@@ -190,13 +339,11 @@ pub fn boundary_gap(
             end: prior_end + Duration::seconds(1),
         }
     };
+    let in_scope = |key: &str| relevant_keys.is_none_or(|keys| keys.contains(base_lane_key(key)));
 
-    // 1. Attention and 2. presence: a recorded break forbids merging.
+    // Heuristic attention readings alone don't prove a break.
     for (kind, breaks) in [
-        (
-            "attention",
-            &["unknown", "probably_away", "locked_or_asleep"][..],
-        ),
+        ("attention", &["locked_or_asleep"][..]),
         (
             "presence",
             &["idle", "locked", "device_asleep", "display_off"][..],
@@ -205,7 +352,7 @@ pub fn boundary_gap(
         let spans: Vec<_> = timeline
             .lanes
             .iter()
-            .filter(|l| l.id.kind == kind)
+            .filter(|l| l.id.kind == kind && in_scope(&l.id.key))
             .flat_map(|l| &l.intervals)
             .filter(|s| breaks.contains(&s.label.as_str()))
             .collect();
@@ -226,87 +373,119 @@ pub fn boundary_gap(
         }
     }
 
-    // 3. Collector coverage: focus coverage (when present) must be observed across probe,
-    //    never suppressed or unknown without an overlapping observed span.
-    let focus_cov: Vec<_> = timeline
-        .coverage
-        .iter()
-        .filter(|c| c.reason.as_deref().is_some_and(|r| r.contains("[focus]")))
-        .collect();
-    let cov_slice = if !focus_cov.is_empty() {
-        focus_cov
-    } else {
-        timeline.coverage.iter().collect()
-    };
-    if !cov_slice.is_empty() {
-        let observed: Vec<Interval> = cov_slice
-            .iter()
-            .filter(|c| c.state == CoverageState::Observed)
-            .filter_map(|c| c.interval.intersect(&probe))
-            .collect();
-        let bad = cov_slice
-            .iter()
-            .find(|c| c.state != CoverageState::Observed && c.interval.intersect(&probe).is_some());
-        if let Some(bad) = bad
-            && first_hole(probe, &observed).is_some()
-        {
-            return seam_gap(
-                "recording was off or unknown at the seam",
-                bad.interval.intersect(&probe),
-            );
-        }
-        // For any positive separation (> 0), require full observed coverage across the seam gap.
-        if cur_start > prior_end {
-            let observed_bridge: Vec<Interval> = cov_slice
-                .iter()
-                .filter(|c| c.state == CoverageState::Observed)
-                .filter_map(|c| c.interval.intersect(&between))
-                .collect();
-            if let Some(hole) = first_hole(between, &observed_bridge) {
-                return seam_gap(
-                    "part of the time between the two stretches was not recorded",
-                    Some(hole),
-                );
-            }
-        }
+    if let Some(gap) = recording_gap(timeline, probe, between, relevant_keys) {
+        return Some(gap);
     }
 
-    // 4. For any positive separation (> 0), require verified foreground/activity coverage
-    //    across the entire intervening stretch (a brief observed interruption is allowed,
-    //    an uncited gap is never bridged).
+    // Recording alone does not prove foreground activity.
     if cur_start > prior_end {
-        let bridge = between;
-        let has_focus_lane = timeline.lanes.iter().any(|l| l.id.kind == "focus");
-        let activity_spans: Vec<Interval> = if has_focus_lane {
-            timeline
-                .lanes
-                .iter()
-                .filter(|l| l.id.kind == "focus")
-                .flat_map(|l| &l.intervals)
-                // An unclosed record's span is stretched to the next record: that
-                // stretch is inferred, not recorded, so it cannot verify the gap.
-                .filter(|s| !s.uncertain_edges)
-                .filter_map(|s| s.interval.intersect(&bridge))
-                .collect()
-        } else {
-            timeline
-                .lanes
-                .iter()
-                .filter(|l| !matches!(l.id.kind.as_str(), "presence" | "attention"))
-                .flat_map(|l| &l.intervals)
-                .filter(|s| !s.uncertain_edges)
-                .filter_map(|s| s.interval.intersect(&bridge))
-                .collect()
-        };
-        if let Some(hole) = first_hole(bridge, &activity_spans) {
+        let has_focus_lane = timeline
+            .lanes
+            .iter()
+            .any(|l| l.id.kind == "focus" && in_scope(&l.id.key));
+        let activity_spans: Vec<_> = timeline
+            .lanes
+            .iter()
+            .filter(|l| {
+                in_scope(&l.id.key)
+                    && if has_focus_lane {
+                        l.id.kind == "focus"
+                    } else {
+                        !matches!(l.id.kind.as_str(), "presence" | "attention")
+                    }
+            })
+            .flat_map(|l| &l.intervals)
+            // An unclosed record's inferred stretch cannot verify the gap.
+            .filter(|s| !s.uncertain_edges)
+            .filter_map(|s| s.interval.intersect(&between))
+            .collect();
+        if let Some(hole) = first_hole(between, &activity_spans) {
             return seam_gap(
                 "no recorded activity covers all of the time between the two stretches",
                 Some(hole),
             );
         }
     }
-
     None
+}
+
+fn recording_gap(
+    timeline: &Timeline,
+    probe: Interval,
+    between: Interval,
+    relevant_keys: Option<&BTreeSet<&str>>,
+) -> Option<SeamGap> {
+    if timeline.coverage.is_empty() {
+        return None;
+    }
+    let in_scope = |key: &str| relevant_keys.is_none_or(|keys| keys.contains(base_lane_key(key)));
+    // Prefer focus on each device. The compiler labels coverage with
+    // `installation[collector]:reason`; neither another installation nor a
+    // phone heartbeat can repair a gap in that collector's recording.
+    let focus_keys: BTreeSet<_> = timeline
+        .coverage
+        .iter()
+        .filter(|c| {
+            in_scope(&c.lane_key) && c.reason.as_deref().is_some_and(|r| r.contains("[focus]"))
+        })
+        .map(|c| c.lane_key.as_str())
+        .collect();
+    let mut collectors = BTreeMap::new();
+    for c in &timeline.coverage {
+        let reason = c.reason.as_deref().unwrap_or_default();
+        let key = c.lane_key.as_str();
+        if !in_scope(key)
+            || reason.contains("[phone]")
+            || (focus_keys.contains(key) && !reason.contains("[focus]"))
+        {
+            continue;
+        }
+        let collector = reason.rsplit_once(']').map(|(prefix, _)| prefix);
+        let spans: &mut Vec<_> = collectors.entry((key, collector)).or_default();
+        spans.push(c);
+    }
+    let mut unrecorded = None;
+    for spans in collectors.values() {
+        let observed: Vec<_> = spans
+            .iter()
+            .filter(|c| c.state == CoverageState::Observed)
+            .filter_map(|c| c.interval.intersect(&probe))
+            .collect();
+        let bad_parts = crate::validation::merged(
+            spans
+                .iter()
+                .filter(|c| c.state != CoverageState::Observed)
+                .filter_map(|c| c.interval.intersect(&probe)),
+        );
+        for part in bad_parts {
+            if let Some(hole) = first_hole(part, &observed) {
+                return seam_gap("recording was off or unknown at the seam", Some(hole));
+            }
+        }
+        if !between.is_empty() && unrecorded.is_none() {
+            unrecorded = first_hole(between, &observed);
+        }
+    }
+    if between.is_empty() {
+        return None;
+    }
+    // Multiple installations on a device give its focus lanes a :source:
+    // suffix, whereas coverage always uses the bare device key.
+    let missing_focus = timeline
+        .lanes
+        .iter()
+        .filter(|l| l.id.kind == "focus" && in_scope(&l.id.key))
+        .any(|l| {
+            let key = base_lane_key(&l.id.key);
+            !collectors.keys().any(|(k, _)| *k == key)
+        });
+    if (collectors.is_empty() || missing_focus) && is_break(between) {
+        unrecorded = Some(between);
+    }
+    seam_gap(
+        "part of the time between the two stretches was not recorded",
+        Some(unrecorded?),
+    )
 }
 
 /// Find the offered prior episode a continuation points at. `target` is always
@@ -342,46 +521,64 @@ pub fn enforce_boundary_continuity(
     prior_episodes: &[PriorEpisode],
     boundary_timeline: &Timeline,
 ) -> Vec<CheckFailure> {
+    enforce_boundary_continuity_with_support(
+        interpretation,
+        prior_episodes,
+        boundary_timeline,
+        None,
+    )
+}
+
+pub fn enforce_boundary_continuity_with_support(
+    interpretation: &mut Interpretation,
+    prior_episodes: &[PriorEpisode],
+    boundary_timeline: &Timeline,
+    phone: Option<&PhoneBoundarySupport>,
+) -> Vec<CheckFailure> {
     let mut failures = Vec::new();
     for episode in &mut interpretation.episodes {
         let Some(target) = episode.continues_episode_id.clone() else {
             continue;
         };
         let cur_start = episode.intervals.iter().map(|i| i.start).min();
-        let prior = resolve_prior(prior_episodes, &target).filter(|prior| {
-            cur_start.is_some_and(|start| !boundary_has_gap(boundary_timeline, prior.end, start))
-        });
-        if let Some(prior) = prior {
-            bind_continuation(episode, prior);
-        } else {
-            clear_continuation(episode);
-            let failure = CheckFailure {
-                item: episode.id.clone(),
-                reason: "split continuation across unknown or away boundary gap".into(),
-            };
-            interpretation.check_failures.push(failure.clone());
-            failures.push(failure);
-            let reason = match (resolve_prior(prior_episodes, &target), cur_start) {
-                (Some(prior), Some(start)) => boundary_gap(boundary_timeline, prior.end, start)
-                    .map(|gap| gap.reason)
-                    .unwrap_or_else(|| "the seam could not be verified".into()),
-                (None, _) => format!("no continuable earlier episode has the id {target}"),
-                (_, None) => "the episode has no time of its own".into(),
-            };
-            let record = crate::ContinuationRecord {
-                episode_id: episode.id.clone(),
-                prior_episode_id: target.clone(),
-                outcome: "refused".into(),
-                reason: Some(reason),
-            };
-            match interpretation
-                .continuations
-                .iter_mut()
-                .find(|c| c.episode_id == record.episode_id)
-            {
-                Some(existing) => *existing = record,
-                None => interpretation.continuations.push(record),
+        let reason = match (resolve_prior(prior_episodes, &target), cur_start) {
+            (Some(prior), Some(start)) => {
+                let Some(gap) = episode_boundary_gap(
+                    boundary_timeline,
+                    phone,
+                    &prior.trailing_evidence,
+                    Some(&collect_episode_evidence(episode)),
+                    prior.end,
+                    start,
+                ) else {
+                    bind_continuation(episode, prior);
+                    continue;
+                };
+                gap.reason
             }
+            (None, _) => format!("no continuable earlier episode has the id {target}"),
+            (_, None) => "the episode has no time of its own".into(),
+        };
+        clear_continuation(episode);
+        let failure = CheckFailure {
+            item: episode.id.clone(),
+            reason: "split continuation across unknown or away boundary gap".into(),
+        };
+        interpretation.check_failures.push(failure.clone());
+        failures.push(failure);
+        let record = crate::ContinuationRecord {
+            episode_id: episode.id.clone(),
+            prior_episode_id: target,
+            outcome: "refused".into(),
+            reason: Some(reason),
+        };
+        match interpretation
+            .continuations
+            .iter_mut()
+            .find(|c| c.episode_id == record.episode_id)
+        {
+            Some(existing) => *existing = record,
+            None => interpretation.continuations.push(record),
         }
     }
     failures
@@ -390,23 +587,69 @@ pub fn enforce_boundary_continuity(
 /// Merge a chronologically ordered sequence of immutable window revisions into
 /// unified episodes and tasks.
 pub fn merge_revisions(revisions: &[RevisionSlice], timeline: Option<&Timeline>) -> MergedTimeline {
+    merge_revisions_with_support(revisions, timeline, None)
+}
+
+pub fn merge_revisions_with_support(
+    revisions: &[RevisionSlice],
+    timeline: Option<&Timeline>,
+    phone: Option<&PhoneBoundarySupport>,
+) -> MergedTimeline {
     let mut ordered: Vec<&RevisionSlice> = revisions.iter().collect();
     ordered.sort_by_key(|r| (r.interpretation.window.start, r.revision_id));
 
-    let mut episodes: Vec<MergedEpisode> = Vec::new();
-    let mut used_ids: BTreeSet<String> = BTreeSet::new();
-    // Map (revision_id, local_episode_id) -> canonical merged episode id
-    let mut ep_id_map: BTreeMap<(i64, String), String> = BTreeMap::new();
-    // Lookup from eligible prior window episode identifiers (canonical id + previous local id)
-    // to the index in `episodes`.
-    let mut prev_window_end: Option<DateTime<Utc>> = None;
-    let mut prev_rev_id: Option<i64> = None;
-    let mut prev_lookup: BTreeMap<String, usize> = BTreeMap::new();
+    let mut merger = RevisionMerger::default();
+    for slice in ordered {
+        merger.push_with_support(slice, timeline, phone);
+    }
+    merger.finish()
+}
 
-    for slice in &ordered {
+/// Accumulate revisions in chronological order while keeping only one seam's
+/// boundary data live. Canonical episode ids and task membership remain global.
+#[derive(Default)]
+pub struct RevisionMerger<'a> {
+    ordered: Vec<&'a RevisionSlice>,
+    episodes: Vec<MergedEpisode>,
+    used_ids: BTreeSet<String>,
+    ep_id_map: BTreeMap<(i64, String), String>,
+    prev_lookup: BTreeMap<String, usize>,
+}
+
+impl<'a> RevisionMerger<'a> {
+    /// Without boundary data, start a new stretch rather than trusting a link.
+    pub fn push(
+        &mut self,
+        slice: &'a RevisionSlice,
+        boundary: Option<(&Timeline, &PhoneBoundarySupport)>,
+    ) {
+        if let Some((timeline, phone)) = boundary {
+            self.push_with_support(slice, Some(timeline), Some(phone));
+        } else {
+            self.prev_lookup.clear();
+            self.push_with_support(slice, None, None);
+        }
+    }
+
+    fn push_with_support(
+        &mut self,
+        slice: &'a RevisionSlice,
+        timeline: Option<&Timeline>,
+        phone: Option<&PhoneBoundarySupport>,
+    ) {
+        let Self {
+            ordered,
+            episodes,
+            used_ids,
+            ep_id_map,
+            prev_lookup,
+        } = self;
         let rev_id = slice.revision_id;
         let window = slice.interpretation.window;
-        let adjacent = prev_window_end == Some(window.start);
+        let adjacent = ordered
+            .last()
+            .is_some_and(|r| r.interpretation.window.end == window.start);
+        let prev_rev_id = ordered.last().map(|r| r.revision_id);
         let mut next_lookup: BTreeMap<String, usize> = BTreeMap::new();
         let mut continued_this_window: BTreeSet<usize> = BTreeSet::new();
 
@@ -414,6 +657,7 @@ pub fn merge_revisions(revisions: &[RevisionSlice], timeline: Option<&Timeline>)
             let Some((ep_start, ep_end)) = episode_bounds(ep) else {
                 continue;
             };
+            let ep_all_evidence = collect_episode_evidence(ep);
             // A continuation names one episode of the immediately preceding revision
             // by that revision's own ids; nothing else can be its target.
             let target_idx =
@@ -437,10 +681,19 @@ pub fn merge_revisions(revisions: &[RevisionSlice], timeline: Option<&Timeline>)
                         if ep_start < prior.end {
                             return false;
                         }
-                        timeline.is_none_or(|tl| !boundary_has_gap(tl, prior.end, ep_start))
+                        timeline.is_none_or(|tl| {
+                            episode_boundary_gap(
+                                tl,
+                                phone,
+                                &prior.trailing_evidence(),
+                                Some(&ep_all_evidence),
+                                prior.end,
+                                ep_start,
+                            )
+                            .is_none()
+                        })
                     });
 
-            let ep_all_evidence = collect_episode_evidence(ep);
             if let Some(idx) = target_idx {
                 continued_this_window.insert(idx);
                 let target = &mut episodes[idx];
@@ -549,11 +802,20 @@ pub fn merge_revisions(revisions: &[RevisionSlice], timeline: Option<&Timeline>)
             }
         }
 
-        prev_window_end = Some(window.end);
-        prev_rev_id = Some(rev_id);
-        prev_lookup = next_lookup;
+        ordered.push(slice);
+        *prev_lookup = next_lookup;
     }
 
+    pub fn finish(self) -> MergedTimeline {
+        finish_merge(self.ordered, self.episodes, self.ep_id_map)
+    }
+}
+
+fn finish_merge(
+    ordered: Vec<&RevisionSlice>,
+    mut episodes: Vec<MergedEpisode>,
+    ep_id_map: BTreeMap<(i64, String), String>,
+) -> MergedTimeline {
     episodes.sort_by_key(|e| (e.start, e.end));
     let ep_by_id: BTreeMap<&str, &MergedEpisode> =
         episodes.iter().map(|e| (e.id.as_str(), e)).collect();
@@ -686,6 +948,15 @@ pub fn continuable_prior_episodes(
     before: DateTime<Utc>,
     boundary_timeline: Option<&Timeline>,
 ) -> Vec<PriorEpisode> {
+    continuable_prior_episodes_with_support(revisions, before, boundary_timeline, None)
+}
+
+pub fn continuable_prior_episodes_with_support(
+    revisions: &[RevisionSlice],
+    before: DateTime<Utc>,
+    boundary_timeline: Option<&Timeline>,
+    phone: Option<&PhoneBoundarySupport>,
+) -> Vec<PriorEpisode> {
     let relevant: Vec<RevisionSlice> = revisions
         .iter()
         .filter(|r| r.interpretation.window.end <= before)
@@ -694,7 +965,7 @@ pub fn continuable_prior_episodes(
     if relevant.is_empty() {
         return Vec::new();
     }
-    let merged = merge_revisions(&relevant, boundary_timeline);
+    let merged = merge_revisions_with_support(&relevant, boundary_timeline, phone);
     let mut task_for_episode: BTreeMap<&str, (&str, Option<&str>)> = BTreeMap::new();
     for task in &merged.tasks {
         for ep_id in &task.episode_ids {
@@ -704,19 +975,17 @@ pub fn continuable_prior_episodes(
     merged
         .episodes
         .into_iter()
-        .filter(|ep| {
-            let Some(last_source) = ep.sources.last() else {
-                return false;
-            };
-            if last_source.window.end != before {
-                return false;
+        .filter_map(|ep| {
+            let last_source = ep.sources.last()?;
+            if last_source.window.end != before || ep.end > before {
+                return None;
             }
-            if ep.end > before {
-                return false;
+            let trailing_evidence = ep.trailing_evidence();
+            if boundary_timeline.is_some_and(|tl| {
+                episode_boundary_gap(tl, phone, &trailing_evidence, None, ep.end, before).is_some()
+            }) {
+                return None;
             }
-            boundary_timeline.is_none_or(|tl| !boundary_has_gap(tl, ep.end, before))
-        })
-        .map(|ep| {
             let (task_id, goal) = task_for_episode
                 .get(ep.id.as_str())
                 .map(|(tid, g)| (Some((*tid).to_owned()), g.map(str::to_owned)))
@@ -726,16 +995,11 @@ pub fn continuable_prior_episodes(
                 .iter()
                 .map(|c| format!("{} {} {} ({})", c.actor, c.action, c.object, c.outcome))
                 .collect();
-            let revision_id = ep.sources.last().map(|s| s.revision_id).unwrap_or_default();
-            let source_episode_id = ep
-                .sources
-                .last()
-                .map(|s| s.episode_id.clone())
-                .unwrap_or_default();
-            PriorEpisode {
+            Some(PriorEpisode {
                 id: ep.id,
-                revision_id,
-                source_episode_id,
+                revision_id: last_source.revision_id,
+                source_episode_id: last_source.episode_id.clone(),
+                trailing_evidence,
                 intervals: ep.intervals,
                 start: ep.start,
                 end: ep.end,
@@ -745,7 +1009,7 @@ pub fn continuable_prior_episodes(
                 claims: ep.claims,
                 task_id,
                 goal,
-            }
+            })
         })
         .collect()
 }

@@ -76,17 +76,34 @@ impl Store {
     ) -> Result<SettledGeneration> {
         Ok(sqlx::query_as("SELECT generation,max(end_at,input_changed_at+$2) AS ready_at FROM windows WHERE start_at=$1").bind(Ts::from(start)).bind((settle_s * 1_000_000.0) as i64).fetch_one(&self.pool).await?)
     }
+    /// Only a canonical result can satisfy a retry. Withdrawn and superseded
+    /// revisions remain in history even when the input generation is unchanged.
+    pub async fn canonical_manifest(
+        &self,
+        start: DateTime<Utc>,
+        generation: i64,
+    ) -> Result<Option<Value>> {
+        Ok(sqlx::query_scalar(
+            "SELECT r.interpretation->'input_manifest'
+             FROM windows w JOIN revisions r ON r.id=w.canonical_revision
+             WHERE w.start_at=$1 AND r.input_generation=$2
+               AND json_type(r.interpretation,'$.input_manifest')='object'",
+        )
+        .bind(Ts::from(start))
+        .bind(generation)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
     pub async fn revision_exists(
         &self,
         start: DateTime<Utc>,
         generation: i64,
         identity: &Value,
     ) -> Result<bool> {
-        let manifests: Vec<Value> = sqlx::query_scalar("SELECT interpretation->'input_manifest' FROM revisions WHERE start_at=$1 AND input_generation=$2 AND json_type(interpretation,'$.input_manifest')='object'")
-            .bind(Ts::from(start)).bind(generation).fetch_all(&self.pool).await?;
-        Ok(manifests
-            .iter()
-            .any(|stored| crate::persistence::json_contains(stored, identity)))
+        Ok(self
+            .canonical_manifest(start, generation)
+            .await?
+            .is_some_and(|stored| crate::persistence::json_contains(&stored, identity)))
     }
 
     pub async fn interpretation_ready_at(

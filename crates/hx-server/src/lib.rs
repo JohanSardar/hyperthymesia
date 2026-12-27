@@ -481,7 +481,11 @@ pub(crate) fn merge_revision_values(
     revisions: &[(i64, Value)],
     timeline: Option<&hx_compile::Timeline>,
 ) -> hx_interpret::MergedTimeline {
-    let slices: Vec<hx_interpret::RevisionSlice> = revisions
+    hx_interpret::merge_revisions(&revision_slices(revisions), timeline)
+}
+
+fn revision_slices(revisions: &[(i64, Value)]) -> Vec<hx_interpret::RevisionSlice> {
+    revisions
         .iter()
         .filter_map(|(id, interp)| {
             serde_json::from_value::<hx_interpret::Interpretation>(interp.clone())
@@ -491,8 +495,7 @@ pub(crate) fn merge_revision_values(
                     interpretation,
                 })
         })
-        .collect();
-    hx_interpret::merge_revisions(&slices, timeline)
+        .collect()
 }
 
 fn has_continuation(interpretation: &Value) -> bool {
@@ -528,6 +531,23 @@ fn continues_any_of(interpretation: &Value, prev_rev_id: i64, prev_interp: &Valu
         })
 }
 
+async fn load_merge_boundary(
+    store: &Store,
+    token: Option<&Token>,
+    range: Interval,
+) -> anyhow::Result<(hx_compile::Timeline, hx_interpret::PhoneBoundarySupport)> {
+    let obs: Vec<_> = store
+        .observations(range, true)
+        .await?
+        .into_iter()
+        .filter(|o| token.is_none_or(|t| t.allows(o.envelope.connector_instance.as_str())))
+        .collect();
+    Ok((
+        hx_compile::compile(&obs, range),
+        hx_interpret::PhoneBoundarySupport::from_observations(&obs),
+    ))
+}
+
 /// Resolve cross-boundary episode continuations across authorized adjacent
 /// 30-minute windows before filtering merged episodes and tasks to `range`.
 /// Returns `(merged_timeline, resolved_chain_namespaces)`.
@@ -537,7 +557,7 @@ pub(crate) async fn merge_revisions_with_chain(
     range: Interval,
     token: Option<&Token>,
     disclosure_check: Option<(&DisclosurePolicy, processing::SensitiveEgress)>,
-    base_timeline: Option<&hx_compile::Timeline>,
+    base_boundary: Option<(&hx_compile::Timeline, &hx_interpret::PhoneBoundarySupport)>,
 ) -> anyhow::Result<(hx_interpret::MergedTimeline, Vec<String>)> {
     if in_range.is_empty() {
         return Ok((hx_interpret::MergedTimeline::default(), Vec::new()));
@@ -641,22 +661,24 @@ pub(crate) async fn merge_revisions_with_chain(
             .last()
             .map_or(range.end, |(_, w, _)| w.end.max(range.end)),
     };
-    let expanded_timeline = if chain_range != range || base_timeline.is_none() {
-        let obs: Vec<_> = store
-            .observations(chain_range, true)
-            .await?
-            .into_iter()
-            .filter(|o| token.is_none_or(|t| t.allows(o.envelope.connector_instance.as_str())))
-            .collect();
-        Some(hx_compile::compile(&obs, chain_range))
+    let expanded;
+    let (timeline, phone) = if let Some(base) = base_boundary
+        && chain_range == range
+    {
+        base
     } else {
-        None
+        expanded = load_merge_boundary(store, token, chain_range).await?;
+        (&expanded.0, &expanded.1)
     };
     let pairs: Vec<(i64, Value)> = chain
         .into_iter()
         .map(|(id, _, interp)| (id, interp))
         .collect();
-    let mut merged = merge_revision_values(&pairs, expanded_timeline.as_ref().or(base_timeline));
+    let mut merged = hx_interpret::merge_revisions_with_support(
+        &revision_slices(&pairs),
+        Some(timeline),
+        Some(phone),
+    );
     merged
         .episodes
         .retain(|ep| ep.intervals.iter().any(|iv| falls_in(iv, &range)));
@@ -752,13 +774,14 @@ pub async fn timeline_value(
     }
     let disclosure_check =
         (!token.has("read_raw")).then_some((&policy, processing::SensitiveEgress::from_env()));
+    let phone = hx_interpret::PhoneBoundarySupport::from_observations(&observations);
     let (merged, _) = merge_revisions_with_chain(
         store,
         &merge_inputs,
         w,
         Some(token),
         disclosure_check,
-        Some(boundary_compiled.as_ref().unwrap_or(&compiled)),
+        Some((boundary_compiled.as_ref().unwrap_or(&compiled), &phone)),
     )
     .await?;
     let mut out = json!({

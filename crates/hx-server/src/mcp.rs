@@ -123,6 +123,7 @@ pub struct ContinuablePriorContext {
 #[derive(Debug, Clone)]
 pub struct EarlierEpisode {
     pub id: String,
+    pub trailing_evidence: Vec<hx_compile::EvidenceId>,
     pub end: DateTime<Utc>,
     pub last_window_end: Option<DateTime<Utc>>,
 }
@@ -773,10 +774,12 @@ impl Broker {
         );
         Ok((Interval { start, end }, after))
     }
-    /// Compile the server-side boundary timeline for gap/away verification across
-    /// `[range.start, range.end)`. Uses all normalized capture observations (including
-    /// `policy.gap` and `presence.span`) so hidden gaps or away periods can never be bridged.
-    pub async fn boundary_timeline(&self, range: Interval) -> Result<hx_compile::Timeline> {
+    /// Check Mac and phone seams against the same normalized capture observations,
+    /// including hidden policy gaps and presence spans.
+    pub async fn boundary_context(
+        &self,
+        range: Interval,
+    ) -> Result<(hx_compile::Timeline, hx_interpret::PhoneBoundarySupport)> {
         let config = hx_compile::AttentionConfig::default();
         let lookback = config
             .reading_max_s
@@ -788,10 +791,9 @@ impl Broker {
             end: range.end,
         };
         let observations = self.store.observations(scan, true).await?;
-        Ok(hx_compile::compile_with_attention_config(
-            &observations,
-            range,
-            config,
+        Ok((
+            hx_compile::compile_with_attention_config(&observations, range, config),
+            hx_interpret::PhoneBoundarySupport::from_observations(&observations),
         ))
     }
 
@@ -911,16 +913,21 @@ impl Broker {
             start: chain_start(&slices, before),
             end: before + Duration::minutes(10),
         };
-        let boundary = self.boundary_timeline(boundary_range).await?;
-        let continuable_episodes =
-            hx_interpret::continuable_prior_episodes(&slices, before, Some(&boundary));
+        let (boundary, phone) = self.boundary_context(boundary_range).await?;
+        let continuable_episodes = hx_interpret::continuable_prior_episodes_with_support(
+            &slices,
+            before,
+            Some(&boundary),
+            Some(&phone),
+        );
 
         let mut prior_revision_ids = std::collections::BTreeSet::new();
         if let Some(rev_id) = open_task_rev {
             prior_revision_ids.insert(rev_id);
         }
         // Track every contributing revision in the merged chain of any continuable episode.
-        let merged = hx_interpret::merge_revisions(&slices, Some(&boundary));
+        let merged =
+            hx_interpret::merge_revisions_with_support(&slices, Some(&boundary), Some(&phone));
         let wanted: std::collections::BTreeSet<&str> =
             continuable_episodes.iter().map(|p| p.id.as_str()).collect();
         let mut earlier_episodes = Vec::new();
@@ -929,6 +936,7 @@ impl Broker {
                 prior_revision_ids.extend(ep.revision_ids.iter().copied());
             }
             earlier_episodes.push(EarlierEpisode {
+                trailing_evidence: ep.trailing_evidence(),
                 id: ep.id,
                 end: ep.end,
                 last_window_end: ep.sources.last().map(|s| s.window.end),
@@ -1014,14 +1022,21 @@ impl Broker {
                         None,
                     ),
                     Some(e) => {
-                        let boundary = self
-                            .boundary_timeline(Interval {
+                        let (boundary, phone) = self
+                            .boundary_context(Interval {
                                 start: self.window.start - hx_store::WINDOW_DURATION,
                                 end: self.window.end,
                             })
                             .await?;
                         let to = starts_at.max(self.window.start);
-                        match hx_interpret::boundary_gap(&boundary, e.end, to) {
+                        match hx_interpret::episode_boundary_gap(
+                            &boundary,
+                            Some(&phone),
+                            &e.trailing_evidence,
+                            None,
+                            e.end,
+                            to,
+                        ) {
                             Some(gap) => (
                                 format!(
                                     "{prior_id} ended at {} and the record shows a break before your episode: {}{}. Work across a break is two episodes.",
@@ -1074,13 +1089,20 @@ impl Broker {
             Some(p) => {
                 // The earlier episode ended somewhere in the window before this
                 // one, so the record is read from that window's start.
-                let boundary = self
-                    .boundary_timeline(Interval {
+                let (boundary, phone) = self
+                    .boundary_context(Interval {
                         start: self.window.start - hx_store::WINDOW_DURATION,
                         end: self.window.end,
                     })
                     .await?;
-                match hx_interpret::boundary_gap(&boundary, p.end, starts_at) {
+                match hx_interpret::episode_boundary_gap(
+                    &boundary,
+                    Some(&phone),
+                    &p.trailing_evidence,
+                    None,
+                    p.end,
+                    starts_at,
+                ) {
                     Some(gap) => Err(refuse(
                         format!(
                             "The earlier episode ends at {} and yours starts at {}, and the record shows a break between them: {}{}. Work across a break is two episodes.",
@@ -1234,16 +1256,21 @@ impl Broker {
         if next_before.is_none() && !scanned_all {
             next_before = oldest_scanned;
         }
-        let boundary = self
-            .boundary_timeline(Interval {
+        let (boundary, phone) = self
+            .boundary_context(Interval {
                 start: chain_start(&slices, before),
                 end: before + Duration::minutes(10),
             })
             .await?;
-        let continuable_episodes =
-            hx_interpret::continuable_prior_episodes(&slices, before, Some(&boundary));
+        let continuable_episodes = hx_interpret::continuable_prior_episodes_with_support(
+            &slices,
+            before,
+            Some(&boundary),
+            Some(&phone),
+        );
         if !continuable_episodes.is_empty() {
-            let merged = hx_interpret::merge_revisions(&slices, Some(&boundary));
+            let merged =
+                hx_interpret::merge_revisions_with_support(&slices, Some(&boundary), Some(&phone));
             let wanted: std::collections::BTreeSet<&str> =
                 continuable_episodes.iter().map(|p| p.id.as_str()).collect();
             for ep in merged.episodes {

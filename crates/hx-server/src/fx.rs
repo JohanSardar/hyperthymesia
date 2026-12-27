@@ -5,11 +5,11 @@ use crate::{
     processing::SensitiveEgress,
 };
 use anyhow::{Context, Result, ensure};
-use hx_interpret::Interpretation;
+use hx_interpret::{ContinuationRecord, Interpretation};
 use hx_schema::Interval;
 use hx_store::Store;
 use serde_json::{Value, json};
-use std::{path::PathBuf, time::Duration};
+use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 use tokio::io::AsyncReadExt;
 
 pub const PROMPT_VERSION: &str = "hx-replica/v12";
@@ -1296,6 +1296,31 @@ pub async fn interpret_window(
     interpret_window_with_settle(store, window, output_key, config, false).await
 }
 
+/// Final decisions take precedence over tool attempts. An accepted join that
+/// later disappeared still needs an outcome, unlike a refused-only draft.
+fn consolidate_continuations(
+    repaired: &mut Interpretation,
+    lost: Vec<ContinuationRecord>,
+    mut refused: Vec<ContinuationRecord>,
+) {
+    let pair = |c: &ContinuationRecord| (c.episode_id.clone(), c.prior_episode_id.clone());
+    let mut seen: BTreeSet<_> = repaired.continuations.iter().map(pair).collect();
+    seen.extend(
+        repaired
+            .episodes
+            .iter()
+            .filter_map(|ep| Some((ep.id.clone(), ep.continues_episode_id.clone()?))),
+    );
+    repaired
+        .continuations
+        .extend(lost.into_iter().filter(|c| seen.insert(pair(c))));
+
+    let surviving_ids: BTreeSet<_> = repaired.episodes.iter().map(|ep| ep.id.as_str()).collect();
+    refused.reverse();
+    refused.retain(|c| surviving_ids.contains(c.episode_id.as_str()) && seen.insert(pair(c)));
+    repaired.continuations.extend(refused.into_iter().rev());
+}
+
 /// The caller has already admitted the window under its replay policy.
 pub(crate) async fn interpret_window_with_settle(
     store: &Store,
@@ -1316,17 +1341,16 @@ pub(crate) async fn interpret_window_with_settle(
     let identity = selection.identity(generation, &policy, sensitive);
     let mut broker = Broker::new(store.clone(), policy.clone(), sensitive, window).for_generation(generation);
     let digest = broker.digest().await?;
-    // Recompute each prior run's add-ons only for its recorded source inputs.
+    // Recompute the canonical run's add-ons only for its recorded source inputs.
     // Missing legacy add-ons mean [], so unrelated windows keep their identity.
-    let manifests: Vec<Value> = sqlx::query_scalar("SELECT interpretation->'input_manifest' FROM revisions WHERE start_at=$1 AND input_generation=$2 AND json_type(interpretation,'$.input_manifest')='object'")
-        .bind(hx_store::Ts::from(window.start)).bind(generation).fetch_all(&store.pool).await?;
+    // Checking only the current canonical revision ensures a window withdrawn by
+    // finish_empty can still be replayed at the same generation.
     let prompt_hash = hx_store::hash(PROMPT.as_bytes());
-    for manifest in manifests {
-        // Earlier manifests may only have a version. When the stored hash
-        // is available, a changed prompt is a different model input.
-        if manifest["prompt_sha256"].as_str().is_some_and(|hash| hash != prompt_hash) {
-            continue;
-        }
+    if let Some(manifest) = store.canonical_manifest(window.start, generation).await?
+        && !manifest["prompt_sha256"]
+            .as_str()
+            .is_some_and(|hash| hash != prompt_hash)
+    {
         let namespaces: Vec<String> = serde_json::from_value(manifest["input_namespaces"].clone()).unwrap_or_default();
         let expected = serde_json::to_value(crate::setup::active_addons(store, &namespaces).await?)?;
         let stored = manifest.get("source_addons").cloned().unwrap_or(json!([]));
@@ -1534,8 +1558,8 @@ pub(crate) async fn interpret_window_with_settle(
         packet.input_digest = hx_store::hash(&serde_json::to_vec(
             &json!({"window":window,"generation":generation,"calls":broker.audit.lock().await.calls,"policy":policy.digest()}),
         )?);
-        let boundary_timeline = broker
-            .boundary_timeline(Interval {
+        let (boundary_timeline, phone) = broker
+            .boundary_context(Interval {
                 start: window.start - hx_store::WINDOW_DURATION,
                 end: window.end,
             })
@@ -1585,10 +1609,11 @@ pub(crate) async fn interpret_window_with_settle(
                     let mut failures = hx_interpret::check(&value, &packet);
                     let mut repaired = value.clone();
                     hx_interpret::check_and_repair(&mut repaired, &packet);
-                    let boundary_failures = hx_interpret::enforce_boundary_continuity(
+                    let boundary_failures = hx_interpret::enforce_boundary_continuity_with_support(
                         &mut repaired,
                         &prior.continuable_episodes,
                         &boundary_timeline,
+                        Some(&phone),
                     );
                     failures.extend(boundary_failures);
                     let fallen: Vec<(String, String)> = active
@@ -1667,8 +1692,7 @@ pub(crate) async fn interpret_window_with_settle(
                         c.reason.as_deref().unwrap_or("the join did not hold")
                     )}))
                     .collect();
-                repaired.continuations.extend(refused);
-                repaired.continuations.extend(lost);
+                consolidate_continuations(&mut repaired, lost, refused);
                 if let Some(response) = responses.last_mut() {
                     response["check_failures"] = serde_json::to_value(&failures)?;
                 }

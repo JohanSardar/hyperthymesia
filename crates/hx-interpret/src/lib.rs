@@ -40,6 +40,9 @@ pub struct PriorEpisode {
     /// this exact pair, because `id` is only unique within one merged view.
     #[serde(default)]
     pub source_episode_id: String,
+    /// Only the last contributing window's citations, for server-side seam checks.
+    #[serde(skip)]
+    pub trailing_evidence: Vec<EvidenceId>,
     pub intervals: Vec<Interval>,
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
@@ -228,9 +231,11 @@ mod validation;
 pub use digest::{Digest, DigestConfig, ScreenText, Segment, build_digest};
 pub use merge::utc;
 pub use merge::{
-    EpisodeCitation, MergedEpisode, MergedEpisodeSource, MergedTask, MergedTimeline, RevisionSlice,
-    SeamGap, boundary_gap, boundary_has_gap, continuable_prior_episodes,
-    enforce_boundary_continuity, merge_revisions,
+    EpisodeCitation, MergedEpisode, MergedEpisodeSource, MergedTask, MergedTimeline,
+    PhoneBoundarySupport, RevisionSlice, SeamGap, boundary_gap, boundary_has_gap,
+    continuable_prior_episodes, continuable_prior_episodes_with_support,
+    enforce_boundary_continuity, enforce_boundary_continuity_with_support, episode_boundary_gap,
+    merge_revisions, merge_revisions_with_support,
 };
 pub use packet::{
     PacketBudget, build_packet, build_packet_with_budget, build_packet_with_budget_and_prior,

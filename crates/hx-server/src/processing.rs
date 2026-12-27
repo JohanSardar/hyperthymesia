@@ -300,16 +300,17 @@ async fn interpret_window_key<P: Provider>(
                 SensitiveEgress::from_env(),
                 w,
             );
-            let boundary = broker
-                .boundary_timeline(Interval {
+            let (boundary, phone) = broker
+                .boundary_context(Interval {
                     start: w.start - hx_store::WINDOW_DURATION,
                     end: w.end,
                 })
                 .await?;
-            hx_interpret::enforce_boundary_continuity(
+            hx_interpret::enforce_boundary_continuity_with_support(
                 &mut interpretation,
                 &packet.prior_episodes,
                 &boundary,
+                Some(&phone),
             );
         }
         let mut value = serde_json::to_value(interpretation)?;

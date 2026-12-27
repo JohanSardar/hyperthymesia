@@ -1,4 +1,42 @@
 use super::*;
+
+#[test]
+fn continuation_audit_prefers_final_decisions_and_keeps_only_relevant_refusals() {
+    let at = chrono::DateTime::UNIX_EPOCH;
+    let mut repaired: Interpretation = serde_json::from_value(json!({
+        "window":{"start":at, "end":at}, "tasks":[], "summary":"", "check_failures":[],
+        "provenance":{"input_digest":"", "compiler_version":"", "prompt_version":"", "model":"", "created_at":at},
+        "episodes":[{"id":"ride", "title":"Ride", "description":"", "confidence":1.0,
+            "intervals":[], "claims":[], "evidence":[], "continues_episode_id":"trip"}]
+    })).unwrap();
+    let refusal = |ep: &str, prior: &str, reason: &str| ContinuationRecord {
+        episode_id: ep.into(),
+        prior_episode_id: prior.into(),
+        outcome: "refused".into(),
+        reason: Some(reason.into()),
+    };
+    let named = ContinuationRecord {
+        episode_id: "ride".into(),
+        prior_episode_id: "trip".into(),
+        outcome: "named".into(),
+        reason: None,
+    };
+    repaired.continuations.push(named.clone());
+    let lost = refusal("missing", "earlier", "removed");
+    let latest = refusal("ride", "other", "latest");
+    consolidate_continuations(
+        &mut repaired,
+        vec![lost.clone(), lost.clone()],
+        vec![
+            refusal("ride", "trip", "first attempt"),
+            refusal("draft", "trip", "abandoned"),
+            refusal("ride", "other", "first attempt"),
+            latest.clone(),
+        ],
+    );
+    assert_eq!(repaired.continuations, [named, lost, latest]);
+}
+
 /// Re-exec keeps environment selection realistic without mutating Rust's shared env.
 #[test]
 #[cfg(unix)]

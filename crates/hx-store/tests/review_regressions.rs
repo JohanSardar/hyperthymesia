@@ -172,6 +172,62 @@ async fn withdrawal_invalidates_consumers_of_older_revisions_without_buying() ->
     Ok(())
 }
 #[tokio::test]
+async fn finishing_empty_withdraws_context_but_keeps_revision_history() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::create(dir.path()).await?;
+    let w = hx_store::window_at(Utc::now() - Duration::days(30));
+    let g = store.generation(w).await?;
+    let identity = json!({"input_generation":g,"provider":"synthetic"});
+    let prior = json!({
+        "episodes":[{"intervals":[{"start":w.start,"end":w.end - Duration::minutes(10)}]}],
+        "input_manifest":identity,
+    });
+    let (id, _) = store.publish_revision(w, g, prior.clone()).await?;
+    let near = hx_store::window_at(w.end + Duration::hours(15));
+    let far = hx_store::window_at(w.end + Duration::hours(16));
+    let consumer = json!({"input_manifest":{"prior_revision_ids":[id]}});
+    let gn = store.generation(near).await?;
+    let gf = store.generation(far).await?;
+    store.publish_revision(near, gn, consumer.clone()).await?;
+    store.publish_revision(far, gf, consumer).await?;
+
+    assert!(!store.finish_empty(w, g + 1).await?);
+    assert_eq!(
+        store.interpretation_state(w).await?.canonical_revision,
+        Some(id)
+    );
+    assert!(store.revision_exists(w.start, g, &identity).await?);
+    assert!(store.finish_empty(w, g).await?);
+    assert_eq!(
+        store.interpretation_state(w).await?.canonical_revision,
+        None
+    );
+    let saved: serde_json::Value =
+        sqlx::query_scalar("SELECT interpretation FROM revisions WHERE id=$1")
+            .bind(id)
+            .fetch_one(&store.pool)
+            .await?;
+    assert_eq!(saved, prior);
+    assert!(store.finish_empty(w, g).await?); // Retrying must not invalidate twice.
+    assert_eq!(
+        store.generation(near).await?,
+        gn + 1,
+        "recorded dependencies matter even outside the episode continuation cutoff"
+    );
+    assert_eq!(store.generation(far).await?, gf);
+    assert!(!store.revision_exists(w.start, g, &identity).await?);
+
+    assert!(store.publish_revision(w, g, prior).await?.1);
+    assert!(store.revision_exists(w.start, g, &identity).await?);
+    let empty: Option<i64> =
+        sqlx::query_scalar("SELECT empty_generation FROM windows WHERE start_at=$1")
+            .bind(hx_store::Ts::from(w.start))
+            .fetch_one(&store.pool)
+            .await?;
+    assert_eq!(empty, None);
+    Ok(())
+}
+#[tokio::test]
 async fn publication_invalidation_stays_within_sixteen_hours() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = Store::create(dir.path()).await?;
