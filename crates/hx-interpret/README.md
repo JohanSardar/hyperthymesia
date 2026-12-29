@@ -67,7 +67,7 @@ Requested future contract improvements: typed authorized sensitivity/lineage in
 prior evidence references, and a mutable validation result instead of the frozen
 immutable `check` signature. No existing public signature was changed.
 
-Packet selection (`interpret/v3`) uses the target `timeline.window`; callers can
+Packet selection (`interpret/v4`) uses the target `timeline.window`; callers can
 compile the preceding 30 minutes but must set the target window before building
 the packet. The server adapter supplies JSON with connector, subject, resource,
 and payload, so threads/sessions/repos remain distinct even on shared lanes.

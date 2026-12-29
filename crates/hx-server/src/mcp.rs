@@ -6,7 +6,10 @@ use hx_interpret::EvidenceItem;
 use hx_schema::{Envelope, Interval, Sensitivity};
 use hx_store::Store;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use tokio::sync::{Mutex, watch};
 
 pub const MAX_RESULT_BYTES: usize = 48 * 1024;
@@ -113,6 +116,8 @@ pub struct Broker {
 pub struct ContinuablePriorContext {
     pub continuable_episodes: Vec<hx_interpret::PriorEpisode>,
     pub open_tasks: Vec<hx_interpret::Task>,
+    pub known_projects: Vec<String>,
+    pub project_namespaces: Vec<String>,
     pub prior_revision_ids: Vec<i64>,
     pub input_namespaces: Vec<String>,
     /// Every earlier episode this run may know about, continuable or not, so a
@@ -120,9 +125,34 @@ pub struct ContinuablePriorContext {
     pub earlier_episodes: Vec<EarlierEpisode>,
 }
 
+/// The packet budget keeps a prefix of the labels. Record each contributing
+/// revision once, at the first label it supplies, to track that prefix exactly.
+#[derive(Default)]
+pub(crate) struct ProjectMemory {
+    pub labels: Vec<String>,
+    sources: Vec<ProjectSource>,
+}
+struct ProjectSource {
+    first: usize,
+    revision_id: i64,
+    namespaces: Vec<String>,
+}
+impl ProjectMemory {
+    pub fn inputs(&self, count: usize) -> (BTreeSet<i64>, BTreeSet<String>) {
+        let mut ids = BTreeSet::new();
+        let mut namespaces = BTreeSet::new();
+        for source in self.sources.iter().take_while(|s| s.first < count) {
+            ids.insert(source.revision_id);
+            namespaces.extend(source.namespaces.iter().cloned());
+        }
+        (ids, namespaces)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EarlierEpisode {
     pub id: String,
+    pub trailing_evidence: Vec<hx_compile::EvidenceId>,
     pub end: DateTime<Utc>,
     pub last_window_end: Option<DateTime<Utc>>,
 }
@@ -133,6 +163,7 @@ pub struct Audit {
     pub evidence: BTreeMap<i64, EvidenceItem>,
     pub attention: Vec<hx_compile::Lane>,
     pub input_namespaces: std::collections::BTreeSet<String>,
+    pub prior_revision_ids: BTreeSet<i64>,
     pub exhausted: bool,
     /// A keyed source answered 401 during setup, so its key may be dead.
     pub key_refused: bool,
@@ -168,7 +199,7 @@ pub struct Continuation {
     pub description: String,
 }
 /// Written pages one `prior_context` call reads.
-const PRIOR_PAGE: i64 = 32;
+const PRIOR_PAGE: i64 = Store::REVISION_PAGE as i64;
 
 /// Where the record has to be read from to check the joins that lead up to
 /// `before`: the start of the unbroken run of windows, each continuing the one
@@ -773,10 +804,12 @@ impl Broker {
         );
         Ok((Interval { start, end }, after))
     }
-    /// Compile the server-side boundary timeline for gap/away verification across
-    /// `[range.start, range.end)`. Uses all normalized capture observations (including
-    /// `policy.gap` and `presence.span`) so hidden gaps or away periods can never be bridged.
-    pub async fn boundary_timeline(&self, range: Interval) -> Result<hx_compile::Timeline> {
+    /// Check Mac and phone seams against the same normalized capture observations,
+    /// including hidden policy gaps and presence spans.
+    pub async fn boundary_context(
+        &self,
+        range: Interval,
+    ) -> Result<(hx_compile::Timeline, hx_interpret::PhoneBoundarySupport)> {
         let config = hx_compile::AttentionConfig::default();
         let lookback = config
             .reading_max_s
@@ -788,46 +821,118 @@ impl Broker {
             end: range.end,
         };
         let observations = self.store.observations(scan, true).await?;
-        Ok(hx_compile::compile_with_attention_config(
-            &observations,
-            range,
-            config,
+        Ok((
+            hx_compile::compile_with_attention_config(&observations, range, config),
+            hx_interpret::PhoneBoundarySupport::from_observations(&observations),
         ))
     }
 
-    /// Compute verified continuable episodes and open tasks from preceding disclosable
-    /// revisions ending at or before `before`, checking the real boundary timeline for gaps.
+    async fn disclosed_page(
+        &self,
+        mut rows: Vec<hx_store::WindowRevision>,
+    ) -> Result<Vec<hx_store::WindowRevision>> {
+        let mut inputs = crate::disclosure::disclosed_inputs(
+            &self.store,
+            &self.policy,
+            self.sensitive,
+            rows.iter()
+                .map(|row| (row.id, &row.interpretation, row.input_namespaces.as_slice())),
+        )
+        .await?;
+        rows.retain_mut(|row| {
+            let Some(namespaces) = inputs.remove(&row.id) else {
+                return false;
+            };
+            row.input_namespaces = namespaces;
+            true
+        });
+        Ok(rows)
+    }
+
+    pub(crate) async fn project_memory(&self, before: DateTime<Utc>) -> Result<ProjectMemory> {
+        let mut projects = ProjectMemory::default();
+        let mut seen = BTreeSet::new();
+        let mut cursor = None;
+        loop {
+            let mut page = self.store.project_candidates(before, cursor).await?;
+            let Some(last) = page.last() else { break };
+            cursor = Some(last.start_at);
+            let last_page = page.len() < Store::REVISION_PAGE;
+            // Only already-authorized pages can shadow an older spelling.
+            page.retain(|row| {
+                hx_store::episode_projects(&row.interpretation)
+                    .any(|p| !seen.contains(&p.to_lowercase()))
+            });
+            for row in self.disclosed_page(page).await? {
+                let first = projects.labels.len();
+                projects.labels.extend(
+                    hx_store::new_projects(&row.interpretation, &mut seen).map(str::to_owned),
+                );
+                if projects.labels.len() > first {
+                    projects.sources.push(ProjectSource {
+                        first,
+                        revision_id: row.id,
+                        namespaces: row.input_namespaces,
+                    });
+                }
+            }
+            if last_page {
+                break;
+            }
+        }
+        Ok(projects)
+    }
+
+    /// Project memory is independent of whether any recent slice is continuable.
     pub async fn continuable_prior_context(
         &self,
         before: DateTime<Utc>,
     ) -> Result<ContinuablePriorContext> {
-        let rows = self.store.prior_revisions(before).await?;
+        let projects = self.project_memory(before).await?;
+        self.context_with_projects(before, projects).await
+    }
+
+    pub(crate) async fn context_with_projects(
+        &self,
+        before: DateTime<Utc>,
+        projects: ProjectMemory,
+    ) -> Result<ContinuablePriorContext> {
+        let mut context = self.recent_context(before, false).await?;
+        let (ids, namespaces) = projects.inputs(projects.labels.len());
+        context.known_projects = projects.labels;
+        context.project_namespaces = namespaces.into_iter().collect();
+        context.prior_revision_ids.extend(ids);
+        context.prior_revision_ids.sort_unstable();
+        context.prior_revision_ids.dedup();
+        context
+            .input_namespaces
+            .extend(context.project_namespaces.iter().cloned());
+        context.input_namespaces.sort();
+        context.input_namespaces.dedup();
+        Ok(context)
+    }
+
+    /// The packet takes tasks only from the newest visible page. The agent
+    /// looks for the newest page with open tasks in its recent context.
+    pub(crate) async fn recent_context(
+        &self,
+        before: DateTime<Utc>,
+        latest_tasks_only: bool,
+    ) -> Result<ContinuablePriorContext> {
+        let rows = if latest_tasks_only {
+            self.store.revisions_before(before, PRIOR_PAGE).await?
+        } else {
+            self.store.prior_revisions(before).await?
+        };
         let mut slices = Vec::new();
         let mut namespaces_by_rev: BTreeMap<i64, Vec<String>> = BTreeMap::new();
         let mut open_tasks: Vec<hx_interpret::Task> = Vec::new();
         let mut open_task_rev: Option<i64> = None;
 
-        for row in rows {
+        for row in self.disclosed_page(rows).await? {
             let value = row.interpretation;
-            if !crate::disclosure::revision_disclosable(
-                &self.store,
-                &value,
-                &self.policy,
-                self.sensitive,
-            )
-            .await?
-            {
-                continue;
-            }
-            let rev_ns: Vec<String> = value["input_manifest"]["input_namespaces"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
-            namespaces_by_rev.insert(row.id, rev_ns);
-            if open_task_rev.is_none() {
+            namespaces_by_rev.insert(row.id, row.input_namespaces);
+            if open_task_rev.is_none() && (!latest_tasks_only || namespaces_by_rev.len() == 1) {
                 let tasks: Vec<hx_interpret::Task> = value["tasks"]
                     .as_array()
                     .into_iter()
@@ -849,7 +954,14 @@ impl Broker {
         }
 
         if slices.is_empty() {
-            return Ok(ContinuablePriorContext::default());
+            return Ok(ContinuablePriorContext {
+                open_tasks,
+                prior_revision_ids: open_task_rev.into_iter().collect(),
+                input_namespaces: open_task_rev
+                    .and_then(|id| namespaces_by_rev.remove(&id))
+                    .unwrap_or_default(),
+                ..Default::default()
+            });
         }
 
         // An episode carried across many windows is offered whole: while the
@@ -868,34 +980,14 @@ impl Broker {
             {
                 break;
             }
-            let Some(row) = self
-                .store
-                .revisions_before(oldest_start, 1)
-                .await?
-                .into_iter()
-                .next()
-            else {
+            let rows = self.store.revisions_before(oldest_start, 1).await?;
+            let Some(row) = self.disclosed_page(rows).await?.pop() else {
                 break;
             };
-            if row.end_at != oldest_start
-                || !crate::disclosure::revision_disclosable(
-                    &self.store,
-                    &row.interpretation,
-                    &self.policy,
-                    self.sensitive,
-                )
-                .await?
-            {
+            if row.end_at != oldest_start {
                 break;
             }
-            let rev_ns: Vec<String> = row.interpretation["input_manifest"]["input_namespaces"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
-            namespaces_by_rev.insert(row.id, rev_ns);
+            namespaces_by_rev.insert(row.id, row.input_namespaces);
             let Ok(interp) =
                 serde_json::from_value::<hx_interpret::Interpretation>(row.interpretation)
             else {
@@ -911,16 +1003,21 @@ impl Broker {
             start: chain_start(&slices, before),
             end: before + Duration::minutes(10),
         };
-        let boundary = self.boundary_timeline(boundary_range).await?;
-        let continuable_episodes =
-            hx_interpret::continuable_prior_episodes(&slices, before, Some(&boundary));
+        let (boundary, phone) = self.boundary_context(boundary_range).await?;
+        let continuable_episodes = hx_interpret::continuable_prior_episodes_with_support(
+            &slices,
+            before,
+            Some(&boundary),
+            Some(&phone),
+        );
 
         let mut prior_revision_ids = std::collections::BTreeSet::new();
         if let Some(rev_id) = open_task_rev {
             prior_revision_ids.insert(rev_id);
         }
         // Track every contributing revision in the merged chain of any continuable episode.
-        let merged = hx_interpret::merge_revisions(&slices, Some(&boundary));
+        let merged =
+            hx_interpret::merge_revisions_with_support(&slices, Some(&boundary), Some(&phone));
         let wanted: std::collections::BTreeSet<&str> =
             continuable_episodes.iter().map(|p| p.id.as_str()).collect();
         let mut earlier_episodes = Vec::new();
@@ -929,6 +1026,7 @@ impl Broker {
                 prior_revision_ids.extend(ep.revision_ids.iter().copied());
             }
             earlier_episodes.push(EarlierEpisode {
+                trailing_evidence: ep.trailing_evidence(),
                 id: ep.id,
                 end: ep.end,
                 last_window_end: ep.sources.last().map(|s| s.window.end),
@@ -947,6 +1045,7 @@ impl Broker {
             prior_revision_ids: prior_revision_ids.into_iter().collect(),
             input_namespaces: input_namespaces.into_iter().collect(),
             earlier_episodes,
+            ..Default::default()
         })
     }
 
@@ -979,7 +1078,8 @@ impl Broker {
             ),
             None => None,
         };
-        let prior = self.continuable_prior_context(self.window.start).await?;
+        let prior = self.recent_context(self.window.start, false).await?;
+        let episode_namespaces = &prior.input_namespaces;
         let refuse = |reason: String, gap: Option<Interval>| {
             let mut result = json!({
                 "continued": false,
@@ -1014,14 +1114,21 @@ impl Broker {
                         None,
                     ),
                     Some(e) => {
-                        let boundary = self
-                            .boundary_timeline(Interval {
+                        let (boundary, phone) = self
+                            .boundary_context(Interval {
                                 start: self.window.start - hx_store::WINDOW_DURATION,
                                 end: self.window.end,
                             })
                             .await?;
                         let to = starts_at.max(self.window.start);
-                        match hx_interpret::boundary_gap(&boundary, e.end, to) {
+                        match hx_interpret::episode_boundary_gap(
+                            &boundary,
+                            Some(&phone),
+                            &e.trailing_evidence,
+                            None,
+                            e.end,
+                            to,
+                        ) {
                             Some(gap) => (
                                 format!(
                                     "{prior_id} ended at {} and the record shows a break before your episode: {}{}. Work across a break is two episodes.",
@@ -1074,13 +1181,20 @@ impl Broker {
             Some(p) => {
                 // The earlier episode ended somewhere in the window before this
                 // one, so the record is read from that window's start.
-                let boundary = self
-                    .boundary_timeline(Interval {
+                let (boundary, phone) = self
+                    .boundary_context(Interval {
                         start: self.window.start - hx_store::WINDOW_DURATION,
                         end: self.window.end,
                     })
                     .await?;
-                match hx_interpret::boundary_gap(&boundary, p.end, starts_at) {
+                match hx_interpret::episode_boundary_gap(
+                    &boundary,
+                    Some(&phone),
+                    &p.trailing_evidence,
+                    None,
+                    p.end,
+                    starts_at,
+                ) {
                     Some(gap) => Err(refuse(
                         format!(
                             "The earlier episode ends at {} and yours starts at {}, and the record shows a break between them: {}{}. Work across a break is two episodes.",
@@ -1138,6 +1252,20 @@ impl Broker {
             .iter()
             .map(|c| json!({"actor":c.actor,"action":c.action,"object":c.object,"outcome":c.outcome,"basis":c.basis}))
             .collect();
+        let mut earlier = json!({
+            "id": prior.id,
+            "start": prior.start,
+            "end": prior.end,
+            "title": prior.title,
+            "description": prior.description,
+            "claims": claims,
+        });
+        if let Some(project) = &prior.project {
+            earlier["project"] = json!(project);
+        }
+        if !prior.apps.is_empty() {
+            earlier["apps"] = json!(prior.apps);
+        }
         Ok(json!({
             "continued": true,
             "episode_id": episode_id,
@@ -1147,20 +1275,14 @@ impl Broker {
                 "title": title,
                 "description": description,
             },
-            "earlier_part": {
-                "id": prior.id,
-                "start": prior.start,
-                "end": prior.end,
-                "title": prior.title,
-                "description": prior.description,
-                "claims": claims,
-            },
+            "earlier_part": earlier,
+            "_episode_namespaces": episode_namespaces,
             "replaced_earlier_call_for": replaced,
             "next": format!("Write episode {episode_id} in your final answer with only this window's intervals, claims and evidence, starting at {}. If the title or description should change now that you see the earlier part, call continue_episode again for the same episode_id.", hx_interpret::utc(starts_at)),
         }))
     }
 
-    pub async fn prior_context(&self, before: DateTime<Utc>) -> Result<Value> {
+    pub(crate) async fn prior_entities(&self, before: DateTime<Utc>) -> Result<Vec<Value>> {
         let rows = self.store.recent_entity_assertions().await?;
         let mut entities = vec![];
         for row in rows {
@@ -1175,6 +1297,20 @@ impl Broker {
                 }
             }
         }
+        Ok(entities)
+    }
+
+    pub async fn prior_context(&self, before: DateTime<Utc>) -> Result<Value> {
+        Ok(self.prior_context_with_inputs(before).await?.0)
+    }
+
+    async fn prior_context_with_inputs(
+        &self,
+        before: DateTime<Utc>,
+    ) -> Result<(Value, BTreeSet<String>)> {
+        let entities = self.prior_entities(before).await?;
+        let projects = self.project_memory(before).await?;
+        let (mut prior_revision_ids, mut namespaces) = projects.inputs(projects.labels.len());
         // The model asked, so nothing limits how far back it may look: each
         // call reads the pages before `before`, and `next_before` continues.
         let rows = self.store.revisions_before(before, PRIOR_PAGE).await?;
@@ -1182,24 +1318,15 @@ impl Broker {
         let oldest_scanned = rows.last().map(|row| row.start_at);
         let mut revisions = vec![];
         let mut slices = vec![];
-        let mut prior_revision_ids = std::collections::BTreeSet::new();
+        let mut page_inputs = BTreeMap::new();
         // Tasks still open in the newest page that mentions them.
         let mut open_tasks = vec![];
         let mut seen_tasks = std::collections::BTreeSet::new();
         let mut size = 0;
         let mut next_before: Option<DateTime<Utc>> = None;
-        for row in rows {
-            let value: Value = row.interpretation;
-            if !crate::disclosure::revision_disclosable(
-                &self.store,
-                &value,
-                &self.policy,
-                self.sensitive,
-            )
-            .await?
-            {
-                continue;
-            }
+        for row in self.disclosed_page(rows).await? {
+            let inputs = page_inputs.entry(row.id).or_insert(row.input_namespaces);
+            let value = row.interpretation;
             if let Ok(interp) =
                 serde_json::from_value::<hx_interpret::Interpretation>(value.clone())
             {
@@ -1213,14 +1340,14 @@ impl Broker {
                     && seen_tasks.insert(id.to_owned())
                     && task["open"] == true
                 {
-                    open_tasks.push(json!({"task":task,"revision_id":row.id,"last_written":row.end_at,"input_namespaces":value["input_manifest"]["input_namespaces"],"self_generated":true}));
+                    open_tasks.push(json!({"task":task,"revision_id":row.id,"last_written":row.end_at,"input_namespaces":inputs,"self_generated":true}));
                 }
             }
             if next_before.is_some() {
                 continue;
             }
             let ids = revision_evidence(&value);
-            let revision = json!({"revision_id":row.id,"window":{"start":row.start_at,"end":row.end_at},"episodes":value["episodes"],"tasks":value["tasks"],"summary":value["summary"],"evidence":ids,"input_namespaces":value["input_manifest"]["input_namespaces"],"self_generated":true});
+            let revision = json!({"revision_id":row.id,"window":{"start":row.start_at,"end":row.end_at},"episodes":value["episodes"],"tasks":value["tasks"],"summary":value["summary"],"evidence":ids,"input_namespaces":inputs,"self_generated":true});
             let cost = serde_json::to_vec(&revision)?.len();
             if size + cost > MAX_RESULT_BYTES / 2 && !revisions.is_empty() {
                 // Whole pages only; the rest is one more call away.
@@ -1234,16 +1361,21 @@ impl Broker {
         if next_before.is_none() && !scanned_all {
             next_before = oldest_scanned;
         }
-        let boundary = self
-            .boundary_timeline(Interval {
+        let (boundary, phone) = self
+            .boundary_context(Interval {
                 start: chain_start(&slices, before),
                 end: before + Duration::minutes(10),
             })
             .await?;
-        let continuable_episodes =
-            hx_interpret::continuable_prior_episodes(&slices, before, Some(&boundary));
+        let continuable_episodes = hx_interpret::continuable_prior_episodes_with_support(
+            &slices,
+            before,
+            Some(&boundary),
+            Some(&phone),
+        );
         if !continuable_episodes.is_empty() {
-            let merged = hx_interpret::merge_revisions(&slices, Some(&boundary));
+            let merged =
+                hx_interpret::merge_revisions_with_support(&slices, Some(&boundary), Some(&phone));
             let wanted: std::collections::BTreeSet<&str> =
                 continuable_episodes.iter().map(|p| p.id.as_str()).collect();
             for ep in merged.episodes {
@@ -1255,7 +1387,13 @@ impl Broker {
         for task in &open_tasks {
             prior_revision_ids.extend(task["revision_id"].as_i64());
         }
+        for (id, inputs) in page_inputs {
+            if prior_revision_ids.contains(&id) {
+                namespaces.extend(inputs);
+            }
+        }
         let mut result = json!({
+            "known_projects": projects.labels,
             "entities": entities,
             "revisions": revisions,
             "open_tasks": open_tasks,
@@ -1270,7 +1408,7 @@ impl Broker {
                 hx_interpret::utc(next)
             ));
         }
-        Ok(result)
+        Ok((result, namespaces))
     }
     pub async fn call(&self, name: &str, args: Value) -> Result<Value> {
         ensure!(
@@ -1373,11 +1511,41 @@ impl Broker {
                         .map_or(source_tool(name), |error| error.retryable),
             ),
         };
-        let current_filter = self.secret_filter().await?;
-        result = current_filter.scrub_json(&filter.scrub_json(&result));
+        // Keep full provenance private and outside both text scrubbing and the
+        // answer budget. The visible revision page may not include any of it.
+        let mut prior_revision_ids = BTreeSet::new();
+        let mut prior_namespaces = BTreeSet::new();
+        if name == "prior_context" {
+            prior_revision_ids.extend(
+                result["prior_revision_ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_i64),
+            );
+            let extra = result
+                .as_object_mut()
+                .and_then(|o| o.remove("_project_namespaces"));
+            let visible = ["revisions", "open_tasks"]
+                .into_iter()
+                .flat_map(|key| result[key].as_array().into_iter().flatten())
+                .map(|row| &row["input_namespaces"]);
+            for inputs in visible.chain(extra.iter()) {
+                prior_namespaces.extend(
+                    inputs
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned),
+                );
+            }
+        }
         let episode_namespaces = result
             .as_object_mut()
             .and_then(|o| o.remove("_episode_namespaces"));
+        let current_filter = self.secret_filter().await?;
+        result = current_filter.scrub_json(&filter.scrub_json(&result));
         // A failed live result must never contribute evidence or provenance IDs.
         // Tool implementations return only a safe error, never partial payloads.
         let failed = result.get("error").is_some();
@@ -1423,7 +1591,7 @@ impl Broker {
                         }
                     }
                 }
-                if name == "timeline"
+                if matches!(name, "timeline" | "continue_episode")
                     && let Some(extra) = episode_namespaces
                 {
                     namespaces.extend(
@@ -1435,36 +1603,16 @@ impl Broker {
                             .map(str::to_owned),
                     );
                 }
-                if name == "prior_context" {
-                    for revision in result["revisions"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .chain(result["open_tasks"].as_array().into_iter().flatten())
-                    {
-                        namespaces.extend(
-                            revision["input_namespaces"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned),
-                        );
-                    }
-                }
+                namespaces.extend(prior_namespaces);
                 let mut ids = std::collections::BTreeSet::new();
                 collect_provenance(&result, &mut ids);
-                for id in ids {
-                    let namespace = if name == "prior_context" {
-                        self.store.source_namespace(id).await?
-                    } else {
+                if !ids.is_empty() {
+                    let token = (name != "prior_context").then_some(self.run_token);
+                    namespaces.extend(
                         self.store
-                            .source_namespace_for_run(id, self.run_token)
-                            .await?
-                    };
-                    if let Some(namespace) = namespace {
-                        namespaces.insert(namespace);
-                    }
+                            .source_namespaces(&ids.into_iter().collect::<Vec<_>>(), token)
+                            .await?,
+                    );
                 }
             }
             if !failed {
@@ -1541,6 +1689,7 @@ impl Broker {
             }
             audit.attention.extend(attention);
             audit.input_namespaces.extend(namespaces);
+            audit.prior_revision_ids.extend(prior_revision_ids);
         }
         audit
             .calls
@@ -1597,12 +1746,14 @@ impl Broker {
             }
             "continue_episode" => self.continue_episode(args).await,
             "prior_context" => {
-                self.prior_context(serde_json::from_value(
+                let before = serde_json::from_value(
                     args.get("before")
                         .cloned()
                         .unwrap_or(json!(self.window.start)),
-                )?)
-                .await
+                )?;
+                let (mut result, namespaces) = self.prior_context_with_inputs(before).await?;
+                result["_project_namespaces"] = json!(namespaces);
+                Ok(result)
             }
             "read_evidence" => {
                 let id = args["id"]
@@ -1903,39 +2054,15 @@ impl Broker {
                     result["coverage_note"] = json!(
                         "The attention lane is a reading made by code from fixed thresholds over input, screen changes and recorder health: a suggestion, not a verdict. Its unknown means the code could not tell, not that the owner was idle or away. The input and screen records in evidence are the raw signals."
                     );
-                    let rev_rows = self
-                        .store
-                        .canonical_revisions(range.start, range.end, &[String::new()])
-                        .await?;
-                    let mut in_range = Vec::new();
-                    for row in rev_rows {
-                        // The same rule `prior_context` applies to this prose: the
-                        // revision was written under this exact policy and every record
-                        // it cites is still visible.
-                        if crate::disclosure::revision_disclosable(
-                            &self.store,
-                            &row.interpretation,
-                            &self.policy,
-                            self.sensitive,
-                        )
-                        .await?
-                        {
-                            in_range.push((
-                                row.id,
-                                Interval {
-                                    start: row.start_at,
-                                    end: row.end_at,
-                                },
-                                row.interpretation,
-                            ));
-                        }
-                    }
+                    let disclosure = Some((&self.policy, self.sensitive));
+                    let in_range =
+                        crate::authorized_revisions(&self.store, range, None, disclosure).await?;
                     let (merged, episode_namespaces) = crate::merge_revisions_with_chain(
                         &self.store,
-                        &in_range,
+                        in_range,
                         range,
                         None,
-                        Some((&self.policy, self.sensitive)),
+                        disclosure,
                         None,
                     )
                     .await?;
@@ -2073,18 +2200,27 @@ pub(crate) async fn owner_allowed_ids(
     if ids.is_empty() || ids.len() > 2000 {
         return Ok(false);
     }
-    for id in ids {
-        let Some(value) = store.source_envelope(*id).await? else {
-            return Ok(false);
-        };
-        let Ok(envelope) = serde_json::from_value::<Envelope>(value) else {
-            return Ok(false);
-        };
-        if !visible(policy, sensitive, &envelope) {
-            return Ok(false);
+    let sources = visible_sources(store, policy, sensitive, ids).await?;
+    Ok(ids.iter().all(|id| sources.contains_key(id)))
+}
+
+pub(crate) async fn visible_sources(
+    store: &Store,
+    policy: &DisclosurePolicy,
+    sensitive: SensitiveEgress,
+    ids: &[i64],
+) -> Result<BTreeMap<i64, String>> {
+    let mut sources = BTreeMap::new();
+    if !ids.is_empty() {
+        for row in store.historical_sources(ids).await? {
+            if let Ok(envelope) = serde_json::from_value::<Envelope>(row.envelope)
+                && visible(policy, sensitive, &envelope)
+            {
+                sources.insert(row.id, envelope.connector_instance.to_string());
+            }
         }
     }
-    Ok(true)
+    Ok(sources)
 }
 
 fn visible(policy: &DisclosurePolicy, sensitive: SensitiveEgress, e: &Envelope) -> bool {

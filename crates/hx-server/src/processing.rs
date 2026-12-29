@@ -271,19 +271,30 @@ async fn interpret_window_key<P: Provider>(
         if require_settled {
             ensure_settled(store, w, generation).await?;
         }
-        if revision_exists(store, w, generation, &manifest_identity(&manifest)).await? {
+        if let Some(stored) = store.canonical_manifest(w.start, generation).await?
+            && manifest_identity(&stored) == manifest_identity(&manifest)
+        {
             return Ok(false);
         }
-        let mut interpretation =
-            hx_interpret::interpret(&packet, provider)
-                .await
-                .map_err(|error| {
-                    let category = match &error {
-                        hx_interpret::InterpretError::Provider(_) => Failure::Provider,
-                        hx_interpret::InterpretError::Parse(_) => Failure::ModelOutput,
-                    };
-                    anyhow::Error::new(error).context(category)
-                })?;
+        let guarded = GrantChecked {
+            store,
+            provider,
+            namespaces: &namespaces,
+            denied: Default::default(),
+        };
+        let result = hx_interpret::interpret(&packet, &guarded).await;
+        // A failed repair normally retains the best answer. A grant failure
+        // must instead defer the run, even if an earlier answer was usable.
+        if let Some(error) = guarded.denied.into_inner() {
+            return Err(error);
+        }
+        let mut interpretation = result.map_err(|error| {
+            let category = match &error {
+                hx_interpret::InterpretError::Provider(_) => Failure::Provider,
+                hx_interpret::InterpretError::Parse(_) => Failure::ModelOutput,
+            };
+            anyhow::Error::new(error).context(category)
+        })?;
         let failures = hx_interpret::check(&interpretation, &packet);
         if !failures.is_empty() {
             return Err(Failure::EvidenceChecks.into());
@@ -300,16 +311,17 @@ async fn interpret_window_key<P: Provider>(
                 SensitiveEgress::from_env(),
                 w,
             );
-            let boundary = broker
-                .boundary_timeline(Interval {
+            let (boundary, phone) = broker
+                .boundary_context(Interval {
                     start: w.start - hx_store::WINDOW_DURATION,
                     end: w.end,
                 })
                 .await?;
-            hx_interpret::enforce_boundary_continuity(
+            hx_interpret::enforce_boundary_continuity_with_support(
                 &mut interpretation,
                 &packet.prior_episodes,
                 &boundary,
+                Some(&phone),
             );
         }
         let mut value = serde_json::to_value(interpretation)?;
@@ -329,6 +341,48 @@ async fn interpret_window_key<P: Provider>(
 pub(crate) fn self_generated(e: &hx_schema::Envelope) -> bool {
     e.connector_instance.as_str().starts_with("hyperthymesia:")
 }
+struct GrantChecked<'a, P> {
+    store: &'a Store,
+    provider: &'a P,
+    namespaces: &'a [String],
+    denied: std::sync::OnceLock<anyhow::Error>,
+}
+
+impl<P: Provider> Provider for GrantChecked<'_, P> {
+    fn name(&self) -> String {
+        self.provider.name()
+    }
+
+    async fn complete(
+        &self,
+        system: &str,
+        user: &str,
+    ) -> Result<String, hx_interpret::InterpretError> {
+        if let Err(error) = ensure_source_grants(self.store, self.namespaces).await {
+            let _ = self.denied.set(error);
+            return Err(hx_interpret::InterpretError::Provider(
+                "source disclosure changed".into(),
+            ));
+        }
+        self.provider.complete(system, user).await
+    }
+}
+
+/// Historical disclosure can take time. Recheck uncited and inherited source
+/// inputs immediately before sending a prompt, not just at publication.
+pub(crate) async fn ensure_source_grants(store: &Store, namespaces: &[String]) -> Result<()> {
+    if namespaces.iter().any(|ns| ns.starts_with("source:")) {
+        let grants = store.source_grants().await?;
+        if namespaces
+            .iter()
+            .any(|ns| ns.starts_with("source:") && !grants.contains(ns))
+        {
+            return Err(Deferred::InputChanged.into());
+        }
+    }
+    Ok(())
+}
+
 pub struct PreparedInput {
     pub packet: hx_interpret::Packet,
     pub manifest: serde_json::Value,
@@ -474,56 +528,26 @@ pub async fn prepare_input_with_policy(
         .partition(|e| e.kind.ends_with(":media.still"));
     evidence.extend(crate::ocr::derived_evidence_for_sources(store, &stills).await?);
     let broker = crate::mcp::Broker::new(store.clone(), disclosure.clone(), sensitive, w);
-    let prior = broker.prior_context(w.start).await?;
-    let prior_ctx = broker.continuable_prior_context(w.start).await?;
-    let entities: Vec<String> = prior["entities"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(ToString::to_string)
-        .collect();
-    let open_tasks: Vec<hx_interpret::Task> = prior["revisions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(1)
-        .flat_map(|r| r["tasks"].as_array().into_iter().flatten())
-        .filter_map(|v| serde_json::from_value::<hx_interpret::Task>(v.clone()).ok())
-        .filter(|t| t.open)
-        .collect();
+    let assertions = broker.prior_entities(w.start).await?;
+    let entities: Vec<String> = assertions.iter().map(ToString::to_string).collect();
+    let prior_ctx = broker.recent_context(w.start, true).await?;
+    let projects = broker.project_memory(w.start).await?;
     let evidence_ids: std::collections::HashSet<_> = evidence.iter().map(|e| e.id).collect();
-    let mut namespaces: std::collections::BTreeSet<String> = observations
-        .iter()
-        .filter(|o| evidence_ids.contains(&o.id))
-        .map(|o| o.envelope.connector_instance.to_string())
-        .collect();
-    // Include every provenance namespace used by prior context, even outside this window.
-    for id in prior["entities"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .chain(prior["revisions"].as_array().into_iter().flatten())
-        .flat_map(|v| v["evidence"].as_array().into_iter().flatten())
-        .filter_map(serde_json::Value::as_i64)
-    {
-        if let Some(v) = store.evidence(id).await?
-            && let Some(ns) = v["envelope"]["connector_instance"].as_str()
-        {
-            namespaces.insert(ns.to_owned());
-        }
+    // Derived OCR IDs refer to stills, not observations with the same ID.
+    // Resolve them and inherited entity citations through the source lineage.
+    let mut inputs = evidence_ids.clone();
+    inputs.extend(
+        assertions
+            .iter()
+            .flat_map(|v| v["evidence"].as_array().into_iter().flatten())
+            .filter_map(serde_json::Value::as_i64),
+    );
+    let inputs: Vec<_> = inputs.into_iter().collect();
+    let resolved = store.source_namespaces(&inputs, None).await?;
+    if resolved.len() != inputs.len() {
+        return Err(Deferred::InputChanged.into());
     }
-    for revision in prior["revisions"].as_array().into_iter().flatten() {
-        namespaces.extend(
-            revision["input_namespaces"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_owned),
-        );
-    }
-    namespaces.extend(prior_ctx.input_namespaces.iter().cloned());
-    let namespaces: Vec<String> = namespaces.into_iter().collect();
+    let mut namespaces: std::collections::BTreeSet<_> = resolved.into_iter().collect();
     // Compile only the public evidence projection: captured strings never bypass egress policy.
     let safe_observations: Vec<_> = observations
         .into_iter()
@@ -531,29 +555,27 @@ pub async fn prepare_input_with_policy(
         .collect();
     let mut safe_timeline = hx_compile::compile(&safe_observations, expanded);
     safe_timeline.window = w;
-    let mut packet = hx_interpret::build_packet_with_prior(
+    let mut packet = hx_interpret::build_packet_with_budget_prior_and_projects(
         &safe_timeline,
         &evidence,
         &entities,
-        &open_tasks,
+        &prior_ctx.open_tasks,
         &prior_ctx.continuable_episodes,
+        &projects.labels,
+        hx_interpret::PacketBudget::default(),
     );
     packet.window = w;
     let timeline_hash = store
         .compiled_timeline_hash(w, generation)
         .await?
         .ok_or(Deferred::InputChanged)?;
-    let mut prior_revision_ids: std::collections::BTreeSet<i64> = prior["revisions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(1)
-        .filter(|_| !packet.open_tasks.is_empty())
-        .filter_map(|r| r["revision_id"].as_i64())
-        .collect();
-    if !packet.prior_episodes.is_empty() {
+    let (mut prior_revision_ids, project_namespaces) = projects.inputs(packet.known_projects.len());
+    namespaces.extend(project_namespaces);
+    if !packet.prior_episodes.is_empty() || !packet.open_tasks.is_empty() {
         prior_revision_ids.extend(prior_ctx.prior_revision_ids);
+        namespaces.extend(prior_ctx.input_namespaces);
     }
+    let namespaces: Vec<String> = namespaces.into_iter().collect();
     let prior_revision_ids: Vec<i64> = prior_revision_ids.into_iter().collect();
     let mut manifest = json!({"window":w,"timeline_hash":timeline_hash,"overlap_window":expanded,"input_generation":generation,"compiler_version":hx_compile::COMPILER_VERSION,"normalizer_version":"normalize/v1","prompt_version":hx_interpret::PROMPT_VERSION,"provider":provider_name,"sensitive_egress":sensitive,"disclosure_policy":{"version":POLICY_VERSION,"digest":disclosure.digest(),"policy":disclosure},"packet":packet,"input_namespaces":namespaces,"prior_revision_ids":prior_revision_ids});
     packet.input_digest = hx_store::hash(&serde_json::to_vec(&manifest)?);
@@ -745,19 +767,9 @@ pub(crate) async fn interpretation_guard(
 pub(crate) fn manifest_identity(manifest: &serde_json::Value) -> serde_json::Value {
     json!({"input_generation":manifest["input_generation"],
         "prompt_version":manifest["prompt_version"],"provider":manifest["provider"],
+        "known_projects":manifest["packet"]["known_projects"],
         "sensitive_egress":manifest["sensitive_egress"],
         "disclosure_policy":{"digest":manifest["disclosure_policy"]["digest"]}})
-}
-
-pub(crate) async fn revision_exists(
-    store: &Store,
-    window: Interval,
-    generation: i64,
-    identity: &serde_json::Value,
-) -> Result<bool> {
-    store
-        .revision_exists(window.start, generation, identity)
-        .await
 }
 
 // Recheck after preparing input: ingest/OCR may have raced the queue readiness

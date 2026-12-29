@@ -172,6 +172,142 @@ async fn withdrawal_invalidates_consumers_of_older_revisions_without_buying() ->
     Ok(())
 }
 #[tokio::test]
+async fn finishing_empty_withdraws_context_but_keeps_revision_history() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::create(dir.path()).await?;
+    let w = hx_store::window_at(Utc::now() - Duration::days(30));
+    let g = store.generation(w).await?;
+    let identity = json!({"input_generation":g,"provider":"synthetic"});
+    let prior = json!({
+        "episodes":[{"intervals":[{"start":w.start,"end":w.end - Duration::minutes(10)}]}],
+        "input_manifest":identity,
+    });
+    let (id, _) = store.publish_revision(w, g, prior.clone()).await?;
+    let near = hx_store::window_at(w.end + Duration::hours(15));
+    let far = hx_store::window_at(w.end + Duration::hours(16));
+    let consumer = json!({"input_manifest":{"prior_revision_ids":[id]}});
+    let gn = store.generation(near).await?;
+    let gf = store.generation(far).await?;
+    store.publish_revision(near, gn, consumer.clone()).await?;
+    store.publish_revision(far, gf, consumer).await?;
+
+    assert!(!store.finish_empty(w, g + 1).await?);
+    assert_eq!(
+        store.interpretation_state(w).await?.canonical_revision,
+        Some(id)
+    );
+    assert!(store.revision_exists(w.start, g, &identity).await?);
+    assert!(store.finish_empty(w, g).await?);
+    assert_eq!(
+        store.interpretation_state(w).await?.canonical_revision,
+        None
+    );
+    let saved: serde_json::Value =
+        sqlx::query_scalar("SELECT interpretation FROM revisions WHERE id=$1")
+            .bind(id)
+            .fetch_one(&store.pool)
+            .await?;
+    assert_eq!(saved, prior);
+    assert!(store.finish_empty(w, g).await?); // Retrying must not invalidate twice.
+    assert_eq!(
+        store.generation(near).await?,
+        gn + 1,
+        "recorded dependencies matter even outside the episode continuation cutoff"
+    );
+    assert_eq!(store.generation(far).await?, gf);
+    assert!(!store.revision_exists(w.start, g, &identity).await?);
+
+    assert!(store.publish_revision(w, g, prior).await?.1);
+    assert!(store.revision_exists(w.start, g, &identity).await?);
+    let empty: Option<i64> =
+        sqlx::query_scalar("SELECT empty_generation FROM windows WHERE start_at=$1")
+            .bind(hx_store::Ts::from(w.start))
+            .fetch_one(&store.pool)
+            .await?;
+    assert_eq!(empty, None);
+    Ok(())
+}
+#[tokio::test]
+async fn project_changes_and_withdrawals_stale_only_recorded_consumers_at_any_distance()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::create(dir.path()).await?;
+    let prior = hx_store::window_at(Utc::now() - Duration::days(180));
+    let generation = store.generation(prior).await?;
+    let version = |project: &str| json!({"episodes":[{"project":project},{"project":"\t"}]});
+    let (id, _) = store
+        .publish_revision(prior, generation, version("Alpha"))
+        .await?;
+    let far = hx_store::window_at(prior.end + Duration::days(150));
+    let near = hx_store::window_at(prior.end);
+    let unrelated = hx_store::window_at(far.end);
+    for (window, ids) in [(near, vec![id]), (far, vec![id]), (unrelated, vec![])] {
+        let g = store.generation(window).await?;
+        store
+            .publish_revision(
+                window,
+                g,
+                json!({"input_manifest":{"prior_revision_ids":ids}}),
+            )
+            .await?;
+    }
+    let initial = store.generation(far).await?;
+    let other = store.generation(unrelated).await?;
+    store
+        .publish_revision(
+            prior,
+            generation,
+            json!({"episodes":[{"project":"Alpha"},{"project":" Alpha "}]}),
+        )
+        .await?;
+    assert_eq!(store.generation(far).await?, initial);
+    store
+        .publish_revision(prior, generation, version("Beta"))
+        .await?;
+    assert_eq!(store.generation(near).await?, initial + 1);
+    assert_eq!(store.generation(far).await?, initial + 1);
+    assert!(store.finish_empty(prior, generation).await?);
+    assert!(store.finish_empty(prior, generation).await?);
+    assert_eq!(store.generation(far).await?, initial + 2);
+    assert_eq!(store.generation(unrelated).await?, other);
+    assert!(store.project_candidates(far.start, None).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_invalidation_tracks_first_spelling_and_label_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::create(dir.path()).await?;
+    let prior = hx_store::window_at(Utc::now() - Duration::days(180));
+    let generation = store.generation(prior).await?;
+    let projects =
+        |names: [&str; 3]| json!({"episodes":names.map(|project| json!({"project":project}))});
+    let (id, _) = store
+        .publish_revision(prior, generation, projects(["Alpha", "ALPHA", "Beta"]))
+        .await?;
+    let far = hx_store::window_at(prior.end + Duration::days(150));
+    let initial = store.generation(far).await?;
+    store
+        .publish_revision(
+            far,
+            initial,
+            json!({"input_manifest":{"prior_revision_ids":[id]}}),
+        )
+        .await?;
+    for (names, delta) in [
+        (["Alpha", "Beta", "alpha"], 0),
+        (["alpha", "Alpha", "Beta"], 1),
+        (["Beta", "alpha", "Alpha"], 2),
+    ] {
+        store
+            .publish_revision(prior, generation, projects(names))
+            .await?;
+        assert_eq!(store.generation(far).await?, initial + delta, "{names:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn publication_invalidation_stays_within_sixteen_hours() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = Store::create(dir.path()).await?;

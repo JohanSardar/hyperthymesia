@@ -2917,6 +2917,7 @@ async fn source_on_again_queues_nothing_and_keeps_history() {
 struct SwitchSourceOff {
     store: Store,
     id: String,
+    needs_repair: bool,
     calls: std::sync::atomic::AtomicUsize,
 }
 impl hx_interpret::Provider for SwitchSourceOff {
@@ -2936,6 +2937,9 @@ impl hx_interpret::Provider for SwitchSourceOff {
             .0,
             200
         );
+        if self.needs_repair {
+            return Ok("invalid JSON".into());
+        }
         Ok(
             json!({"episodes":[],"tasks":[],"summary":"Synthetic uncited source input"})
                 .to_string(),
@@ -2968,6 +2972,15 @@ async fn ingest_source(store: &Store, connector: &str, w: Interval) -> i64 {
 }
 #[tokio::test]
 async fn source_off_during_run_defers_publication_and_next_start_is_free() {
+    check_source_off_during_run(false).await;
+}
+
+#[tokio::test]
+async fn source_off_before_parse_repair_prevents_a_second_send() {
+    check_source_off_during_run(true).await;
+}
+
+async fn check_source_off_during_run(needs_repair: bool) {
     let f = Fixture::new().await;
     let source = f
         .store
@@ -2977,6 +2990,7 @@ async fn source_off_during_run_defers_publication_and_next_start_is_free() {
     let w = window();
     ingest_source(&f.store, &source.connector_instance, w).await;
     let provider = SwitchSourceOff {
+        needs_repair,
         store: f.store.clone(),
         id: source.id,
         calls: Default::default(),

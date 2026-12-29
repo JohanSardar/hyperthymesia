@@ -208,12 +208,38 @@ pub fn build_packet_with_budget_and_prior(
     prior_episodes: &[PriorEpisode],
     budget: PacketBudget,
 ) -> Packet {
+    build_packet_with_budget_prior_and_projects(
+        timeline,
+        evidence,
+        entities,
+        open_tasks,
+        prior_episodes,
+        &[],
+        budget,
+    )
+}
+
+/// Projects are egress-cleared context, ordered from most to least useful.
+pub fn build_packet_with_budget_prior_and_projects(
+    timeline: &Timeline,
+    evidence: &[EvidenceItem],
+    entities: &[String],
+    open_tasks: &[Task],
+    prior_episodes: &[PriorEpisode],
+    known_projects: &[String],
+    budget: PacketBudget,
+) -> Packet {
     let limit = budget.max_chars.max(4096);
-    let canonical_inputs = if prior_episodes.is_empty() {
-        serde_json::json!({"timeline": timeline, "evidence": evidence, "entities": entities, "open_tasks": open_tasks, "prompt_version": PROMPT_VERSION, "budget": budget})
-    } else {
-        serde_json::json!({"timeline": timeline, "evidence": evidence, "entities": entities, "open_tasks": open_tasks, "prior_episodes": prior_episodes, "prompt_version": PROMPT_VERSION, "budget": budget})
-    };
+    let mut canonical_inputs = serde_json::json!({
+        "timeline": timeline, "evidence": evidence, "entities": entities,
+        "open_tasks": open_tasks, "prompt_version": PROMPT_VERSION, "budget": budget
+    });
+    if !prior_episodes.is_empty() {
+        canonical_inputs["prior_episodes"] = serde_json::json!(prior_episodes);
+    }
+    if !known_projects.is_empty() {
+        canonical_inputs["known_projects"] = serde_json::json!(known_projects);
+    }
     let mut fallback = BTreeMap::new();
     for lane in &timeline.lanes {
         for span in &lane.intervals {
@@ -484,6 +510,7 @@ pub fn build_packet_with_budget_and_prior(
         timeline_text: String::new(),
         evidence,
         entities: entities.iter().take(64).map(|s| bounded(s, 512)).collect(),
+        known_projects: known_projects.to_vec(),
         open_tasks: open_tasks
             .iter()
             .take(64)
@@ -546,11 +573,26 @@ pub fn build_packet_with_budget_and_prior(
     packet.input_digest = hex::encode(Sha256::digest(
         serde_json::to_vec(&canonical_inputs).expect("inputs serialize"),
     ));
-    while serde_json::to_vec(&packet)
-        .expect("packet serializes")
-        .len()
-        > limit
-    {
+    loop {
+        let size = serde_json::to_vec(&packet)
+            .expect("packet serializes")
+            .len();
+        if size <= limit {
+            break;
+        }
+        if !packet.known_projects.is_empty() {
+            // Drop a whole suffix without reserializing the packet for every name.
+            let mut excess = size - limit;
+            while excess > 0
+                && let Some(project) = packet.known_projects.pop()
+            {
+                let bytes = serde_json::to_vec(&project)
+                    .expect("project serializes")
+                    .len();
+                excess = excess.saturating_sub(bytes + 1); // JSON string and comma
+            }
+            continue;
+        }
         if packet.open_tasks.pop().is_some()
             || packet.entities.pop().is_some()
             || packet.prior_episodes.pop().is_some()

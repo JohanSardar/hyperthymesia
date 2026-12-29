@@ -5,11 +5,11 @@ use crate::{
     processing::SensitiveEgress,
 };
 use anyhow::{Context, Result, ensure};
-use hx_interpret::Interpretation;
+use hx_interpret::{ContinuationRecord, Interpretation};
 use hx_schema::Interval;
 use hx_store::Store;
 use serde_json::{Value, json};
-use std::{path::PathBuf, time::Duration};
+use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 use tokio::io::AsyncReadExt;
 
 pub const PROMPT_VERSION: &str = "hx-replica/v12";
@@ -913,6 +913,20 @@ pub async fn run(config: &Config, broker: &Broker, instruction: &str) -> Result<
     .await
     .context("fx run timeout")?
 }
+/// Each turn can resend the original prompt and the previous answer, which
+/// may incorporate any source returned by a tool since the last launch.
+async fn check_prompt_grants(broker: &Broker) -> Result<()> {
+    let inputs: Vec<_> = broker
+        .audit
+        .lock()
+        .await
+        .input_namespaces
+        .iter()
+        .cloned()
+        .collect();
+    crate::processing::ensure_source_grants(&broker.store, &inputs).await
+}
+
 async fn run_limited(
     config: &Config,
     selection: &Selection,
@@ -1065,6 +1079,7 @@ async fn run_limited(
     if !selection.effort.is_empty() {
         cmd.args(["--effort", &selection.effort]);
     }
+    check_prompt_grants(broker).await?;
     // Dropping output kills the child (kill_on_drop), including an fx process
     // waiting on a broker response or retrying after a denied tool call.
     let response = tokio::select! {
@@ -1225,6 +1240,7 @@ async fn run_claude_limited(
     if !selection.effort.is_empty() {
         cmd.args(["--effort", &selection.effort]);
     }
+    check_prompt_grants(broker).await?;
     let response = tokio::select! {
         response = output(cmd, instruction, config.timeout) => response,
         _ = broker.cancelled() => Err(hx_jobs::Deferred::InputChanged.into()),
@@ -1296,6 +1312,31 @@ pub async fn interpret_window(
     interpret_window_with_settle(store, window, output_key, config, false).await
 }
 
+/// Final decisions take precedence over tool attempts. An accepted join that
+/// later disappeared still needs an outcome, unlike a refused-only draft.
+fn consolidate_continuations(
+    repaired: &mut Interpretation,
+    lost: Vec<ContinuationRecord>,
+    mut refused: Vec<ContinuationRecord>,
+) {
+    let pair = |c: &ContinuationRecord| (c.episode_id.clone(), c.prior_episode_id.clone());
+    let mut seen: BTreeSet<_> = repaired.continuations.iter().map(pair).collect();
+    seen.extend(
+        repaired
+            .episodes
+            .iter()
+            .filter_map(|ep| Some((ep.id.clone(), ep.continues_episode_id.clone()?))),
+    );
+    repaired
+        .continuations
+        .extend(lost.into_iter().filter(|c| seen.insert(pair(c))));
+
+    let surviving_ids: BTreeSet<_> = repaired.episodes.iter().map(|ep| ep.id.as_str()).collect();
+    refused.reverse();
+    refused.retain(|c| surviving_ids.contains(c.episode_id.as_str()) && seen.insert(pair(c)));
+    repaired.continuations.extend(refused.into_iter().rev());
+}
+
 /// The caller has already admitted the window under its replay policy.
 pub(crate) async fn interpret_window_with_settle(
     store: &Store,
@@ -1315,18 +1356,21 @@ pub(crate) async fn interpret_window_with_settle(
     let sensitive = SensitiveEgress::from_env();
     let identity = selection.identity(generation, &policy, sensitive);
     let mut broker = Broker::new(store.clone(), policy.clone(), sensitive, window).for_generation(generation);
-    let digest = broker.digest().await?;
-    // Recompute each prior run's add-ons only for its recorded source inputs.
+    // A previously unseen project can appear without changing this generation.
+    // Scan once for identity and reuse the authorized sources if we need to run.
+    let projects = broker.project_memory(window.start).await?;
+    let known_projects = (!projects.labels.is_empty()).then(|| json!(projects.labels));
+    // Recompute the canonical run's add-ons only for its recorded source inputs.
     // Missing legacy add-ons mean [], so unrelated windows keep their identity.
-    let manifests: Vec<Value> = sqlx::query_scalar("SELECT interpretation->'input_manifest' FROM revisions WHERE start_at=$1 AND input_generation=$2 AND json_type(interpretation,'$.input_manifest')='object'")
-        .bind(hx_store::Ts::from(window.start)).bind(generation).fetch_all(&store.pool).await?;
+    // Checking only the current canonical revision ensures a window withdrawn by
+    // finish_empty can still be replayed at the same generation.
     let prompt_hash = hx_store::hash(PROMPT.as_bytes());
-    for manifest in manifests {
-        // Earlier manifests may only have a version. When the stored hash
-        // is available, a changed prompt is a different model input.
-        if manifest["prompt_sha256"].as_str().is_some_and(|hash| hash != prompt_hash) {
-            continue;
-        }
+    if let Some(manifest) = store.canonical_manifest(window.start, generation).await?
+        && manifest.get("known_projects") == known_projects.as_ref()
+        && !manifest["prompt_sha256"]
+            .as_str()
+            .is_some_and(|hash| hash != prompt_hash)
+    {
         let namespaces: Vec<String> = serde_json::from_value(manifest["input_namespaces"].clone()).unwrap_or_default();
         let expected = serde_json::to_value(crate::setup::active_addons(store, &namespaces).await?)?;
         let stored = manifest.get("source_addons").cloned().unwrap_or(json!([]));
@@ -1343,15 +1387,13 @@ pub(crate) async fn interpret_window_with_settle(
             return Ok(false);
         }
     }
-    let prior = broker.continuable_prior_context(window.start).await?;
-    let has_prior_prompt = !prior.continuable_episodes.is_empty() || !prior.open_tasks.is_empty();
+    let digest = broker.digest().await?;
+    let prior = broker.context_with_projects(window.start, projects).await?;
+    let has_prior_prompt = known_projects.is_some() || !prior.continuable_episodes.is_empty() || !prior.open_tasks.is_empty();
     if has_prior_prompt {
-        broker
-            .audit
-            .lock()
-            .await
-            .input_namespaces
-            .extend(prior.input_namespaces.iter().cloned());
+        let mut audit = broker.audit.lock().await;
+        audit.input_namespaces.extend(prior.input_namespaces.iter().cloned());
+        audit.prior_revision_ids.extend(prior.prior_revision_ids.iter().copied());
     }
     let digest_namespaces: Vec<String> = broker.audit.lock().await.input_namespaces.iter().cloned().collect();
     let addons = broker.addon_context(&digest_namespaces).await?;
@@ -1375,13 +1417,26 @@ pub(crate) async fn interpret_window_with_settle(
             serde_json::to_string(&json!({
                 "continuable_episodes": prior.continuable_episodes,
                 "open_tasks": prior.open_tasks,
+                "known_projects": prior.known_projects,
             }))?
         )
     } else {
         String::new()
     };
+    let local_time = store
+        .owner_utc_offset_at(window.end)
+        .await?
+        .and_then(|minutes| chrono::FixedOffset::east_opt(minutes * 60))
+        .map(|zone| {
+            format!(
+                "For the owner this window is {} to {} (UTC{zone}). ",
+                window.start.with_timezone(&zone).format("%A, %B %-d, %-I:%M %p"),
+                window.end.with_timezone(&zone).format("%-I:%M %p"),
+            )
+        })
+        .unwrap_or_default();
     let goal = format!(
-        "Reconstruct {} to {}. The digest below covers the whole 30-minute window; every id in it is citable evidence. \
+        "Reconstruct {} to {}. {local_time}The digest below covers the whole 30-minute window; every id in it is citable evidence. \
          Look up whatever the digest leaves unclear with the stored Hyperthymesia MCP tools, including list_sources to discover connected sources even when they have no stored records. \
          You may also use up to {} source calls through live_lookup or source_bash for relevant context. \
          Use the owner's source description to choose its endpoint or CLI; use {{{{key}}}} templates or $SOURCE_KEY, never credential values. \
@@ -1430,7 +1485,7 @@ pub(crate) async fn interpret_window_with_settle(
         let response = match result {
             Ok(response) => response,
             Err(error) => {
-                if best.is_some() {
+                if best.is_some() && !matches!(error.downcast_ref::<hx_jobs::Deferred>(), Some(hx_jobs::Deferred::InputChanged)) {
                     break;
                 }
                 return Err(error);
@@ -1519,11 +1574,14 @@ pub(crate) async fn interpret_window_with_settle(
         // Validate only actual tool-returned evidence, without packet selection's sampling.
         packet.evidence = evidence;
         packet.prior_episodes = prior.continuable_episodes.clone();
-        packet.input_digest = hx_store::hash(&serde_json::to_vec(
-            &json!({"window":window,"generation":generation,"calls":broker.audit.lock().await.calls,"policy":policy.digest()}),
-        )?);
-        let boundary_timeline = broker
-            .boundary_timeline(Interval {
+        packet.known_projects = prior.known_projects.clone();
+        let mut digest_inputs = json!({"window":window,"generation":generation,"calls":broker.audit.lock().await.calls,"policy":policy.digest()});
+        if let Some(projects) = &known_projects {
+            digest_inputs["known_projects"] = projects.clone();
+        }
+        packet.input_digest = hx_store::hash(&serde_json::to_vec(&digest_inputs)?);
+        let (boundary_timeline, phone) = broker
+            .boundary_context(Interval {
                 start: window.start - hx_store::WINDOW_DURATION,
                 end: window.end,
             })
@@ -1573,10 +1631,11 @@ pub(crate) async fn interpret_window_with_settle(
                     let mut failures = hx_interpret::check(&value, &packet);
                     let mut repaired = value.clone();
                     hx_interpret::check_and_repair(&mut repaired, &packet);
-                    let boundary_failures = hx_interpret::enforce_boundary_continuity(
+                    let boundary_failures = hx_interpret::enforce_boundary_continuity_with_support(
                         &mut repaired,
                         &prior.continuable_episodes,
                         &boundary_timeline,
+                        Some(&phone),
                     );
                     failures.extend(boundary_failures);
                     let fallen: Vec<(String, String)> = active
@@ -1655,8 +1714,7 @@ pub(crate) async fn interpret_window_with_settle(
                         c.reason.as_deref().unwrap_or("the join did not hold")
                     )}))
                     .collect();
-                repaired.continuations.extend(refused);
-                repaired.continuations.extend(lost);
+                consolidate_continuations(&mut repaired, lost, refused);
                 if let Some(response) = responses.last_mut() {
                     response["check_failures"] = serde_json::to_value(&failures)?;
                 }
@@ -1711,8 +1769,11 @@ pub(crate) async fn interpret_window_with_settle(
     .await?
     .ok_or(hx_jobs::Deferred::InputChanged)?;
     value["input_manifest"] = selection.input_manifest(window, &timeline_hash, generation, &policy, sensitive, &namespaces);
-    if has_prior_prompt && !prior.prior_revision_ids.is_empty() {
-        value["input_manifest"]["prior_revision_ids"] = json!(prior.prior_revision_ids);
+    if let Some(projects) = known_projects {
+        value["input_manifest"]["known_projects"] = projects;
+    }
+    if !audit.prior_revision_ids.is_empty() {
+        value["input_manifest"]["prior_revision_ids"] = json!(audit.prior_revision_ids);
     }
     let source_addons = json!(audit.source_addons.values().flatten().collect::<Vec<_>>());
     ensure!(source_addons == serde_json::to_value(crate::setup::active_addons(store, &namespaces).await?)?, "source add-ons changed during run");

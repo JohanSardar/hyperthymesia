@@ -123,6 +123,21 @@ async fn live_ids_share_allocator_without_changing_window_work() -> Result<()> {
     let resolved = store.evidence(live).await?.unwrap();
     assert_eq!(resolved["envelope"], envelope);
     assert_eq!(resolved["sensitivity"], "restricted");
+    let ids = [event, ocr, live, other_run, fresh, ocr, 9999];
+    let batch: std::collections::BTreeMap<_, _> = store
+        .historical_sources(&ids)
+        .await?
+        .into_iter()
+        .map(|record| (record.id, record.envelope))
+        .collect();
+    assert_eq!(batch.len(), 5);
+    assert_eq!(batch[&event], batch[&ocr]);
+    assert_eq!(batch[&live], envelope);
+    assert_eq!(batch[&other_run], envelope);
+    assert_eq!(store.source_namespaces(&ids, None).await?.len(), 5);
+    let mut scoped = store.source_namespaces(&ids, Some(token)).await?;
+    scoped.sort();
+    assert_eq!(scoped, ["source:synthetic", "synthetic:", "synthetic:"]);
     assert_eq!(store.source_envelope(live).await?, Some(envelope));
     assert_eq!(
         store.source_namespace(live).await?.as_deref(),

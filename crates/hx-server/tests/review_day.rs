@@ -136,3 +136,28 @@ async fn s2_day_index_matches_past_local_day_across_dst() {
         "buckets must carry the exact UTC time, not a day made with one offset"
     );
 }
+
+#[tokio::test]
+async fn raw_find_checks_citations_missing_from_legacy_namespace_lists() {
+    let scratch = tempfile::tempdir().unwrap();
+    let store = Store::create(scratch.path()).await.unwrap();
+    let at = Utc.with_ymd_and_hms(2026, 1, 2, 12, 0, 0).unwrap();
+    let window = hx_store::window_at(at);
+    seed(&store, vec![event("test:mac2", "foreign", at)]).await;
+    let id = store.observations(window, true).await.unwrap()[0].id;
+    store.publish_revision_manifest(window,store.generation(window).await.unwrap(),
+        json!({"summary":"LegacyProject","episodes":[{"project":"LegacyProject","claims":[{"outcome_evidence":[id]}]}]}),
+        "legacy",&["test:mac".into()]).await.unwrap();
+    for (name, prefix, expected) in [("both", "test:", 1), ("limited", "test:mac", 0)] {
+        let token = store
+            .create_token(name, vec![prefix.into()], vec!["read_raw".into()])
+            .await
+            .unwrap();
+        let response = get(&store, &token, "/v1/find?q=LegacyProject").await;
+        assert_eq!(
+            response["entries"].as_array().unwrap().len(),
+            expected,
+            "{name}"
+        );
+    }
+}

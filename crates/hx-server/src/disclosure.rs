@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use hx_schema::{Envelope, Sensitivity};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const POLICY_VERSION: &str = "hx-disclosure/v1";
 
@@ -196,15 +196,69 @@ pub async fn revision_disclosable(
     policy: &DisclosurePolicy,
     sensitive: crate::processing::SensitiveEgress,
 ) -> Result<bool> {
-    if value["input_manifest"]["disclosure_policy"]["digest"] != policy.digest()
-        || value["input_manifest"]["sensitive_egress"] != serde_json::json!(sensitive)
-        || input_namespaces(value)
-            .any(|ns| ns.starts_with("source:") && !policy.source_grants.contains(ns))
-    {
-        return Ok(false);
+    Ok(
+        !disclosed_inputs(store, policy, sensitive, [(0, value, &[][..])])
+            .await?
+            .is_empty(),
+    )
+}
+
+/// Authorize a page in one evidence read. Both recorded input sets can be
+/// incomplete, so every citation must also resolve to a visible source.
+pub(crate) async fn disclosed_inputs<'a>(
+    store: &hx_store::Store,
+    policy: &DisclosurePolicy,
+    sensitive: crate::processing::SensitiveEgress,
+    rows: impl IntoIterator<Item = (i64, &'a serde_json::Value, &'a [String])>,
+) -> Result<BTreeMap<i64, Vec<String>>> {
+    let digest = policy.digest();
+    let egress = serde_json::json!(sensitive);
+    let mut candidates = Vec::new();
+    let mut cited = BTreeSet::new();
+    for (id, value, stored) in rows {
+        let manifest = &value["input_manifest"];
+        if manifest["disclosure_policy"]["digest"] != digest
+            || manifest["sensitive_egress"] != egress
+        {
+            continue;
+        }
+        let inputs: BTreeSet<_> = stored
+            .iter()
+            .map(String::as_str)
+            .chain(input_namespaces(value))
+            .collect();
+        if inputs.iter().any(|ns| {
+            ns.starts_with("source:")
+                && (sensitive == crate::processing::SensitiveEgress::Redact
+                    || !policy.source_grants.contains(*ns))
+        }) {
+            continue;
+        }
+        let ids = crate::mcp::revision_evidence(value);
+        // Keep the per-revision limit, not a limit on the page's union.
+        if ids.len() <= 2000 {
+            cited.extend(ids.iter().copied());
+            candidates.push((id, inputs, ids));
+        }
     }
-    let ids = crate::mcp::revision_evidence(value);
-    Ok(ids.is_empty() || crate::mcp::owner_allowed_ids(store, policy, sensitive, &ids).await?)
+    let sources = crate::mcp::visible_sources(
+        store,
+        policy,
+        sensitive,
+        &cited.into_iter().collect::<Vec<_>>(),
+    )
+    .await?;
+    let mut allowed = BTreeMap::new();
+    'revision: for (id, mut inputs, ids) in candidates {
+        for citation in ids {
+            let Some(namespace) = sources.get(&citation) else {
+                continue 'revision;
+            };
+            inputs.insert(namespace.as_str());
+        }
+        allowed.insert(id, inputs.into_iter().map(str::to_owned).collect());
+    }
+    Ok(allowed)
 }
 pub(crate) fn input_namespaces(value: &serde_json::Value) -> impl Iterator<Item = &str> {
     value["input_manifest"]["input_namespaces"]

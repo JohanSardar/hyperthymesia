@@ -2,6 +2,7 @@ import { CalendarDays } from "lucide-react"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { Link, useSearchParams } from "react-router"
 import { useCitations } from "../day/citations"
+import { EpisodeTags } from "../day/episode-tags"
 import { Highlight, kindInfo } from "../day/record"
 import { clock, dayKey, dayName, timeRange, todayKey } from "../lib/day"
 import { dayApi, type EntryHit, type FindResponse, type RecordHit } from "../server/day"
@@ -49,6 +50,7 @@ function EntryResult({ hit, terms }: { hit: EntryHit; terms: string[] }) {
           <Badge>{entryWords[hit.kind]}</Badge>
           <Highlight text={hit.title} terms={terms} />
         </span>
+        {hit.kind === "episode" && <EpisodeTags project={hit.project} apps={hit.apps} terms={terms} />}
         {hit.description && hit.description !== hit.title && (
           <span className="result-snippet">
             <Highlight text={hit.description} terms={terms} />

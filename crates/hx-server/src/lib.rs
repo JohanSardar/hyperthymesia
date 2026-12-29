@@ -481,7 +481,11 @@ pub(crate) fn merge_revision_values(
     revisions: &[(i64, Value)],
     timeline: Option<&hx_compile::Timeline>,
 ) -> hx_interpret::MergedTimeline {
-    let slices: Vec<hx_interpret::RevisionSlice> = revisions
+    hx_interpret::merge_revisions(&revision_slices(revisions), timeline)
+}
+
+fn revision_slices(revisions: &[(i64, Value)]) -> Vec<hx_interpret::RevisionSlice> {
+    revisions
         .iter()
         .filter_map(|(id, interp)| {
             serde_json::from_value::<hx_interpret::Interpretation>(interp.clone())
@@ -491,8 +495,7 @@ pub(crate) fn merge_revision_values(
                     interpretation,
                 })
         })
-        .collect();
-    hx_interpret::merge_revisions(&slices, timeline)
+        .collect()
 }
 
 fn has_continuation(interpretation: &Value) -> bool {
@@ -528,135 +531,181 @@ fn continues_any_of(interpretation: &Value, prev_rev_id: i64, prev_interp: &Valu
         })
 }
 
+async fn load_merge_boundary(
+    store: &Store,
+    token: Option<&Token>,
+    range: Interval,
+) -> anyhow::Result<(hx_compile::Timeline, hx_interpret::PhoneBoundarySupport)> {
+    let obs: Vec<_> = store
+        .observations(range, true)
+        .await?
+        .into_iter()
+        .filter(|o| token.is_none_or(|t| t.allows(o.envelope.connector_instance.as_str())))
+        .collect();
+    Ok((
+        hx_compile::compile(&obs, range),
+        hx_interpret::PhoneBoundarySupport::from_observations(&obs),
+    ))
+}
+
+/// Keep the complete provenance with each authorized row, both in the
+/// requested range and as a continuation crosses either boundary.
+pub(crate) async fn authorized_revisions(
+    store: &Store,
+    range: Interval,
+    token: Option<&Token>,
+    disclosure_check: Option<(&DisclosurePolicy, processing::SensitiveEgress)>,
+) -> anyhow::Result<Vec<hx_store::CanonicalRevision>> {
+    let owner_prefixes = [String::new()];
+    let prefixes: &[String] = token.map_or(&owner_prefixes, |t| t.prefixes.as_slice());
+    let mut rows = store
+        .canonical_revisions(range.start, range.end, prefixes)
+        .await?;
+    if let Some((policy, sensitive)) = disclosure_check {
+        // A search may cover the entire history. Bound the evidence working set.
+        let mut allowed = std::collections::BTreeMap::new();
+        for page in rows.chunks(Store::REVISION_PAGE) {
+            allowed.extend(
+                disclosure::disclosed_inputs(
+                    store,
+                    policy,
+                    sensitive,
+                    page.iter()
+                        .map(|row| (row.id, &row.interpretation, row.input_namespaces.as_slice())),
+                )
+                .await?,
+            );
+        }
+        rows.retain_mut(|row| {
+            let Some(namespaces) = allowed.remove(&row.id) else {
+                return false;
+            };
+            row.input_namespaces = namespaces;
+            true
+        });
+    }
+    // Raw readers bypass model egress rules, but a scoped token still needs
+    // the actual citation origins when legacy provenance is incomplete.
+    if disclosure_check.is_none() && token.is_some_and(|t| !t.allows("")) {
+        let mut unresolved = std::collections::BTreeSet::new();
+        for page in rows.chunks_mut(Store::REVISION_PAGE) {
+            let citations: Vec<_> = page
+                .iter()
+                .map(|row| mcp::revision_evidence(&row.interpretation))
+                .collect();
+            let ids: Vec<_> = citations.iter().flatten().copied().collect();
+            let origins: std::collections::BTreeMap<_, _> = store
+                .citation_namespaces(&ids, None)
+                .await?
+                .into_iter()
+                .collect();
+            for (row, ids) in page.iter_mut().zip(citations) {
+                for id in ids {
+                    let Some(ns) = origins.get(&id) else {
+                        unresolved.insert(row.id);
+                        break;
+                    };
+                    row.input_namespaces.push(ns.clone());
+                }
+                row.input_namespaces.sort();
+                row.input_namespaces.dedup();
+            }
+        }
+        rows.retain(|row| !unresolved.contains(&row.id));
+    }
+    if let Some(t) = token {
+        rows.retain(|row| {
+            row.input_namespaces.iter().all(|ns| t.allows(ns))
+                && disclosure::input_namespaces(&row.interpretation).all(|ns| t.allows(ns))
+        });
+    }
+    Ok(rows)
+}
+
 /// Resolve cross-boundary episode continuations across authorized adjacent
 /// 30-minute windows before filtering merged episodes and tasks to `range`.
 /// Returns `(merged_timeline, resolved_chain_namespaces)`.
 pub(crate) async fn merge_revisions_with_chain(
     store: &Store,
-    in_range: &[(i64, Interval, Value)],
+    in_range: Vec<hx_store::CanonicalRevision>,
     range: Interval,
     token: Option<&Token>,
     disclosure_check: Option<(&DisclosurePolicy, processing::SensitiveEgress)>,
-    base_timeline: Option<&hx_compile::Timeline>,
+    base_boundary: Option<(&hx_compile::Timeline, &hx_interpret::PhoneBoundarySupport)>,
 ) -> anyhow::Result<(hx_interpret::MergedTimeline, Vec<String>)> {
     if in_range.is_empty() {
         return Ok((hx_interpret::MergedTimeline::default(), Vec::new()));
     }
-    let owner_prefixes = [String::new()];
-    let prefixes: &[String] = token.map_or(&owner_prefixes, |t| t.prefixes.as_slice());
-
-    let mut chain: Vec<(i64, Interval, Value)> = in_range.to_vec();
-    chain.sort_by_key(|(id, w, _)| (w.start, *id));
-    let mut chain_namespaces = std::collections::BTreeSet::<String>::new();
-    for (_, _, interp) in &chain {
-        chain_namespaces.extend(
-            interp["input_manifest"]["input_namespaces"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned),
-        );
-    }
+    let mut chain = in_range;
+    chain.sort_by_key(|row| (row.start_at, row.id));
 
     // Walk backward while the earliest window in the chain has a continuation.
-    while let Some((_, first_w, first_interp)) = chain.first() {
-        if !has_continuation(first_interp) {
+    while let Some(first) = chain.first() {
+        if !has_continuation(&first.interpretation) {
             break;
         }
-        let prev_start = first_w.start - hx_store::WINDOW_DURATION;
-        let rows = store
-            .canonical_revisions(prev_start, first_w.start, prefixes)
-            .await?;
-        let Some(row) = rows.into_iter().find(|r| r.end_at == first_w.start) else {
+        let previous = Interval {
+            start: first.start_at - hx_store::WINDOW_DURATION,
+            end: first.start_at,
+        };
+        let rows = authorized_revisions(store, previous, token, disclosure_check).await?;
+        let Some(row) = rows.into_iter().find(|r| r.end_at == first.start_at) else {
             break;
         };
-        if let Some(t) = token
-            && row.input_namespaces.iter().any(|n| !t.allows(n))
-        {
+        if !continues_any_of(&first.interpretation, row.id, &row.interpretation) {
             break;
         }
-        if let Some((policy, sensitive)) = disclosure_check
-            && !disclosure::revision_disclosable(store, &row.interpretation, policy, sensitive)
-                .await?
-        {
-            break;
-        }
-        if !continues_any_of(first_interp, row.id, &row.interpretation) {
-            break;
-        }
-        chain_namespaces.extend(row.input_namespaces.iter().cloned());
-        chain.insert(
-            0,
-            (
-                row.id,
-                Interval {
-                    start: row.start_at,
-                    end: row.end_at,
-                },
-                row.interpretation,
-            ),
-        );
+        chain.insert(0, row);
     }
 
     // Walk forward while the next adjacent window continues an episode from the tail.
-    while let Some((last_id, last_w, last_interp)) = chain.last() {
-        let next_end = last_w.end + hx_store::WINDOW_DURATION;
-        let rows = store
-            .canonical_revisions(last_w.end, next_end, prefixes)
-            .await?;
-        let Some(row) = rows.into_iter().find(|r| r.start_at == last_w.end) else {
+    while let Some(last) = chain.last() {
+        let next = Interval {
+            start: last.end_at,
+            end: last.end_at + hx_store::WINDOW_DURATION,
+        };
+        let rows = authorized_revisions(store, next, token, disclosure_check).await?;
+        let Some(row) = rows.into_iter().find(|r| r.start_at == last.end_at) else {
             break;
         };
-        if let Some(t) = token
-            && row.input_namespaces.iter().any(|n| !t.allows(n))
-        {
+        if !continues_any_of(&row.interpretation, last.id, &last.interpretation) {
             break;
         }
-        if let Some((policy, sensitive)) = disclosure_check
-            && !disclosure::revision_disclosable(store, &row.interpretation, policy, sensitive)
-                .await?
-        {
-            break;
-        }
-        if !continues_any_of(&row.interpretation, *last_id, last_interp) {
-            break;
-        }
-        chain_namespaces.extend(row.input_namespaces.iter().cloned());
-        chain.push((
-            row.id,
-            Interval {
-                start: row.start_at,
-                end: row.end_at,
-            },
-            row.interpretation,
-        ));
+        chain.push(row);
     }
 
     let chain_range = Interval {
         start: chain
             .first()
-            .map_or(range.start, |(_, w, _)| w.start.min(range.start)),
+            .map_or(range.start, |row| row.start_at.min(range.start)),
         end: chain
             .last()
-            .map_or(range.end, |(_, w, _)| w.end.max(range.end)),
+            .map_or(range.end, |row| row.end_at.max(range.end)),
     };
-    let expanded_timeline = if chain_range != range || base_timeline.is_none() {
-        let obs: Vec<_> = store
-            .observations(chain_range, true)
-            .await?
-            .into_iter()
-            .filter(|o| token.is_none_or(|t| t.allows(o.envelope.connector_instance.as_str())))
-            .collect();
-        Some(hx_compile::compile(&obs, chain_range))
+    let expanded;
+    let (timeline, phone) = if let Some(base) = base_boundary
+        && chain_range == range
+    {
+        base
     } else {
-        None
+        expanded = load_merge_boundary(store, token, chain_range).await?;
+        (&expanded.0, &expanded.1)
     };
+    let mut chain_namespaces = std::collections::BTreeSet::new();
     let pairs: Vec<(i64, Value)> = chain
         .into_iter()
-        .map(|(id, _, interp)| (id, interp))
+        .map(|row| {
+            chain_namespaces.extend(row.input_namespaces);
+            chain_namespaces
+                .extend(disclosure::input_namespaces(&row.interpretation).map(str::to_owned));
+            (row.id, row.interpretation)
+        })
         .collect();
-    let mut merged = merge_revision_values(&pairs, expanded_timeline.as_ref().or(base_timeline));
+    let mut merged = hx_interpret::merge_revisions_with_support(
+        &revision_slices(&pairs),
+        Some(timeline),
+        Some(phone),
+    );
     merged
         .episodes
         .retain(|ep| ep.intervals.iter().any(|iv| falls_in(iv, &range)));
@@ -711,54 +760,25 @@ pub async fn timeline_value(
     };
     // Prose cannot be selectively redacted: require every namespace and cited
     // record to be visible. The owner's read_raw scope deliberately bypasses disclosure.
-    let rows = store
-        .canonical_revisions(w.start, w.end, &token.prefixes)
-        .await?;
     let mut policy = policy.clone();
     policy.source_grants = store.source_grants().await?;
-    let mut revisions = vec![];
-    let mut merge_inputs = vec![];
-    let mut interpreted = None;
-    for row in rows {
-        if row
-            .input_namespaces
-            .iter()
-            .any(|namespace| !token.allows(namespace))
-        {
-            continue;
-        }
-        let interpretation: Value = row.interpretation;
-        if !token.has("read_raw")
-            && !disclosure::revision_disclosable(
-                store,
-                &interpretation,
-                &policy,
-                processing::SensitiveEgress::from_env(),
-            )
-            .await?
-        {
-            continue;
-        }
-        interpreted = interpreted.max(Some(row.end_at));
-        merge_inputs.push((
-            row.id,
-            Interval {
-                start: row.start_at,
-                end: row.end_at,
-            },
-            interpretation.clone(),
-        ));
-        revisions.push(json!({"revision_id":row.id,"input_generation":row.input_generation,"interpretation":interpretation,"has_agent_run":row.has_agent_run}));
-    }
     let disclosure_check =
         (!token.has("read_raw")).then_some((&policy, processing::SensitiveEgress::from_env()));
+    let merge_inputs = authorized_revisions(store, w, Some(token), disclosure_check).await?;
+    let mut revisions = vec![];
+    let mut interpreted = None;
+    for row in &merge_inputs {
+        interpreted = interpreted.max(Some(row.end_at));
+        revisions.push(json!({"revision_id":row.id,"input_generation":row.input_generation,"interpretation":row.interpretation,"has_agent_run":row.has_agent_run}));
+    }
+    let phone = hx_interpret::PhoneBoundarySupport::from_observations(&observations);
     let (merged, _) = merge_revisions_with_chain(
         store,
-        &merge_inputs,
+        merge_inputs,
         w,
         Some(token),
         disclosure_check,
-        Some(boundary_compiled.as_ref().unwrap_or(&compiled)),
+        Some((boundary_compiled.as_ref().unwrap_or(&compiled), &phone)),
     )
     .await?;
     let mut out = json!({

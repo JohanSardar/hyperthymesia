@@ -26,16 +26,14 @@ pub struct SourceRecord {
     pub id: i64,
     pub envelope: Value,
 }
-#[derive(Debug, sqlx::FromRow)]
-pub struct PriorRevision {
-    pub id: i64,
-    pub interpretation: Value,
-}
+pub type PriorRevision = WindowRevision;
 /// A written page with the window it covers.
 #[derive(Debug, sqlx::FromRow)]
 pub struct WindowRevision {
     pub id: i64,
     pub interpretation: Value,
+    #[sqlx(json)]
+    pub input_namespaces: Vec<String>,
     #[sqlx(try_from = "Ts")]
     pub start_at: DateTime<Utc>,
     #[sqlx(try_from = "Ts")]
@@ -75,6 +73,20 @@ impl Store {
     /// Owner-facing historical lookup. Agent tools must use source_envelope_for_run.
     pub async fn source_envelope(&self, id: i64) -> Result<Option<Value>> {
         self.source_envelope_with_live_run(id, None).await
+    }
+    /// Historical disclosure only. Return the original envelope keyed by the
+    /// cited ID (not the still's ID); never admit these snapshots to a run.
+    pub async fn historical_sources(&self, ids: &[i64]) -> Result<Vec<SourceRecord>> {
+        sqlx::query_as(
+            "WITH cited AS (SELECT value FROM json_each($1))
+             SELECT id,envelope FROM events WHERE id IN cited
+             UNION ALL SELECT d.id,e.envelope FROM ocr_evidence d
+                 JOIN events e ON e.id=d.source_event_id WHERE d.id IN cited
+             UNION ALL SELECT id,envelope FROM live_snapshots WHERE id IN cited",
+        )
+        .bind(sqlx::types::Json(ids))
+        .fetch_all(&self.pool)
+        .await
     }
     pub async fn source_envelope_for_run(
         &self,
@@ -157,7 +169,39 @@ impl Store {
         .map(|at| at.map(DateTime::<Utc>::from))
     }
     pub async fn prior_revisions(&self, before: DateTime<Utc>) -> Result<Vec<PriorRevision>> {
-        sqlx::query_as("SELECT r.id,r.interpretation FROM windows w JOIN revisions r ON r.id=w.canonical_revision WHERE w.end_at<=$1 AND w.end_at>$1-57600000000 ORDER BY w.end_at DESC LIMIT 32").bind(Ts::from(before)).fetch_all(&self.pool).await
+        sqlx::query_as("SELECT r.id,r.interpretation,r.input_namespaces,w.start_at,w.end_at FROM windows w JOIN revisions r ON r.id=w.canonical_revision WHERE w.end_at<=$1 AND w.end_at>$1-57600000000 ORDER BY w.end_at DESC LIMIT 32").bind(Ts::from(before)).fetch_all(&self.pool).await
+    }
+    /// Bound the number of revisions whose citations are resolved together.
+    pub const REVISION_PAGE: usize = 32;
+
+    /// Canonical candidates, not authorized labels. Fixed-duration windows have
+    /// a unique, indexed start time; seek strictly behind the last one returned.
+    pub async fn project_candidates(
+        &self,
+        before: DateTime<Utc>,
+        after: Option<DateTime<Utc>>,
+    ) -> Result<Vec<WindowRevision>> {
+        sqlx::query_as(
+            "SELECT r.id,r.interpretation,r.input_namespaces,w.start_at,w.end_at
+             FROM windows w JOIN revisions r ON r.id=w.canonical_revision
+             WHERE w.end_at <= $1 AND w.start_at < $2 AND EXISTS (
+                 SELECT 1 FROM json_each(r.interpretation, '$.episodes') e
+                 WHERE e.type='object' AND json_type(e.value, '$.project')='text'
+                   AND trim(e.value->>'$.project', $3) <> ''
+             ) ORDER BY w.start_at DESC LIMIT $4",
+        )
+        .bind(Ts::from(before))
+        .bind(Ts::from(after.unwrap_or(before)))
+        // SQLite trim defaults to ASCII space only. Match str::trim's
+        // Unicode White_Space set, including tabs and non-breaking spaces.
+        .bind(concat!(
+            " \t\n\r\x0b\x0c\u{85}\u{a0}\u{1680}",
+            "\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}",
+            "\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}"
+        ))
+        .bind(Self::REVISION_PAGE as i64)
+        .fetch_all(&self.pool)
+        .await
     }
     /// Written pages for windows ending at or before `before`, newest first,
     /// with no limit on how far back they reach.
@@ -166,7 +210,40 @@ impl Store {
         before: DateTime<Utc>,
         limit: i64,
     ) -> Result<Vec<WindowRevision>> {
-        sqlx::query_as("SELECT r.id,r.interpretation,w.start_at,w.end_at FROM windows w JOIN revisions r ON r.id=w.canonical_revision WHERE w.end_at<=$1 ORDER BY w.end_at DESC LIMIT $2").bind(Ts::from(before)).bind(limit).fetch_all(&self.pool).await
+        sqlx::query_as("SELECT r.id,r.interpretation,r.input_namespaces,w.start_at,w.end_at FROM windows w JOIN revisions r ON r.id=w.canonical_revision WHERE w.end_at<=$1 ORDER BY w.end_at DESC LIMIT $2").bind(Ts::from(before)).bind(limit).fetch_all(&self.pool).await
+    }
+    /// Resolve input provenance without loading payloads. Only context-only
+    /// reads may omit the run token and include historical live snapshots.
+    pub async fn source_namespaces(
+        &self,
+        ids: &[i64],
+        run_token: Option<ulid::Ulid>,
+    ) -> Result<Vec<String>> {
+        Ok(self
+            .citation_namespaces(ids, run_token)
+            .await?
+            .into_iter()
+            .map(|(_, ns)| ns)
+            .collect())
+    }
+
+    pub async fn citation_namespaces(
+        &self,
+        ids: &[i64],
+        run_token: Option<ulid::Ulid>,
+    ) -> Result<Vec<(i64, String)>> {
+        sqlx::query_as(
+            "WITH cited AS (SELECT value FROM json_each($1))
+             SELECT id,connector_instance FROM events WHERE id IN cited
+             UNION ALL SELECT d.id,e.connector_instance FROM ocr_evidence d
+                 JOIN events e ON e.id=d.source_event_id WHERE d.id IN cited
+             UNION ALL SELECT id,connector_instance FROM live_snapshots
+                 WHERE id IN cited AND ($2 IS NULL OR run_token=$2)",
+        )
+        .bind(sqlx::types::Json(ids))
+        .bind(run_token.map(|token| token.to_string()))
+        .fetch_all(&self.pool)
+        .await
     }
     /// Owner/context-only historical lookup. Citable tool results use the run variant.
     pub async fn source_namespace(&self, id: i64) -> Result<Option<String>> {
@@ -201,6 +278,12 @@ impl Store {
         sqlx::query_scalar(
         "SELECT envelope->'time'->>'utc_offset_min' FROM events WHERE envelope->'time'->>'utc_offset_min' IS NOT NULL ORDER BY id DESC LIMIT 1",
     ).fetch_optional(&self.pool).await
+    }
+    /// The UTC offset, in minutes, recorded nearest before `at`.
+    pub async fn owner_utc_offset_at(&self, at: DateTime<Utc>) -> Result<Option<i32>> {
+        sqlx::query_scalar(
+        "SELECT envelope->'time'->>'utc_offset_min' FROM events WHERE source_start<$1 AND envelope->'time'->>'utc_offset_min' IS NOT NULL ORDER BY source_start DESC LIMIT 1",
+    ).bind(Ts::from(at)).fetch_optional(&self.pool).await
     }
     pub async fn revision_run(&self, revision: i64) -> Result<Option<RevisionRun>> {
         sqlx::query_as("SELECT agent_run,input_namespaces,interpretation FROM revisions WHERE id=$1 AND agent_run IS NOT NULL").bind(revision).fetch_optional(&self.pool).await

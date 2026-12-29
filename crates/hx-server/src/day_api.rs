@@ -10,7 +10,7 @@
 //! points other than input/health pings, per-minute input counts and the AI's
 //! canonical account. `/v1/cite` opens one cited record with what the AI was
 //! shown for it and the screen text recorded during it. `/v1/find` searches the
-//! accounts' prose and the full stored text of every record.
+//! accounts' prose, episode tags and the full stored text of every record.
 use crate::{
     ApiError, ApiResult, auth, bad, disclosure::DisclosurePolicy, may_read, reading_policy,
 };
@@ -49,26 +49,6 @@ pub fn router() -> Router<Store> {
 /// Any read permission; namespaces and privacy classes apply to what is returned.
 async fn reader(store: &Store, headers: &HeaderMap) -> ApiResult<Token> {
     auth(store, headers, "read_l3").await
-}
-/// The AI's account of one window as this token gets it, or `None` when the
-/// token gets none of it. The owner's raw permission bypasses disclosure.
-async fn account(
-    store: &Store,
-    token: &Token,
-    policy: &DisclosurePolicy,
-    interpretation: Value,
-) -> ApiResult<Option<Value>> {
-    if token.has("read_raw") {
-        return Ok(Some(interpretation));
-    }
-    Ok(crate::disclosure::revision_disclosable(
-        store,
-        &interpretation,
-        policy,
-        crate::processing::SensitiveEgress::from_env(),
-    )
-    .await?
-    .then_some(interpretation))
 }
 
 async fn days(State(store): State<Store>, headers: HeaderMap) -> ApiResult<Json<Value>> {
@@ -190,6 +170,7 @@ async fn day(
     // Episode boundaries are checked against everything recorded; what the
     // answer shows is compiled from what this token may read.
     let boundary = (!token.has("read_raw")).then(|| hx_compile::compile(&recorded, w));
+    let phone = hx_interpret::PhoneBoundarySupport::from_observations(&recorded);
     let observations: Vec<_> = recorded
         .into_iter()
         .filter(|o| may_read(&token, &policy, &o.envelope))
@@ -327,44 +308,27 @@ async fn day(
         .map(|(at, [keys, clicks, scrolls])| json!([ms(at), keys, clicks, scrolls]))
         .collect();
 
-    let mut merge_inputs = Vec::new();
+    let disclosure_check = (!token.has("read_raw"))
+        .then_some((&policy, crate::processing::SensitiveEgress::from_env()));
+    let merge_inputs =
+        crate::authorized_revisions(&store, w, Some(&token), disclosure_check).await?;
     let mut revisions: Vec<Value> = Vec::new();
-    for row in store
-        .canonical_revisions(w.start, w.end, &token.prefixes)
-        .await?
-    {
-        if !row.input_namespaces.iter().all(|n| token.allows(n)) {
-            continue;
-        }
-        let Some(interpretation) = account(&store, &token, &policy, row.interpretation).await?
-        else {
-            continue;
-        };
-        let model = interpretation["input_manifest"]["model"].clone();
+    for row in &merge_inputs {
+        let model = &row.interpretation["input_manifest"]["model"];
         // Continuations bind through the manifest; the answer leaves it out.
-        merge_inputs.push((
-            row.id,
-            Interval {
-                start: row.start_at,
-                end: row.end_at,
-            },
-            interpretation.clone(),
-        ));
-        let mut shown = interpretation;
+        let mut shown = row.interpretation.clone();
         if let Some(object) = shown.as_object_mut() {
             object.remove("input_manifest");
         }
         revisions.push(json!({"revision_id":row.id,"has_agent_run":row.has_agent_run,"model":model,"interpretation":shown}));
     }
-    let disclosure_check = (!token.has("read_raw"))
-        .then_some((&policy, crate::processing::SensitiveEgress::from_env()));
     let (merged, _) = crate::merge_revisions_with_chain(
         &store,
-        &merge_inputs,
+        merge_inputs,
         w,
         Some(&token),
         disclosure_check,
-        Some(boundary.as_ref().unwrap_or(&timeline)),
+        Some((boundary.as_ref().unwrap_or(&timeline), &phone)),
     )
     .await?;
     // A phone and a Mac can be active at the same time. Attribute each
@@ -571,11 +535,20 @@ fn entry_hit(
     terms: &[String],
 ) -> Option<Value> {
     let mut haystack = String::new();
-    for key in ["title", "description", "goal"] {
+    for key in ["title", "description", "goal", "project"] {
         if let Some(text) = item[key].as_str() {
             haystack.push_str(text);
             haystack.push('\n');
         }
+    }
+    for app in item["apps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        haystack.push_str(app);
+        haystack.push('\n');
     }
     for claim in item["claims"].as_array().into_iter().flatten() {
         for key in ["action", "object"] {
@@ -594,7 +567,7 @@ fn entry_hit(
     let end = intervals
         .and_then(|v| v.iter().filter_map(|i| i["end"].as_str()).max())
         .or_else(|| window["end"].as_str());
-    Some(json!({
+    let mut hit = json!({
         "kind": kind,
         "revision_id": revision,
         "id": item["id"],
@@ -604,7 +577,13 @@ fn entry_hit(
         "start": start,
         "end": end,
         "evidence": item["evidence"].as_array().map(|v| v.iter().take(5).cloned().collect::<Vec<_>>()),
-    }))
+    });
+    for key in ["project", "apps"] {
+        if let Some(value) = item.get(key) {
+            hit[key] = value.clone();
+        }
+    }
+    Some(hit)
 }
 
 /// The stretch of `text` around the first term, so a hit shows why it matched.
@@ -629,6 +608,41 @@ fn snippet(text: &str, terms: &[String]) -> String {
         out.push('…');
     }
     out
+}
+
+/// Search already has the authorized history. Compile only adjacent linked
+/// windows, in bounded batches sharing the previous window at each seam.
+async fn merge_search_revisions(
+    store: &Store,
+    token: &Token,
+    rows: &[(i64, Value)],
+) -> anyhow::Result<hx_interpret::MergedTimeline> {
+    let mut slices = crate::revision_slices(rows);
+    slices.sort_by_key(|r| (r.interpretation.window.start, r.revision_id));
+    let mut merger = hx_interpret::merge::RevisionMerger::default();
+    for chain in slices.chunk_by(|prev, cur| {
+        prev.interpretation.window.end == cur.interpretation.window.start
+            && cur.interpretation.episodes.iter().any(|ep| {
+                ep.continues_episode_id.is_some()
+                    && ep.continues_revision_id == Some(prev.revision_id)
+            })
+    }) {
+        let mut prior = &chain[0];
+        merger.push(prior, None);
+        // At most twelve half-hour windows (including the prior window).
+        for batch in chain[1..].chunks(11) {
+            let range = Interval {
+                start: prior.interpretation.window.start,
+                end: batch.last().unwrap().interpretation.window.end,
+            };
+            let (timeline, phone) = crate::load_merge_boundary(store, Some(token), range).await?;
+            for slice in batch {
+                merger.push(slice, Some((&timeline, &phone)));
+                prior = slice;
+            }
+        }
+    }
+    Ok(merger.finish())
 }
 
 async fn find(
@@ -657,25 +671,19 @@ async fn find(
     let mut entries = vec![];
     let mut next_entries = None;
     if want_entries {
-        let rows = store
-            .canonical_revisions(
-                DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_default(),
-                Utc::now() + Duration::days(2),
-                &token.prefixes,
-            )
-            .await?;
-        let mut allowed_rows = vec![];
-        for row in rows {
-            if !row.input_namespaces.iter().all(|n| token.allows(n)) {
-                continue;
-            }
-            if let Some(interpretation) =
-                account(&store, &token, &policy, row.interpretation).await?
-            {
-                allowed_rows.push((row.id, interpretation));
-            }
-        }
-        let merged = crate::merge_revision_values(&allowed_rows, None);
+        let range = Interval {
+            start: DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_default(),
+            end: Utc::now() + Duration::days(2),
+        };
+        let disclosure_check = (!token.has("read_raw"))
+            .then_some((&policy, crate::processing::SensitiveEgress::from_env()));
+        let allowed_rows: Vec<_> =
+            crate::authorized_revisions(&store, range, Some(&token), disclosure_check)
+                .await?
+                .into_iter()
+                .map(|row| (row.id, row.interpretation))
+                .collect();
+        let merged = merge_search_revisions(&store, &token, &allowed_rows).await?;
         for task in merged.tasks.iter().rev() {
             let rev_id = *task.revision_ids.last().unwrap_or(&0);
             let item = serde_json::to_value(task).unwrap_or_default();
@@ -749,4 +757,133 @@ async fn find(
         "records": records,
         "next": {"entries": next_entries, "records": next_records},
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn episode_hit_matches_project_and_each_app_without_prose_matches() {
+        let item = json!({
+            "title":"Work", "description":"Editing", "project":"Finances",
+            "apps":["GitHub", "TikTok"]
+        });
+        for term in ["finances", "github", "tiktok"] {
+            let hit = entry_hit(1, &Value::Null, "episode", &item, &[term.into()]).unwrap();
+            assert_eq!(hit["project"], "Finances");
+            assert_eq!(hit["apps"], item["apps"]);
+        }
+    }
+
+    fn linked_search_rows(count: i64) -> (Vec<(i64, Value)>, DateTime<Utc>) {
+        let mut rows = Vec::new();
+        let mut window = hx_store::window_at(DateTime::UNIX_EPOCH);
+        for id in 1..=count {
+            let mut episode = json!({
+                "id":"work", "title":"Work", "description":"Editing", "intervals":[window],
+                "confidence":1.0, "evidence":[id],
+                "claims":[{"actor":"Owner", "action":"edited", "object":"notes", "outcome":"unknown", "basis":"observed", "evidence":[id]}]
+            });
+            if id > 1 {
+                episode["continues_episode_id"] = json!("work");
+                episode["continues_revision_id"] = json!(id - 1);
+                episode["continues_source_episode_id"] = json!("work");
+            }
+            rows.push((id, json!({
+                "window":window, "tasks":[], "episodes":[episode], "summary":"", "check_failures":[],
+                "provenance":{"input_digest":"", "compiler_version":"", "prompt_version":"", "model":"", "created_at":window.end}
+            })));
+            window = hx_store::window_at(window.end);
+        }
+        (rows, window.start)
+    }
+
+    #[tokio::test]
+    async fn episode_hit_searches_and_returns_tags_across_windows() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::create(dir.path()).await?;
+        let token = Token {
+            prefixes: vec![String::new()],
+            scopes: vec!["read_l3".into()],
+        };
+        let (mut rows, _) = linked_search_rows(2);
+        rows[0].1["episodes"][0]["apps"] = json!(["GitHub"]);
+        rows[1].1["episodes"][0]["project"] = json!("Slugs");
+        rows[1].1["episodes"][0]["apps"] = json!(["TikTok"]);
+        let merged = merge_search_revisions(&store, &token, &rows).await?;
+        assert_eq!(merged.episodes.len(), 1);
+        let item = serde_json::to_value(&merged.episodes[0])?;
+        let terms = ["slugs".into(), "github".into(), "tiktok".into()];
+        let hit = entry_hit(2, &Value::Null, "episode", &item, &terms).unwrap();
+        assert_eq!(hit["project"], "Slugs");
+        assert_eq!(hit["apps"], json!(["GitHub", "TikTok"]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn search_rechecks_recording_at_a_continuation_across_batches() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::create(dir.path()).await?;
+        let token = Token {
+            prefixes: vec![String::new()],
+            scopes: vec!["ingest".into()],
+        };
+        let (rows, end) = linked_search_rows(13);
+        let merged = merge_search_revisions(&store, &token, &rows).await?;
+        assert_eq!(merged.episodes.len(), 1);
+        let seam = merged.episodes[0].sources[12].window.start;
+        let gap = serde_json::from_value(json!({
+            "envelope_version":1, "observation_id":ulid::Ulid::generate(),
+            "connector_instance":"macos-agent:fixture", "device":"mac", "source_key":"gap",
+            "revision":"1", "operation":"upsert", "kind":"policy.gap", "schema_version":1,
+            "time":{"source_start":seam, "source_end":seam+Duration::seconds(2), "resolution_ms":1, "observed_at":seam},
+            "payload":{"reason":"secure_input"}
+        }))?;
+        let focus = serde_json::from_value(json!({
+            "envelope_version":1, "observation_id":ulid::Ulid::generate(),
+            "connector_instance":"macos-agent:fixture", "device":"mac", "source_key":"focus",
+            "revision":"1", "operation":"upsert", "kind":"focus.span", "schema_version":1,
+            "time":{"source_start":DateTime::UNIX_EPOCH, "source_end":end, "resolution_ms":1, "observed_at":end},
+            "payload":{"app_bundle_id":"example.editor", "app_name":"Editor", "pid":1}
+        }))?;
+        let batch = hx_store::UploadBatch {
+            batch_id: ulid::Ulid::generate(),
+            envelopes: vec![focus, gap],
+        };
+        let ack = store.ingest(batch, &token).await?;
+        assert_eq!(ack.accepted, 2, "{:?}", ack.rejected);
+        store
+            .normalize_window(hx_store::window_at(DateTime::UNIX_EPOCH))
+            .await?;
+        store.normalize_window(hx_store::window_at(seam)).await?;
+        let merged = merge_search_revisions(&store, &token, &rows).await?;
+        assert_eq!(merged.episodes.len(), 2);
+        assert_eq!(merged.episodes[0].sources.len(), 12);
+        assert_eq!(merged.episodes[1].revision_ids, [13]);
+        let range = Interval {
+            start: DateTime::UNIX_EPOCH,
+            end,
+        };
+        let inputs: Vec<_> = rows
+            .into_iter()
+            .map(|(id, row)| {
+                let window: Interval = serde_json::from_value(row["window"].clone()).unwrap();
+                hx_store::CanonicalRevision {
+                    id,
+                    start_at: window.start,
+                    end_at: window.end,
+                    interpretation: row,
+                    input_generation: 0,
+                    has_agent_run: false,
+                    input_namespaces: vec![],
+                }
+            })
+            .collect();
+        let (day, _) =
+            crate::merge_revisions_with_chain(&store, inputs, range, Some(&token), None, None)
+                .await?;
+        assert_eq!(merged, day);
+        Ok(())
+    }
 }

@@ -564,7 +564,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Read-only prior_context. Earlier day pages, newest first, and open_tasks: every task still open in the newest page that mentions it. Context only, never citable. Follow next_before for older pages and older open tasks.",
+      "description": "Read-only prior_context. Earlier day pages, newest first, and open_tasks: every task still open in the newest page that mentions it. Also returns known_projects: previously used broad project tags for consistent reuse. Context only, never citable. Follow next_before for older pages and older open tasks.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

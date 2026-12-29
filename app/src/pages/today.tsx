@@ -1,15 +1,18 @@
-import { CalendarDays, ChartNoAxesGantt, ChevronLeft, ChevronRight, ChevronDown, Quote, Radio, Search } from "lucide-react"
+import { CalendarDays, ChartNoAxesGantt, Check, ChevronLeft, ChevronRight, ChevronDown, Quote, Radio, Search } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
 import { Link, useNavigate, useParams } from "react-router"
 import { useCitations, type Source } from "../day/citations"
 import { CoverageBar } from "../day/coverage"
 import { DayPicker, DaysSidebar } from "../day/days"
+import { EpisodeTags } from "../day/episode-tags"
 import {
   account,
   clock,
   dayName,
   dayRange,
   duration,
+  episodeFilterOptions,
+  filterAccount,
   fullDayName,
   isDayKey,
   macRow,
@@ -23,12 +26,13 @@ import {
   type DayEpisode,
   type DayGoal,
   type DayTask,
+  type EpisodeFilter,
   type Ms,
   type WindowNote,
 } from "../lib/day"
 import { dayApi, dayCache, useLoad, type DayResponse } from "../server/day"
 import { PageHeader, useRegisterCommands } from "../shell"
-import { Badge, Button, Callout, Card, Disclosure, Empty, Page, Skeleton } from "../ui"
+import { Badge, Button, Callout, Card, Chip, Chips, Disclosure, Empty, Page, Skeleton } from "../ui"
 import "../day/day.css"
 
 function useNow(ms: number) {
@@ -88,6 +92,7 @@ function EpisodeRow({ episode, open }: { episode: DayEpisode; open: Open }) {
           {reported && <Badge>reported by a source</Badge>}
           {episode.confidence < 0.6 && <Badge tone="warning">unsure</Badge>}
         </span>
+        <EpisodeTags project={episode.project} apps={episode.apps} />
         {episode.description && episode.description !== episode.title && <span className="episode-description">{episode.description}</span>}
         <span className="line-meta">
           {when} · {duration(total(episode.spans))}
@@ -152,6 +157,78 @@ function GoalBlock({ goal, open }: { goal: DayGoal; open: Open }) {
         ))}
       </ol>
     </section>
+  )
+}
+
+function TagChips({
+  label,
+  tags,
+  selected,
+  onSelect,
+}: {
+  label: string
+  tags: string[]
+  selected?: string
+  onSelect: (tag?: string) => void
+}) {
+  if (!tags.length) return null
+  return (
+    <Chips label={label}>
+      <span className="line-meta" aria-hidden>{label}</span>
+      {tags.map((tag) => (
+        <Chip key={tag} pressed={selected === tag} onPressedChange={(pressed) => onSelect(pressed ? tag : undefined)}>
+          {selected === tag && <Check size={12} aria-hidden />}
+          {tag}
+        </Chip>
+      ))}
+    </Chips>
+  )
+}
+
+function DayEntries({ acc, open }: { acc: ReturnType<typeof account>; open: Open }) {
+  const [filter, setFilter] = useState<EpisodeFilter>({})
+  const { projects, apps, project, app } = episodeFilterOptions(acc.episodes, filter)
+  const { goals, loose, episodes, episodeCount } = filterAccount(acc, { project, app })
+  return (
+    <>
+      {(projects.length > 0 || apps.length > 0) && (
+        <div className="day-section episode-filters">
+          <TagChips label="Projects" tags={projects} selected={project} onSelect={(project) => setFilter({ project, app })} />
+          <TagChips label="Apps" tags={apps} selected={app} onSelect={(app) => setFilter({ project, app })} />
+          <div className="episode-filter-summary">
+            <span className="line-meta" role="status">
+              {episodeCount === 0
+                ? "No episodes match these filters."
+                : `${episodeCount} ${episodeCount === 1 ? "episode" : "episodes"} · ${duration(total(episodes.flatMap((e) => e.spans)))}`}
+            </span>
+            {(project || app) && <Button size="xs" variant="link" onClick={() => setFilter({})}>Clear filters</Button>}
+          </div>
+        </div>
+      )}
+      {goals.length > 0 && (
+        <section className="day-section">
+          <h3 className="day-section-title">Goals and tasks</h3>
+          <div className="goals">
+            {goals.map((g) => (
+              <GoalBlock key={g.key} goal={g} open={open} />
+            ))}
+          </div>
+        </section>
+      )}
+      {loose.length > 0 && (
+        <section className="day-section">
+          <h3 className="day-section-title">Not part of a task</h3>
+          <ol className="episodes episodes-loose">
+            {loose.map((e) => (
+              <EpisodeRow key={e.key} episode={e} open={open} />
+            ))}
+          </ol>
+        </section>
+      )}
+      {acc.goals.length === 0 && acc.loose.length === 0 && acc.notes.some((n) => n.status === "written") && (
+        <p className="line-meta">The AI found nothing to report in the parts of this day it wrote up.</p>
+      )}
+    </>
   )
 }
 
@@ -380,29 +457,7 @@ function TodayPage() {
                   <NotWritten notes={acc.notes} dayKey={key} />
                   <Withheld notes={acc.notes} />
                   <Brief notes={acc.notes} open={open} />
-                  {acc.goals.length > 0 && (
-                    <section className="day-section">
-                      <h3 className="day-section-title">Goals and tasks</h3>
-                      <div className="goals">
-                        {acc.goals.map((g) => (
-                          <GoalBlock key={g.key} goal={g} open={open} />
-                        ))}
-                      </div>
-                    </section>
-                  )}
-                  {acc.loose.length > 0 && (
-                    <section className="day-section">
-                      <h3 className="day-section-title">Not part of a task</h3>
-                      <ol className="episodes episodes-loose">
-                        {acc.loose.map((e) => (
-                          <EpisodeRow key={e.key} episode={e} open={open} />
-                        ))}
-                      </ol>
-                    </section>
-                  )}
-                  {acc.goals.length === 0 && acc.loose.length === 0 && acc.notes.some((n) => n.status === "written") && (
-                    <p className="line-meta">The AI found nothing to report in the parts of this day it wrote up.</p>
-                  )}
+                  <DayEntries key={key} acc={acc} open={open} />
                   <div className="day-foot">
                     <HowMade day={data} />
                     <Button size="sm" variant="ghost" render={<Link to={`/search`} />}>
