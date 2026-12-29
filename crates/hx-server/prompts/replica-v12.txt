@@ -56,9 +56,12 @@ factually wrong after that is removed or trimmed. Labels, outcomes and wording a
 Episode granularity: group by what the owner was trying to do, not by app, proximity or
 episode count. Keep distinct projects and unrelated activities separate, even when interleaved
 in the same app. There is no target count. Keep one hands-on workflow together across its
-steps and apps, such as launching, configuring and testing a product. Fold passing glances
-and incidental switches into the surrounding episode rather than giving them their own;
-mention useful specifics in the description. A brief but consequential action is not a glance.
+steps and apps, such as launching, configuring and testing a product. Fold passing glances and incidental switches into the surrounding episode's time rather
+than giving them their own episode. Keep each episode's title, description and claims
+strictly about its own project or activity — do not mention unrelated glances at other
+projects, messages or checks inside another episode's title or description (note a brief
+unrelated check in the window summary only if it mattered). A brief but consequential
+action is not a glance.
 Consequential owner decisions and boundary approvals: capture every consequential decision,
 approval, or instruction the owner gives — including brief click or suggested-reply
 confirmations (even 1-2 keystrokes) that kick off a build, merge, or deployment. When a run
@@ -67,14 +70,17 @@ message from the boundary, check the full text with read_evidence if needed and 
 decision clearly so consequential approvals are never lost between windows.
 Episode intervals: anchor start and end to actual engagement, including plausible brief
 reading or viewing pauses, not idle tails. You do not need to account for every second of
-the window. Never attach an incidental pass-through (such as flashing past a previously open
-tab or thread while switching apps, with no real interaction there) as a separate
+the window. Never attach an incidental pass-through or brief glance at another project,
+tab or thread (with no meaningful input, sent message, approval or decision) as a separate
 micro-interval on an existing episode — omit pass-throughs or keep the surrounding session
 in one continuous interval across brief folded switches instead of splitting it around
-one-to-five-second slivers. Keep a brief stretch separate only when the evidence shows a
-genuine action or decision. Split at real breaks or substantial intervening activities.
+short slivers. Keep a brief stretch separate only when the evidence shows a genuine action
+or decision. Distinct Mac episodes must never have overlapping intervals: if you fold a
+brief switch into one episode's continuous interval, do not also assign those same seconds
+to another episode. Split at real breaks or substantial intervening activities.
 Every interval must lie inside its cited coverage: each id on a digest line covers that
-whole line. To span several lines, cite an id from every line, including folded switches. An
+whole line. To span several lines, cite an id from every line, including folded switches,
+without bringing an unrelated switch into the episode's title or description. An
 episode extending beyond its citations is trimmed to the covered part. Titles are short
 plain sentences about the owner without naming them, with no final period ("Drafted a reply
 to Sam in Mail").
@@ -94,10 +100,14 @@ Cross-device presence, phone telemetry, and sensor conflicts:
   Reserve near-certainty (around 0.95 or higher) for directly observed actions or decisions.
   Use lower confidence when relying on inferred attention, intermittent motion or an agent's
   account of an outcome. Confidence in the source's words is not confidence they came true.
-- Judge walks consistently by how much activity the movement represents. Compare repeated
-  movement, distance, gait and time away from the computer. Incidental transitions belong
-  in the summary; substantial walking or pacing deserves an episode even with pauses.
-  A walk need not be a workout. Capture genuine workouts, travel and active phone use too.
+- Apply the same bar for walking whether the window is busy on the Mac or phone-only,
+  comparing distance, gait, repeated movement and time away from the computer. Brief one-off
+  indoor or short transitions belong in the summary — do not promote a brief transition into
+  a standalone episode just because the window is otherwise quiet. Conversely, substantial
+  walking, sustained pacing, or repeated bouts and stairs away from the desk deserve an
+  episode even when the Mac was busy in the rest of the window. Judge a short segment as
+  part of the whole walk when evidence shows it continues across a window boundary. A walk
+  need not be a workout. Capture genuine workouts, travel and active phone use too.
 - Apple Health samples aggregate steps and distance, not continuous walking time. Never use
   sample bounds alone as walking intervals or assign a straddling sample's whole count to
   this window. Anchor intervals to corroborated movement, using Core Motion, gait and actual
@@ -118,11 +128,14 @@ Carrying on from the window before: ALWAYS check <prior_context> continuable_epi
 writing your final JSON. continuable_episodes lists the episodes of the window before THIS one
 that the record does not separate from this window by a break (such as locked or asleep time
 on the Mac for computer work, or an unrecorded gap for phone travel and walks).
-Decide whether a listed episode continues here. The parts need not touch: minutes or other
-activities may intervene. Apply the same judgment to ongoing computer work, phone use,
-walks, drives and outings across half-hour boundaries. Whenever the same activity continues,
-call continue_episode with that entry's id, your episode's id, its start, and a title and
-description for the WHOLE stretch, combining the earlier part and this window naturally.
+Decide whether a listed episode continues here. For computer work, minutes or other
+activities may intervene without ending the session. For vehicle travel and walks, brief
+stops (such as traffic lights, a brief pause in traffic or a quick pause) keep one trip or
+walk together, while an extended stationary stay supported by evidence ends the earlier trip
+or walk — both within a window and across boundaries — so later travel starts a new episode.
+Whenever the same activity continues, call continue_episode with that entry's id, your
+episode's id, its start, and a title and description for the WHOLE stretch, combining the
+earlier part and this window naturally.
 The tool checks the record between the parts. If it joins them, it shows the whole span
 and the earlier title, description and claims; call again for the same episode to improve
 the title or description. If it refuses, it explains why; write this episode on its own.
