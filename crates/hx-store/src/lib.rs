@@ -606,12 +606,12 @@ impl Store {
     pub async fn finish_empty(&self, w: Interval, generation: i64) -> Result<bool> {
         retry_busy("finish empty", |_| async {
             let mut tx = self.begin_write().await?;
-            let withdrawing: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM windows WHERE start_at=$1 AND generation=$2 AND canonical_revision IS NOT NULL)",
+            let withdrawing: Option<Value> = sqlx::query_scalar(
+                "SELECT r.interpretation FROM windows w JOIN revisions r ON r.id=w.canonical_revision WHERE w.start_at=$1 AND w.generation=$2",
             )
             .bind(Ts::from(w.start))
             .bind(generation)
-            .fetch_one(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?;
             let updated = sqlx::query(
                 "UPDATE windows SET empty_generation=$2,dirty=false,canonical_revision=NULL WHERE start_at=$1 AND generation=$2",
@@ -623,10 +623,11 @@ impl Store {
             if updated.rows_affected() != 1 {
                 return Ok(false);
             }
-            if withdrawing {
+            if let Some(previous) = withdrawing {
                 // Recorded consumers can depend on more than the open tasks and
                 // trailing episodes compared when publishing a replacement.
-                invalidate_prior_consumers(&mut tx, w, false, false).await?;
+                let projects = episode_projects(&previous).next().is_some();
+                invalidate_prior_consumers(&mut tx, w, Some((false, false)), projects).await?;
             }
             tx.commit().await?;
             Ok(true)
@@ -964,6 +965,27 @@ impl Store {
     }
 }
 
+/// Non-blank labels in episode order. Callers exposing these must authorize
+/// the entire revision first, including its inherited inputs.
+pub fn episode_projects(value: &Value) -> impl Iterator<Item = &str> {
+    value["episodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|episode| episode["project"].as_str())
+        .map(str::trim)
+        .filter(|project| !project.is_empty())
+}
+
+/// Preserve the order and exact spelling of the first case-insensitive match.
+/// Pass the same set through newest-first pages to compute the prompt labels.
+pub fn new_projects<'a>(
+    value: &'a Value,
+    seen: &'a mut std::collections::BTreeSet<String>,
+) -> impl Iterator<Item = &'a str> {
+    episode_projects(value).filter(|project| seen.insert(project.to_lowercase()))
+}
+
 async fn invalidate_changed_prior_context(
     tx: &mut WriteTransaction,
     w: Interval,
@@ -1007,16 +1029,16 @@ async fn invalidate_changed_prior_context(
     let episodes = continuable_episodes(current);
     let tasks_changed = open_tasks(previous) != tasks;
     let episodes_changed = continuable_episodes(previous) != episodes;
-    if tasks_changed || episodes_changed {
-        // Newly visible tasks and trailing episodes can affect consumers that
-        // had nothing to record a dependency on before this publication.
-        invalidate_prior_consumers(
-            tx,
-            w,
-            tasks_changed && !tasks.is_empty(),
-            episodes_changed && !episodes.is_empty(),
-        )
-        .await?;
+    let projects_changed = new_projects(previous, &mut Default::default())
+        .ne(new_projects(current, &mut Default::default()));
+    // Newly visible tasks and trailing episodes can affect consumers that
+    // had nothing to record a dependency on before this publication.
+    let recent = (tasks_changed || episodes_changed).then_some((
+        tasks_changed && !tasks.is_empty(),
+        episodes_changed && !episodes.is_empty(),
+    ));
+    if recent.is_some() || projects_changed {
+        invalidate_prior_consumers(tx, w, recent, projects_changed).await?;
     }
     Ok(())
 }
@@ -1024,25 +1046,32 @@ async fn invalidate_changed_prior_context(
 async fn invalidate_prior_consumers(
     tx: &mut WriteTransaction,
     w: Interval,
-    new_tasks: bool,
-    new_trailing: bool,
+    recent: Option<(bool, bool)>,
+    projects_changed: bool,
 ) -> Result<()> {
-    // Match any revision of the prior window within the 16h context horizon.
-    // Legacy runs lack dependency records. Mark only; payment stays cadence-gated.
+    // Only recorded project consumers can reach beyond the recent context
+    // horizon. A single update also handles overlapping changes exactly once.
+    let (new_tasks, new_trailing) = recent.unwrap_or_default();
     sqlx::query(
         "UPDATE windows SET generation=generation+1,dirty=true
-         WHERE start_at >= $1 AND start_at < $1+57600000000
-           AND empty_generation IS DISTINCT FROM generation
-           AND (canonical_revision IN (
-                    SELECT revision_id FROM revision_dependencies
-                    WHERE prior_revision_id IN (SELECT id FROM revisions WHERE start_at=$2)
-                ) OR $3 OR ($4 AND start_at=$1) OR canonical_revision IS NULL
-                OR canonical_revision IN (SELECT id FROM revisions WHERE NOT has_dependency_record))",
+         WHERE empty_generation IS DISTINCT FROM generation AND start_at IN (
+             SELECT r.start_at FROM revision_dependencies d
+             JOIN revisions r ON r.id=d.revision_id
+             JOIN windows w ON w.start_at=r.start_at AND w.canonical_revision=r.id
+             WHERE d.prior_revision_id IN (SELECT id FROM revisions WHERE start_at=$2)
+               AND r.start_at >= $1 AND ($5 OR r.start_at < $1+57600000000)
+             UNION ALL
+             SELECT w.start_at FROM windows w LEFT JOIN revisions r ON r.id=w.canonical_revision
+             WHERE $6 AND w.start_at >= $1 AND w.start_at < $1+57600000000
+               AND ($3 OR ($4 AND w.start_at=$1) OR r.id IS NULL OR NOT r.has_dependency_record)
+         )",
     )
     .bind(Ts::from(w.end))
     .bind(Ts::from(w.start))
     .bind(new_tasks)
     .bind(new_trailing)
+    .bind(projects_changed)
+    .bind(recent.is_some())
     .execute(&mut **tx)
     .await?;
     Ok(())

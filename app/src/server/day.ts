@@ -74,6 +74,8 @@ type Episode = {
   claims: Claim[]
   evidence: number[]
   confidence: number
+  project?: string | null
+  apps?: string[]
   continues_episode_id?: string | null
   merged_title?: string | null
   merged_description?: string | null
@@ -91,6 +93,8 @@ type MergedEpisode = {
   evidence: number[]
   citations: EpisodeCitation[]
   confidence: number
+  project?: string | null
+  apps?: string[]
   revision_ids: number[]
   sources: MergedEpisodeSource[]
   merged: boolean
@@ -178,6 +182,8 @@ type EntryHit = {
   title: string
   description?: string
   goal?: string | null
+  project?: string | null
+  apps?: string[]
   start: string
   end: string
   evidence?: number[] | null

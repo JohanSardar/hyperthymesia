@@ -1215,6 +1215,7 @@ mod tests {
                     .unwrap(),
                 ],
                 entities: vec![],
+                known_projects: vec![],
                 open_tasks: vec![],
                 prior_episodes: vec![],
                 input_digest: "synthetic".into(),

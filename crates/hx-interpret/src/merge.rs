@@ -7,6 +7,7 @@
 //! verified stretches into a single canonical episode with combined intervals,
 //! unified prose, full verified claims, and per-batch citation provenance.
 
+use crate::validation::{normalized_apps, normalized_project};
 use crate::{CheckFailure, Claim, Episode, Interpretation, PriorEpisode};
 use chrono::{DateTime, Duration, Utc};
 use hx_compile::{CoverageState, EvidenceId, Observation, Timeline};
@@ -53,6 +54,10 @@ pub struct MergedEpisode {
     pub end: DateTime<Utc>,
     pub title: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apps: Vec<String>,
     pub claims: Vec<Claim>,
     pub evidence: Vec<EvidenceId>,
     pub citations: Vec<EpisodeCitation>,
@@ -723,6 +728,10 @@ impl<'a> RevisionMerger<'a> {
                 {
                     target.description = description.to_owned();
                 }
+                if target.project.is_none() {
+                    target.project = normalized_project(ep.project.as_deref());
+                }
+                target.apps = normalized_apps(target.apps.iter().chain(&ep.apps));
                 for claim in &ep.claims {
                     if !target.claims.contains(claim) {
                         target.claims.push(claim.clone());
@@ -785,6 +794,8 @@ impl<'a> RevisionMerger<'a> {
                     end: ep_end,
                     title: ep.title.clone(),
                     description: ep.description.clone(),
+                    project: normalized_project(ep.project.as_deref()),
+                    apps: normalized_apps(&ep.apps),
                     claims: ep.claims.clone(),
                     evidence,
                     citations,
@@ -1005,6 +1016,8 @@ pub fn continuable_prior_episodes_with_support(
                 end: ep.end,
                 title: ep.title,
                 description: ep.description,
+                project: ep.project,
+                apps: ep.apps,
                 claim_summaries,
                 claims: ep.claims,
                 task_id,

@@ -56,6 +56,22 @@ fn seamless(spans: Vec<Interval>) -> Vec<Interval> {
     out
 }
 
+pub(crate) fn normalized_project(project: Option<&str>) -> Option<String> {
+    project
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+pub(crate) fn normalized_apps<'a>(apps: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    apps.into_iter()
+        .map(|app| app.trim())
+        .filter(|app| !app.is_empty() && seen.insert(app.to_lowercase()))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Repairs are deterministic and every removal/downgrade is audited.
 pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<CheckFailure> {
     let mut failures = Vec::new();
@@ -291,6 +307,8 @@ pub fn check_and_repair(value: &mut Interpretation, packet: &Packet) -> Vec<Chec
             fail(&episode.id, "rejected invalid confidence");
             return false;
         }
+        episode.project = normalized_project(episode.project.as_deref());
+        episode.apps = normalized_apps(&episode.apps);
         let mut claim_index = 0;
         episode.claims.retain_mut(|claim| {
             let item = format!("{}/claim[{claim_index}]", episode.id);

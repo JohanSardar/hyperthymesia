@@ -129,6 +129,84 @@ async fn recorded_end_to_end_and_adversarial_cases() {
 }
 
 #[test]
+fn episode_tags_are_optional_but_unknown_fields_are_rejected() {
+    let packet = packet("success");
+    let parse = |output: &serde_json::Value| {
+        parse_output(&packet, &output.to_string(), "synthetic", PROMPT_VERSION)
+    };
+    let mut output = response("success");
+    let legacy = parse(&output).unwrap();
+    let episode = &legacy.episodes[0];
+    assert_eq!(episode.project, None);
+    assert!(episode.apps.is_empty());
+    let wire = serde_json::to_value(episode).unwrap();
+    assert!(wire.get("project").is_none() && wire.get("apps").is_none());
+
+    output["episodes"][0]["project"] = json!(null);
+    assert_eq!(parse(&output).unwrap().episodes, legacy.episodes);
+    let mut unexpected = output.clone();
+    unexpected["episodes"][0]["other"] = json!(true);
+    assert!(parse(&unexpected).is_err());
+    output["other"] = json!(true);
+    assert!(parse(&output).is_err());
+}
+
+#[test]
+fn episode_tags_are_cleaned_without_validation_failures() {
+    let packet = packet("success");
+    let mut output = response("success");
+    output["episodes"][0]["project"] = json!("  Orchid garden\t");
+    output["episodes"][0]["apps"] =
+        json!(["  Éditeur", " ", "Browser ", "Mail", "ÉDITEUR", "browser"]);
+    let mut result =
+        parse_output(&packet, &output.to_string(), "synthetic", PROMPT_VERSION).unwrap();
+    assert!(check_and_repair(&mut result, &packet).is_empty());
+    assert_eq!(result.episodes[0].project.as_deref(), Some("Orchid garden"));
+    assert_eq!(result.episodes[0].apps, ["Éditeur", "Browser", "Mail"]);
+    result.episodes[0].project = Some(" \n ".into());
+    assert!(check_and_repair(&mut result, &packet).is_empty());
+    assert_eq!(result.episodes[0].project, None);
+    assert!(result.check_failures.is_empty());
+}
+
+#[test]
+fn known_projects_affect_the_digest_and_fit_as_a_whole_prefix() {
+    let timeline = hx_compile::compile(&[], window());
+    let budget = PacketBudget {
+        max_chars: 4096,
+        ..PacketBudget::default()
+    };
+    let build = |projects: &[String]| {
+        build_packet_with_budget_prior_and_projects(&timeline, &[], &[], &[], &[], projects, budget)
+    };
+    let empty = build(&[]);
+    assert_eq!(
+        empty,
+        build_packet_with_budget(&timeline, &[], &[], &[], budget)
+    );
+    assert!(
+        serde_json::to_value(&empty)
+            .unwrap()
+            .get("known_projects")
+            .is_none()
+    );
+    let mut projects: Vec<_> = (0..200)
+        .map(|i| format!("Garden {i} {}", "🌺\"".repeat(5)))
+        .collect();
+    let packet = build(&projects);
+    assert_ne!(packet.input_digest, empty.input_digest);
+    let kept = packet.known_projects.len();
+    assert!(kept > 0 && kept < projects.len());
+    assert_eq!(packet.known_projects, projects[..kept]);
+    assert!(serde_json::to_vec(&packet).unwrap().len() <= budget.max_chars);
+    let mut over = packet.clone();
+    over.known_projects.push(projects[kept].clone());
+    assert!(serde_json::to_vec(&over).unwrap().len() > budget.max_chars);
+    projects.last_mut().unwrap().push_str(" changed");
+    assert_ne!(build(&projects).input_digest, packet.input_digest);
+}
+
+#[test]
 fn privacy_caps_and_digest() {
     assert!(
         EvidenceItem::classified(

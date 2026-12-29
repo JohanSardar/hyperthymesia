@@ -177,6 +177,8 @@ function totals(row: BarSegment[]) {
 
 type Cite = { id: number; revision: number }
 type DayEpisode = Episode & {
+  project: string | null
+  apps: string[]
   key: string
   revision: number
   spans: Ms[]
@@ -201,6 +203,23 @@ type DayTask = {
 }
 type DayGoal = { key: string; title: string | null; tasks: DayTask[]; spans: Ms[]; start: number; cites: Cite[] }
 type WindowNote = { start: number; end: number; status: "written" | "hidden" | "not-written" | "nothing-recorded" | "future"; summary?: string; revision?: Revision; cites: Cite[] }
+
+function tagLabels(tags: (string | null)[]) {
+  const labels = new Map<string, string>()
+  for (const tag of tags) {
+    if (!tag) continue
+    const key = tag.toLowerCase()
+    if (!labels.has(key)) labels.set(key, tag)
+  }
+  return labels
+}
+
+function episodeTags({ project, apps }: Pick<Episode, "project" | "apps">) {
+  return {
+    project: project?.trim() || null,
+    apps: [...tagLabels((apps ?? []).map((app) => app.trim())).values()],
+  }
+}
 
 function citesOf(episodes: DayEpisode[]): Cite[] {
   const seen = new Set<string>()
@@ -232,6 +251,7 @@ function account(day: DayResponse, window: Ms, now: number) {
           : e.evidence.map((id) => ({ id, revision: e.revision_ids?.[e.revision_ids.length - 1] ?? 0 }))
       episodes.set(e.id, {
         ...e,
+        ...episodeTags(e),
         key: e.id,
         revision: e.revision_ids?.[e.revision_ids.length - 1] ?? 0,
         spans,
@@ -272,6 +292,7 @@ function account(day: DayResponse, window: Ms, now: number) {
         const key = `${rev}:${e.id}`
         episodes.set(key, {
           ...e,
+          ...episodeTags(e),
           key,
           revision: rev,
           spans,
@@ -322,13 +343,23 @@ function account(day: DayResponse, window: Ms, now: number) {
   }
 
   const tasks: DayTask[] = [...taskMap.values()].map(({ latest: _latest, ...task }) => {
-    const spans = union(task.spans.length ? task.spans : task.episodes.flatMap((e) => e.spans))
     const sorted = [...task.episodes].sort((a, b) => a.start - b.start)
-    return { ...task, spans, episodes: sorted, start: spans[0]?.start ?? 0, end: spans[spans.length - 1]?.end ?? 0, cites: citesOf(sorted) }
+    return { ...task, ...taskDetails(sorted, task.spans) }
   })
   const allEpisodes = [...episodes.values()].sort((a, b) => a.start - b.start)
   const loose = allEpisodes.filter((e) => !claimed.has(e.key))
 
+  const goals = groupGoals(tasks)
+  const notes = windowNotes(day, window, now)
+  return { goals, tasks, loose, episodes: allEpisodes, notes, episodeCount: episodes.size }
+}
+
+function taskDetails(episodes: DayEpisode[], intervals: Ms[] = []) {
+  const spans = union(intervals.length ? intervals : episodes.flatMap((e) => e.spans))
+  return { episodes, spans, start: spans[0]?.start ?? 0, end: spans[spans.length - 1]?.end ?? 0, cites: citesOf(episodes) }
+}
+
+function groupGoals(tasks: DayTask[]) {
   const goalMap = new Map<string, DayTask[]>()
   for (const task of tasks) {
     const k = task.goal ?? ""
@@ -342,6 +373,39 @@ function account(day: DayResponse, window: Ms, now: number) {
   // Stated goals first, in the order the day reached them; tasks with no stated goal after.
   goals.sort((a, b) => (a.title === null ? 1 : 0) - (b.title === null ? 1 : 0) || a.start - b.start)
 
+  return goals
+}
+
+type EpisodeFilter = { project?: string; app?: string }
+
+function episodeFilterOptions(episodes: DayEpisode[], filter: EpisodeFilter) {
+  const projects = tagLabels(episodes.map((e) => e.project))
+  const apps = tagLabels(episodes.flatMap((e) => e.apps))
+  return {
+    projects: [...projects.values()].sort(),
+    apps: [...apps.values()].sort(),
+    // On refresh a selected tag may disappear or change spelling.
+    project: projects.get(filter.project?.toLowerCase() ?? ""),
+    app: apps.get(filter.app?.toLowerCase() ?? ""),
+  }
+}
+
+/** Keep the full day's notes, but derive group times and citations only from matching episodes. */
+function filterAccount(acc: ReturnType<typeof account>, { project, app }: EpisodeFilter) {
+  if (!project && !app) return acc
+  const projectKey = project?.toLowerCase()
+  const appKey = app?.toLowerCase()
+  const matches = (e: DayEpisode) =>
+    (!projectKey || e.project?.toLowerCase() === projectKey) && (!appKey || e.apps.some((name) => name.toLowerCase() === appKey))
+  const episodes = acc.episodes.filter(matches)
+  const tasks = acc.tasks.flatMap((task) => {
+    const own = task.episodes.filter(matches)
+    return own.length ? [{ ...task, ...taskDetails(own) }] : []
+  })
+  return { goals: groupGoals(tasks), tasks, loose: acc.loose.filter(matches), episodes, notes: acc.notes, episodeCount: episodes.length }
+}
+
+function windowNotes(day: DayResponse, window: Ms, now: number) {
   const recordedSpans = macRow(day, window, now).filter((s) => s.state === "recorded" || s.state === "away")
   const notes: WindowNote[] = day.windows
     .map((w): WindowNote | null => {
@@ -370,7 +434,7 @@ function account(day: DayResponse, window: Ms, now: number) {
       return note
     })
     .filter((n): n is WindowNote => !!n)
-  return { goals, tasks, loose, episodes: allEpisodes, notes, episodeCount: episodes.size }
+  return notes
 }
 
 function dedupe(cites: Cite[]) {
@@ -407,6 +471,9 @@ export {
   dayName,
   dayRange,
   duration,
+  episodeFilterOptions,
+  episodeTags,
+  filterAccount,
   fullDayName,
   hourLabel,
   isDayKey,
@@ -420,4 +487,4 @@ export {
   totals,
   union,
 }
-export type { BarSegment, BarState, Cite, DayEpisode, DayGoal, DayTask, Ms, WindowNote }
+export type { BarSegment, BarState, Cite, DayEpisode, DayGoal, DayTask, EpisodeFilter, Ms, WindowNote }

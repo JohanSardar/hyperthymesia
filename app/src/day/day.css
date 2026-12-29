@@ -537,6 +537,120 @@ button.cov-seg:focus-visible {
   font-weight: var(--weight-medium);
 }
 
+.episode-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  min-width: 0;
+  margin-block: var(--space-0-5);
+}
+
+.episode-tags .badge,
+.episode-filters .chip {
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  padding-block: var(--space-0-5);
+}
+
+.episode-tags .badge {
+  display: inline-block;
+  border-radius: var(--radius-card);
+  line-height: var(--leading-2xs);
+}
+
+.episode-filters .line-meta {
+  color: var(--muted-1);
+}
+
+.episode-filters .chips,
+.episode-filter-summary {
+  align-items: center;
+  min-width: 0;
+}
+
+.episode-filters .chips {
+  position: relative;
+  padding-inline-start: var(--space-14);
+}
+
+.episode-filters .chips > .line-meta {
+  position: absolute;
+  inset-inline-start: 0;
+  top: 0;
+  line-height: var(--control-xs);
+}
+
+.episode-filters .chip,
+.episode-filter-summary {
+  min-height: var(--control-xs);
+}
+
+.episode-filters .chip {
+  border-radius: calc(var(--control-xs) / 2);
+  position: relative;
+  padding-inline: var(--space-4);
+}
+
+.episode-filters .chip[data-pressed] {
+  padding-inline: var(--space-6) var(--space-2);
+}
+
+.episode-filters .chip svg {
+  position: absolute;
+  inset-inline-start: var(--space-2);
+}
+
+.episode-filter-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+}
+
+@media (max-width: 720px) {
+  .page-header:has(+ .page-scroll > .day-page),
+  .page-header:has(+ .page-scroll > .day-page) .page-header-actions {
+    max-width: 100%;
+    flex-wrap: wrap;
+    height: auto;
+    padding-block: var(--space-1);
+  }
+
+  .day-page .cov-axis {
+    height: var(--space-10);
+  }
+
+  .day-page .coverage .cov-axis > span {
+    writing-mode: vertical-rl;
+    transform: translateX(-50%);
+  }
+
+  .day-page .brief-line {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: var(--space-1);
+  }
+
+  .day-page .brief-line .cite-btn {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .day-page .brief-body {
+    grid-column: 1 / -1;
+  }
+
+  .task-detail {
+    margin-left: 0;
+  }
+
+  .episode .line-time {
+    display: none;
+  }
+}
+
 .episode-description {
   color: var(--muted-1);
   font-size: var(--text-sm);
@@ -1292,6 +1406,31 @@ mark.hit {
 
 .search-scope {
   display: flex;
+}
+
+@media (max-width: 720px) {
+  .search-scope .segmented-item {
+    height: auto;
+    min-height: var(--control-xs);
+    padding: var(--space-1) var(--space-2);
+    line-height: var(--leading-xs);
+    text-wrap: balance;
+  }
+
+  .search-page .result {
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+
+  .search-page .result-when {
+    flex-direction: row;
+    gap: var(--space-2);
+    width: auto;
+  }
+
+  .search-page .result-body {
+    width: 100%;
+  }
 }
 
 .results {

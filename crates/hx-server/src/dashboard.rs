@@ -478,9 +478,16 @@ pub(crate) async fn authorized_run(
     let interpretation: serde_json::Value = row.interpretation;
     let policy = crate::disclosure::current(store).await?;
     let sensitive = crate::processing::SensitiveEgress::from_env();
-    if namespaces.iter().any(|ns| !token.allows(ns))
-        || !crate::disclosure::revision_disclosable(store, &interpretation, &policy, sensitive)
-            .await?
+    let allowed = crate::disclosure::disclosed_inputs(
+        store,
+        &policy,
+        sensitive,
+        [(revision, &interpretation, namespaces.as_slice())],
+    )
+    .await?;
+    if !allowed
+        .get(&revision)
+        .is_some_and(|inputs| inputs.iter().all(|ns| token.allows(ns)))
     {
         return Err(crate::ApiError(
             axum::http::StatusCode::NOT_FOUND,

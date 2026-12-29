@@ -7,7 +7,20 @@ const target = process.env.HX_SERVER
 export default defineConfig({
   base: "/app/",
   plugins: [react()],
-  build: { outDir: "dist", emptyOutDir: true },
+  build: {
+    outDir: "dist",
+    emptyOutDir: true,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: "react", test: /node_modules\/(react|react-dom|react-router|scheduler)\// },
+            { name: "ui-sdk", test: /node_modules\/@ui-sdk\//, entriesAware: true },
+          ],
+        },
+      },
+    },
+  },
   server: target
     ? {
         proxy: Object.fromEntries(

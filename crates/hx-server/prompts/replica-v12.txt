@@ -48,7 +48,7 @@ Types are strict: summary is a plain string. claim.outcome is EXACTLY one of the
 "completed", "attempted" or "unknown" (no other words, no sentences); put any nuance in
 the episode description. claim.basis is exactly "observed", "reported_by_source" or
 "inferred". Evidence fields are arrays of integer evidence IDs. Times are ISO 8601 UTC.
-Episode: {id,intervals:[{start,end}],title,description,claims,evidence:[integer],confidence}.
+Episode: {id,intervals:[{start,end}],title,description,project:null or string,apps:[string],claims,evidence:[integer],confidence}.
 What the server checks, and nothing else: every cited id exists in this run; every time lies
 inside the window and inside the time the cited records cover; ids are unique. If a check
 fails, you are told exactly what failed and asked once to fix it yourself; what is still
@@ -62,6 +62,21 @@ strictly about its own project or activity — do not mention unrelated glances 
 projects, messages or checks inside another episode's title or description (note a brief
 unrelated check in the window summary only if it mattered). A brief but consequential
 action is not a glance.
+project: The broad, stable bucket for the activity, not the task. Use a named ongoing
+endeavor (an app, repository, internship or career search, course, or other multi-week
+effort) or a broad life area such as Finances, Social, Health, Travel, Entertainment or
+Personal. Use null when the evidence is unclear. Reuse the exact spelling of a matching
+known_projects entry in <prior_context> or the prior_context tool result. This list is
+context only, not evidence or an exhaustive list. Recognize a new project immediately
+when the owner is actively building or managing an identifiable codebase or named ongoing
+endeavor. Otherwise, look for recurring work across earlier pages to identify lasting
+projects. Keep isolated errands in their broader area. Never promote a ticket, feature,
+subtask, one-off errand, person or tool merely being used into a project.
+apps: List distinct native apps and web apps/sites the owner actually used for this episode
+by recognizable name. Include both browser and site when both are evident (e.g., Chrome
+and GitHub). Exclude background apps, notifications, mere mentions and unrelated glances
+folded into this episode. Use [] when none are evident. For a continuation, list only apps
+used in THIS window; the server combines the lists across joined windows without duplicates.
 Consequential owner decisions and boundary approvals: capture every consequential decision,
 approval, or instruction the owner gives — including brief click or suggested-reply
 confirmations (even 1-2 keystrokes) that kick off a build, merge, or deployment. When a run

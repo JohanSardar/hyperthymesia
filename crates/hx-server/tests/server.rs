@@ -1446,6 +1446,11 @@ async fn ocr_backfill_exact_cache_lineage_packet_and_dashboard() {
         .collect();
     assert_eq!(ocr.len(), 1);
     assert_eq!(ocr[0].id, derived_id);
+    assert_eq!(
+        prepared.namespaces,
+        ["test:device"],
+        "the only input is derived OCR"
+    );
     assert_eq!(ocr[0].at, source_time);
     assert!(ocr[0].text.contains("ORCHID"));
     assert!(ocr[0].text.len() <= hx_interpret::PacketBudget::default().max_item_chars);
@@ -2377,6 +2382,9 @@ def rpc(method,params):
 rpc('initialize',{})
 assert len(rpc('tools/list',{})['tools'])==11
 assert server['operation_timeout_ms']==200000
+if mode=='known-projects':
+ context=json.loads(instr.split('<prior_context>')[1].split('</prior_context>')[0])
+ assert context=={'known_projects':['Orchid'], 'open_tasks':[], 'continuable_episodes':[]}, context
 if mode=='digest':
  import re
  line=next(l for l in instr.splitlines() if l.startswith('[') and 'Synthetic Editor' in l)
@@ -2455,6 +2463,17 @@ if mode=='review-superseded-join':
   second=json.loads(json.dumps(good))
   second.update(id='synthetic-losing-join',continues_episode_id='earlier')
   answer['episodes'].append(second)
+if mode=='revoke-tool':
+ counter=pathlib.Path('COUNTER')
+ if repair:
+  counter.write_text('resent')
+ else:
+  result=rpc('tools/call',{'name':'list_sources','arguments':{}})
+  source=json.loads(result['content'][0]['text'])['configured'][0]
+  answer['summary']=source['description']
+  answer['episodes'][0]['evidence']=[999999999]
+  counter.write_text('read')
+  while not counter.with_suffix('.off').exists(): time.sleep(.01)
 if mode=='invalid': answer='this is not JSON'
 if mode=='empty-repair':
  counter=pathlib.Path('COUNTER')
@@ -5009,6 +5028,72 @@ async fn review_mcp_timeline_withholds_prose_from_newly_restricted_prior_context
 }
 
 #[tokio::test]
+async fn review_mcp_timeline_checks_column_only_grants_in_range_and_across_a_seam() {
+    use hx_server::{mcp::Broker, processing::SensitiveEgress};
+    let f = Fixture::new().await;
+    let source = f
+        .store
+        .connect_source("synthetic", "fake", 1)
+        .await
+        .unwrap();
+    let (prior, current, _) =
+        review_continuation(&f.store, Duration::zero(), "Reviewed the Orchid project").await;
+    let mut row = f
+        .store
+        .canonical_revisions(current.start, current.end, &[String::new()])
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    row.interpretation["episodes"][0]["project"] = json!("Column-only project");
+    row.input_namespaces.push(source.connector_instance.clone());
+    f.store
+        .publish_revision_manifest(
+            current,
+            row.input_generation,
+            row.interpretation,
+            "column-only",
+            &row.input_namespaces,
+        )
+        .await
+        .unwrap();
+    let broker = Broker::new(
+        f.store.clone(),
+        hx_server::disclosure::current(&f.store).await.unwrap(),
+        SensitiveEgress::Full,
+        hx_store::window_at(current.end),
+    );
+    let range = json!({"from":current.start, "to":current.end});
+    let visible = broker.call("timeline", range.clone()).await.unwrap();
+    assert!(
+        visible.to_string().contains("Column-only project"),
+        "{visible}"
+    );
+    assert!(
+        broker
+            .audit
+            .lock()
+            .await
+            .input_namespaces
+            .contains(&source.connector_instance)
+    );
+    f.store.set_source_enabled(&source.id, false).await.unwrap();
+    for (tool, args) in [
+        ("timeline", range),
+        ("timeline", json!({"from":prior.start,"to":prior.end})),
+        ("prior_context", json!({})),
+    ] {
+        let result = broker.call(tool, args).await.unwrap();
+        assert!(result.get("error").is_none(), "{result}");
+        assert!(
+            !result.to_string().contains("Column-only project"),
+            "{tool}: {result}"
+        );
+    }
+    f.close().await;
+}
+
+#[tokio::test]
 async fn review_mcp_timeline_returns_canonical_episode_and_citations() {
     use hx_server::mcp::{Broker, HttpState};
     use hx_server::processing::SensitiveEgress;
@@ -5488,6 +5573,7 @@ async fn review_seed_fx_continuation(store: &Store) -> ReviewWindow {
         "episodes":[{
             "id":"earlier","intervals":[span],"title":"Read synthetic nebula",
             "description":"Read the synthetic nebula page in Editor.",
+            "project":"Nebula", "apps":["Editor"],
             "claims":[{"actor":"owner","action":"read","object":"synthetic nebula",
                 "outcome":"unknown","basis":"inferred","evidence":[evidence]}],
             "evidence":[evidence],"confidence":0.9
@@ -5528,6 +5614,9 @@ async fn review_validation_drop_has_a_continuation_audit_outcome() {
         agent_run["calls"][1]["result"]["continued"], true,
         "{agent_run}"
     );
+    let earlier = &agent_run["calls"][1]["result"]["earlier_part"];
+    assert_eq!(earlier["project"], "Nebula");
+    assert_eq!(earlier["apps"], json!(["Editor"]));
     assert_eq!(revision["episodes"], json!([]), "{revision}");
     assert!(
         revision["continuations"].as_array().is_some_and(|records| {
@@ -5999,6 +6088,402 @@ async fn issue_103_review_read_evidence_offset_preserves_multibyte_text() {
         offset = page["next_offset"].clone();
     }
     assert_eq!(combined, expected);
+    f.close().await;
+}
+
+async fn project_page(
+    store: &Store,
+    window: ReviewWindow,
+    episodes: Value,
+    summary: &str,
+    namespaces: &[String],
+) -> i64 {
+    let generation = store.generation(window).await.unwrap();
+    let revision = json!({
+        "episodes":episodes, "tasks":[], "summary":summary,
+        "input_manifest":{
+            "disclosure_policy":{"digest":DisclosurePolicy::from_env().unwrap().digest()},
+            "sensitive_egress":"full", "input_namespaces":["test:inherited"]
+        }
+    });
+    store
+        .publish_revision_manifest(
+            window,
+            generation,
+            revision,
+            &ulid::Ulid::generate().to_string(),
+            namespaces,
+        )
+        .await
+        .unwrap()
+        .0
+}
+
+#[tokio::test]
+async fn known_projects_union_manifest_column_direct_and_ocr_namespaces() {
+    use hx_server::{mcp::Broker, processing::SensitiveEgress};
+    let f = Fixture::new().await;
+    let bytes = synthetic_png(0);
+    let image = still("project-still", 0, Sensitivity::Normal, &bytes);
+    let prior = hx_store::window_at(image.time.observed_at);
+    let mut visit = event("project-visit", 1);
+    visit.connector_instance = ConnectorInstance::new("test:browser");
+    assert_eq!(ingest(&f.store, vec![image, visit]).await.accepted, 2);
+    f.store
+        .upload_blob(&hx_store::hash(&bytes), &bytes)
+        .await
+        .unwrap();
+    drain_ocr(&f.store, SyntheticOcr::new(false), "fake/v1").await;
+    f.store.normalize_window(prior).await.unwrap();
+    let derived: i64 = f.store.derived_ocr_records().await.unwrap()[0].get("id");
+    let direct = f
+        .store
+        .observations(prior, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.envelope.kind.as_str() == "web.visit")
+        .unwrap()
+        .id;
+    project_page(
+        &f.store,
+        prior,
+        json!([{"project":"Alpha","evidence":[derived],"claims":[{"outcome_evidence":[direct]}]}]),
+        "",
+        &["archive:column".into()],
+    )
+    .await;
+    let current = hx_store::window_at(prior.end + Duration::days(60));
+    let broker = Broker::new(
+        f.store.clone(),
+        DisclosurePolicy::from_env().unwrap(),
+        SensitiveEgress::Full,
+        current,
+    );
+    let context = broker
+        .continuable_prior_context(current.start)
+        .await
+        .unwrap();
+    assert_eq!(context.known_projects, ["Alpha"]);
+    assert_eq!(
+        context.input_namespaces,
+        [
+            "archive:column",
+            "test:browser",
+            "test:device",
+            "test:inherited"
+        ]
+    );
+    assert!(broker.audit.lock().await.evidence.is_empty());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn known_projects_batch_authorizes_a_page_without_a_page_wide_citation_cap() {
+    use hx_server::{mcp::Broker, processing::SensitiveEgress};
+    let f = Fixture::new().await;
+    let mut prior = hx_store::window_at(event("page", 1).time.observed_at);
+    for batch in 0..21 {
+        let events = (0..100)
+            .map(|i| event(&format!("page-{batch}-{i}"), 1))
+            .collect();
+        assert_eq!(ingest(&f.store, events).await.accepted, 100);
+    }
+    let ids: Vec<_> = f
+        .store
+        .observations(prior, false)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(ids.len(), 2100);
+    for (name, citations) in [
+        ("First", &ids[..1050]),
+        ("Second", &ids[1050..]),
+        ("Too many", &ids[..]),
+        ("Missing", &[ids[0], -1][..]),
+    ] {
+        project_page(
+            &f.store,
+            prior,
+            json!([{"project":name, "evidence":citations}]),
+            "",
+            &[],
+        )
+        .await;
+        prior = hx_store::window_at(prior.end);
+    }
+    let current = hx_store::window_at(prior.end + Duration::days(60));
+    let broker = Broker::new(
+        f.store.clone(),
+        DisclosurePolicy::from_env().unwrap(),
+        SensitiveEgress::Full,
+        current,
+    );
+    let context = broker
+        .continuable_prior_context(current.start)
+        .await
+        .unwrap();
+    assert_eq!(context.known_projects, ["Second", "First"]);
+    assert_eq!(context.input_namespaces, ["test:device", "test:inherited"]);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn known_projects_page_past_hidden_duplicates_and_reach_the_packet_without_recent_slices() {
+    use hx_server::{mcp::Broker, processing::SensitiveEgress};
+    let f = Fixture::new().await;
+    let visit = event("project-memory", 1);
+    let current = hx_store::window_at(visit.time.observed_at);
+    ingest(&f.store, vec![visit]).await;
+    f.store.normalize_window(current).await.unwrap();
+    let mut window = hx_store::window_at(current.start - Duration::days(120));
+    let old = project_page(
+        &f.store,
+        window,
+        json!([{"project":" ALPHA "},{"project":42},{"project":"\t"}]),
+        "",
+        &["archive:old".into()],
+    )
+    .await;
+    let mut latest = 0;
+    for i in 0..34 {
+        window = hx_store::window_at(window.end);
+        let name = if i == 33 { "Béta" } else { "BÉTA" };
+        latest = project_page(&f.store, window, json!([{"project":name}]), "", &[]).await;
+    }
+    window = hx_store::window_at(window.end);
+    project_page(
+        &f.store,
+        window,
+        json!([{"project":"Alpha"},{"project":"Secret"}]),
+        "",
+        &["source:off".into()],
+    )
+    .await;
+    window = hx_store::window_at(window.end);
+    project_page(
+        &f.store,
+        window,
+        json!([{"project":"Alpha","evidence":[999999]}, {"project":"Missing evidence"}]),
+        "",
+        &[],
+    )
+    .await;
+    let broker = Broker::new(
+        f.store.clone(),
+        DisclosurePolicy::from_env().unwrap(),
+        SensitiveEgress::Full,
+        current,
+    );
+    let context = broker
+        .continuable_prior_context(current.start)
+        .await
+        .unwrap();
+    assert!(context.continuable_episodes.is_empty() && context.open_tasks.is_empty());
+    assert_eq!(context.known_projects, ["Béta", "ALPHA"]);
+    assert_eq!(context.prior_revision_ids, [old, latest]);
+    assert_eq!(context.input_namespaces, ["archive:old", "test:inherited"]);
+    let result = broker.call("prior_context", json!({})).await.unwrap();
+    assert_eq!(result["known_projects"], json!(["Béta", "ALPHA"]));
+    assert!(!result.to_string().contains("Secret"));
+    assert!(
+        !result["revisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["revision_id"] == old)
+    );
+    let provider = ReviewEpisodeProvider(json!({"episodes":[],"tasks":[],"summary":""}));
+    assert!(
+        hx_server::processing::interpret_window(&f.store, current, &provider)
+            .await
+            .unwrap()
+    );
+    let rows = f
+        .store
+        .canonical_revisions(current.start, current.end, &[String::new()])
+        .await
+        .unwrap();
+    let manifest = &rows[0].interpretation["input_manifest"];
+    assert_eq!(
+        manifest["packet"]["known_projects"],
+        json!(["Béta", "ALPHA"])
+    );
+    assert_eq!(manifest["prior_revision_ids"], json!([old, latest]));
+    assert_eq!(
+        rows[0].input_namespaces,
+        ["archive:old", "test:device", "test:inherited"]
+    );
+    assert!(
+        f.store
+            .canonical_revisions(current.start, current.end, &token().prefixes)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn known_projects_mcp_respects_before_revocation_and_provenance_across_truncation() {
+    use hx_server::{
+        mcp::{Broker, MAX_RESULT_BYTES},
+        processing::SensitiveEgress,
+    };
+    let f = Fixture::new().await;
+    let source = f
+        .store
+        .connect_source("synthetic", "fake", 1)
+        .await
+        .unwrap();
+    let old = hx_store::window_at(event("old", 1).time.observed_at);
+    let large = hx_store::window_at(old.end);
+    let later = hx_store::window_at(large.end);
+    let first = project_page(
+        &f.store,
+        old,
+        json!([{"project":"Alpha"}]),
+        "",
+        std::slice::from_ref(&source.connector_instance),
+    )
+    .await;
+    let second = project_page(
+        &f.store,
+        large,
+        json!([{"project":"Beta"}]),
+        &"x".repeat(2 * MAX_RESULT_BYTES),
+        &[],
+    )
+    .await;
+    project_page(&f.store, later, json!([{"project":"Future"}]), "", &[]).await;
+    let broker = Broker::new(
+        f.store.clone(),
+        hx_server::disclosure::current(&f.store).await.unwrap(),
+        SensitiveEgress::Full,
+        hx_store::window_at(later.end),
+    );
+    let args = json!({"before":large.end});
+    let result = broker.call("prior_context", args.clone()).await.unwrap();
+    assert_eq!(result["known_projects"], json!(["Beta", "Alpha"]));
+    assert_eq!(result["truncated"], true);
+    assert!(result["cut"].is_array());
+    assert_eq!(result["revisions"].as_array().unwrap().len(), 1);
+    assert!(result.get("_project_namespaces").is_none());
+    assert!(!result.to_string().contains(&source.connector_instance));
+    {
+        let audit = broker.audit.lock().await;
+        assert_eq!(audit.prior_revision_ids, [first, second].into());
+        assert!(audit.input_namespaces.contains(&source.connector_instance));
+        assert!(audit.evidence.is_empty());
+    }
+    f.store.set_source_enabled(&source.id, false).await.unwrap();
+    let revoked = broker.call("prior_context", args).await.unwrap();
+    assert_eq!(revoked["known_projects"], json!(["Beta"]));
+    assert_eq!(revoked["prior_revision_ids"], json!([second]));
+    f.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fx_repair_rechecks_grants_obtained_only_through_tools() {
+    let f = Fixture::new().await;
+    let scratch = tempfile::tempdir().unwrap();
+    select_test_model(&f.store).await;
+    let source = f
+        .store
+        .connect_source("synthetic", "private tool context", 1)
+        .await
+        .unwrap();
+    let visit = event("repair", 1);
+    let current = hx_store::window_at(visit.time.observed_at);
+    ingest(&f.store, vec![visit]).await;
+    f.store.normalize_window(current).await.unwrap();
+    let config = fake_fx(scratch.path(), "revoke-tool");
+    let counter = scratch.path().join("counter");
+    let revoke = async {
+        while !counter.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        f.store.set_source_enabled(&source.id, false).await.unwrap();
+        std::fs::write(counter.with_extension("off"), "").unwrap();
+    };
+    let (result, revoked) = tokio::join!(
+        hx_server::fx::interpret_window(&f.store, current, "revoke-tool", &config),
+        tokio::time::timeout(config.timeout, revoke),
+    );
+    revoked.unwrap();
+    assert_eq!(std::fs::read_to_string(counter).unwrap(), "read");
+    assert!(matches!(
+        result.unwrap_err().downcast_ref::<hx_jobs::Deferred>(),
+        Some(hx_jobs::Deferred::InputChanged)
+    ));
+    f.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn known_projects_alone_change_fx_identity_and_inject_prior_context() {
+    let f = Fixture::new().await;
+    let scratch = tempfile::tempdir().unwrap();
+    select_test_model(&f.store).await;
+    let visit = event("project-fx", 1);
+    let current = hx_store::window_at(visit.time.observed_at);
+    ingest(&f.store, vec![visit]).await;
+    f.store.normalize_window(current).await.unwrap();
+    let initial = fake_fx(scratch.path(), "initial");
+    assert!(
+        hx_server::fx::interpret_window(&f.store, current, "initial", &initial)
+            .await
+            .unwrap()
+    );
+    let initial_row = f
+        .store
+        .canonical_revisions(current.start, current.end, &[String::new()])
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let run = f.store.revision_run(initial_row.id).await.unwrap().unwrap();
+    let legacy = json!({"window":current,"generation":initial_row.input_generation,"calls":run.agent_run["calls"],"policy":DisclosurePolicy::from_env().unwrap().digest()});
+    assert_eq!(
+        initial_row.interpretation["provenance"]["input_digest"],
+        hx_store::hash(&serde_json::to_vec(&legacy).unwrap()),
+        "empty projects must preserve the legacy FX digest"
+    );
+    let prior = hx_store::window_at(current.start - Duration::days(160));
+    let id = project_page(
+        &f.store,
+        prior,
+        json!([{"project":"Orchid"}]),
+        "",
+        &["archive:old".into()],
+    )
+    .await;
+    let config = fake_fx(scratch.path(), "known-projects");
+    assert!(
+        hx_server::fx::interpret_window(&f.store, current, "with-project", &config)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !hx_server::fx::interpret_window(&f.store, current, "retry", &config)
+            .await
+            .unwrap()
+    );
+    let rows = f
+        .store
+        .canonical_revisions(current.start, current.end, &[String::new()])
+        .await
+        .unwrap();
+    let manifest = &rows[0].interpretation["input_manifest"];
+    assert_eq!(manifest["known_projects"], json!(["Orchid"]));
+    assert_eq!(manifest["prior_revision_ids"], json!([id]));
+    assert_eq!(
+        rows[0].input_namespaces,
+        ["archive:old", "test:device", "test:inherited"]
+    );
     f.close().await;
 }
 

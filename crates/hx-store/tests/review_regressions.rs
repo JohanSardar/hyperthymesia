@@ -228,6 +228,86 @@ async fn finishing_empty_withdraws_context_but_keeps_revision_history() -> Resul
     Ok(())
 }
 #[tokio::test]
+async fn project_changes_and_withdrawals_stale_only_recorded_consumers_at_any_distance()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::create(dir.path()).await?;
+    let prior = hx_store::window_at(Utc::now() - Duration::days(180));
+    let generation = store.generation(prior).await?;
+    let version = |project: &str| json!({"episodes":[{"project":project},{"project":"\t"}]});
+    let (id, _) = store
+        .publish_revision(prior, generation, version("Alpha"))
+        .await?;
+    let far = hx_store::window_at(prior.end + Duration::days(150));
+    let near = hx_store::window_at(prior.end);
+    let unrelated = hx_store::window_at(far.end);
+    for (window, ids) in [(near, vec![id]), (far, vec![id]), (unrelated, vec![])] {
+        let g = store.generation(window).await?;
+        store
+            .publish_revision(
+                window,
+                g,
+                json!({"input_manifest":{"prior_revision_ids":ids}}),
+            )
+            .await?;
+    }
+    let initial = store.generation(far).await?;
+    let other = store.generation(unrelated).await?;
+    store
+        .publish_revision(
+            prior,
+            generation,
+            json!({"episodes":[{"project":"Alpha"},{"project":" Alpha "}]}),
+        )
+        .await?;
+    assert_eq!(store.generation(far).await?, initial);
+    store
+        .publish_revision(prior, generation, version("Beta"))
+        .await?;
+    assert_eq!(store.generation(near).await?, initial + 1);
+    assert_eq!(store.generation(far).await?, initial + 1);
+    assert!(store.finish_empty(prior, generation).await?);
+    assert!(store.finish_empty(prior, generation).await?);
+    assert_eq!(store.generation(far).await?, initial + 2);
+    assert_eq!(store.generation(unrelated).await?, other);
+    assert!(store.project_candidates(far.start, None).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_invalidation_tracks_first_spelling_and_label_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::create(dir.path()).await?;
+    let prior = hx_store::window_at(Utc::now() - Duration::days(180));
+    let generation = store.generation(prior).await?;
+    let projects =
+        |names: [&str; 3]| json!({"episodes":names.map(|project| json!({"project":project}))});
+    let (id, _) = store
+        .publish_revision(prior, generation, projects(["Alpha", "ALPHA", "Beta"]))
+        .await?;
+    let far = hx_store::window_at(prior.end + Duration::days(150));
+    let initial = store.generation(far).await?;
+    store
+        .publish_revision(
+            far,
+            initial,
+            json!({"input_manifest":{"prior_revision_ids":[id]}}),
+        )
+        .await?;
+    for (names, delta) in [
+        (["Alpha", "Beta", "alpha"], 0),
+        (["alpha", "Alpha", "Beta"], 1),
+        (["Beta", "alpha", "Alpha"], 2),
+    ] {
+        store
+            .publish_revision(prior, generation, projects(names))
+            .await?;
+        assert_eq!(store.generation(far).await?, initial + delta, "{names:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn publication_invalidation_stays_within_sixteen_hours() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = Store::create(dir.path()).await?;

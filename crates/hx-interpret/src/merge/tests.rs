@@ -38,6 +38,49 @@ fn mac(kind: &str, label: &str) -> Timeline {
 }
 
 #[test]
+fn only_verified_continuations_carry_the_first_project_and_ordered_app_union() {
+    let slice = |id: i64, project: &str, apps: &[&str]| {
+        let window = span(id - 1, id);
+        RevisionSlice {
+            revision_id: id,
+            interpretation: serde_json::from_value(json!({
+                "window":window, "tasks":[], "summary":"", "check_failures":[],
+                "provenance":{"input_digest":"", "compiler_version":"", "prompt_version":"", "model":"", "created_at":at(0)},
+                "episodes":[{"id":"edit", "title":"Edit", "description":"Edit a page", "confidence":1.0,
+                    "intervals":[window], "evidence":[id], "project":project, "apps":apps,
+                    "claims":[{"actor":"Owner", "action":"edited", "object":"page", "outcome":"unknown", "basis":"observed", "evidence":[id]}]}]
+            })).unwrap(),
+        }
+    };
+    let mut slices = [
+        slice(1, " Garden ", &["Editor", "Browser"]),
+        slice(2, " Garden ", &["Editor", "Browser"]),
+    ];
+    assert_eq!(merge_revisions(&slices, None).episodes.len(), 2);
+    let later = &mut slices[1].interpretation.episodes[0];
+    later.continues_episode_id = Some("edit".into());
+    later.continues_revision_id = Some(1);
+    later.continues_source_episode_id = Some("edit".into());
+    later.project = Some(" Greenhouse ".into());
+    later.apps = vec![" browser ".into(), "Mail".into(), "EDITOR".into()];
+    for (earlier, expected) in [
+        (Some(" Garden "), "Garden"),
+        (Some(" "), "Greenhouse"),
+        (None, "Greenhouse"),
+    ] {
+        slices[0].interpretation.episodes[0].project = earlier.map(str::to_owned);
+        let merged = merge_revisions(&slices, None);
+        assert_eq!(merged.episodes.len(), 1);
+        let episode = &merged.episodes[0];
+        assert_eq!(episode.project.as_deref(), Some(expected));
+        assert_eq!(episode.apps, ["Editor", "Browser", "Mail"]);
+        let prior = continuable_prior_episodes(&slices, at(2), None);
+        assert_eq!(prior[0].project, episode.project);
+        assert_eq!(prior[0].apps, episode.apps);
+    }
+}
+
+#[test]
 fn phone_trip_is_offered_checked_and_merged_while_mac_is_locked() {
     let timeline = mac("presence", "locked");
     let support = PhoneBoundarySupport::from_observations(&[
